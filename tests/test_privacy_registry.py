@@ -9,7 +9,7 @@ from pydantic import BaseModel
 from starlette.requests import Request
 
 from app.identity import OWNER_VIEWER, PENDING_VIEWER, Viewer
-from app.privacy import PRIVATE, PUBLIC, opaque_id, redact, viewer_of
+from app.privacy import OPAQUE_REVIEWED, PRIVATE, PUBLIC, opaque_id, redact, viewer_of
 
 GUEST = Viewer("g", "guest")
 FAMILY = Viewer("f", "family")
@@ -195,20 +195,69 @@ def _guest_models() -> dict[str, type[BaseModel]]:
     return found
 
 
-def _registered(model, table) -> frozenset[str] | None:
-    return table.get(f"{model.__module__}.{model.__name__}", table.get(model.__name__))
+def _registered(model, table) -> frozenset[str]:
+    """Union of the qualified and bare entries, as `redact` reads them."""
+    return table.get(f"{model.__module__}.{model.__name__}", frozenset()) | table.get(
+        model.__name__, frozenset()
+    )
+
+
+def _untyped(annotation) -> bool:
+    """True for Any, a bare dict/list/tuple/set, or a container holding one."""
+    if annotation is typing.Any or annotation in (dict, list, tuple, set):
+        return True
+    return any(_untyped(a) for a in typing.get_args(annotation))
 
 
 def test_every_numeric_field_of_every_guest_route_is_registered():
     missing = []
     for key, model in _guest_models().items():
-        known = (_registered(model, PRIVATE) or frozenset()) | (
-            _registered(model, PUBLIC) or frozenset()
-        )
+        known = _registered(model, PRIVATE) | _registered(model, PUBLIC)
         for name, field in model.model_fields.items():
             if _contains(field.annotation, NUMERIC) and name not in known:
                 missing.append(f"{key}.{name}")
     assert not missing, "numeric fields in neither PRIVATE nor PUBLIC: " + ", ".join(sorted(missing))
+
+
+def test_every_untyped_field_of_every_guest_route_is_reviewed():
+    unreviewed = []
+    for key, model in _guest_models().items():
+        reviewed = _registered(model, OPAQUE_REVIEWED)
+        for name, field in model.model_fields.items():
+            if _untyped(field.annotation) and name not in reviewed:
+                unreviewed.append(f"{key}.{name}")
+    assert not unreviewed, (
+        "untyped fields (Any / bare dict / list) not in OPAQUE_REVIEWED: "
+        + ", ".join(sorted(unreviewed))
+    )
+
+
+def test_opaque_reviewed_names_real_untyped_fields():
+    models = _guest_models()
+    by_name = {m.__name__: m for m in models.values()}
+    bad = []
+    for key, fields in OPAQUE_REVIEWED.items():
+        model = models.get(key) or by_name.get(key)
+        if model is None:
+            bad.append(f"{key} (no such guest-route model)")
+            continue
+        bad.extend(
+            f"{key}.{f}"
+            for f in fields
+            if f not in model.model_fields or not _untyped(model.model_fields[f].annotation)
+        )
+    assert not bad, "OPAQUE_REVIEWED entries that are not untyped fields: " + ", ".join(bad)
+
+
+def test_subclass_inherits_private_fields():
+    from app.routes.portfolio import Position
+
+    class PositionOut(Position):
+        pass
+
+    out = redact(PositionOut(**_position().model_dump()), GUEST)
+    assert out.quantity is None
+    assert out.currentPrice == 190.5
 
 
 def test_registry_names_real_models_and_fields():

@@ -13,6 +13,7 @@ a numeric field on a guest route is in neither table.
 """
 
 import hashlib
+import hmac
 import os
 from typing import Any
 
@@ -186,6 +187,21 @@ PUBLIC: dict[str, frozenset[str]] = {
 }
 
 
+# Fields on guest-route models typed Any, bare dict or list: the exhaustiveness test cannot
+# see inside them, so each is reviewed by hand. A new untyped field fails the test until
+# it is added here with a decision.
+OPAQUE_REVIEWED: dict[str, frozenset[str]] = {
+    # no keys in live data (inventory 2c); passed through
+    "IdeaOut": _fs("sourceMetadata"),
+    "ThesisProfile": _fs(
+        "catalysts",  # free-text catalyst entries, no numeric sizes; passed through
+        "risks",  # free-text risk entries, no numeric sizes; passed through
+        "levels",  # entry/target/stop price levels, public; passed through
+        "trackRecord",  # contains currentQty (share count); cleared in Task 6
+    ),
+}
+
+
 def viewer_of(request: Request) -> Viewer:
     """The caller `enforce_access` stored on the request; pending when absent."""
     return getattr(request.state, "viewer", None) or PENDING_VIEWER
@@ -195,14 +211,16 @@ def opaque_id(value: str | None) -> str | None:
     """A stable, non-reversible stand-in for a broker id."""
     if value is None:
         return None
-    digest = hashlib.sha256((os.getenv("API_SECRET_KEY", "") + value).encode()).hexdigest()
-    return "x" + digest[:16]
+    key = os.getenv("API_SECRET_KEY", "").encode() or b"no-key"
+    return "x" + hmac.new(key, value.encode(), hashlib.sha256).hexdigest()[:16]
 
 
 def _private_fields(model: BaseModel) -> frozenset[str]:
-    cls = type(model)
-    qualified = f"{cls.__module__}.{cls.__name__}"
-    return PRIVATE.get(qualified, frozenset()) | PRIVATE.get(cls.__name__, frozenset())
+    found: frozenset[str] = frozenset()
+    for cls in type(model).__mro__:  # a subclass under a new name inherits its parents' fields
+        found |= PRIVATE.get(f"{cls.__module__}.{cls.__name__}", frozenset())
+        found |= PRIVATE.get(cls.__name__, frozenset())
+    return found
 
 
 def _scrub(obj: Any) -> Any:
