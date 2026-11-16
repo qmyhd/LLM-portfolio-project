@@ -50,13 +50,13 @@ class Activity(BaseModel):
     activityType: str | None = None
     tradeDate: str | None = None
     settlementDate: str | None = None
-    amount: float = 0.0
+    amount: float | None = 0.0
     price: float | None = None
     units: float | None = None
     symbol: str | None = None
     description: str | None = None
     currency: str = "USD"
-    fee: float = 0.0
+    fee: float | None = 0.0
     fxRate: float | None = None
     institution: str | None = None
     optionType: str | None = None

@@ -209,7 +209,7 @@ class ChartOrder(BaseModel):
     date: str
     action: str  # BUY or SELL
     price: float
-    quantity: float
+    quantity: float | None
 
 
 class OHLCVSeries(BaseModel):
@@ -232,8 +232,8 @@ class StockActivity(BaseModel):
     tradeDate: str | None = None
     price: float | None = None
     units: float | None = None
-    amount: float = 0.0
-    fee: float = 0.0
+    amount: float | None = 0.0
+    fee: float | None = 0.0
     description: str | None = None
 
 

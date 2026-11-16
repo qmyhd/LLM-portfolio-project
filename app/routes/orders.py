@@ -57,7 +57,7 @@ class Order(BaseModel):
     action: str  # "BUY" or "SELL"
     orderType: str  # "market", "limit", "stop_limit"
     status: str  # "executed", "pending", "cancelled", "rejected"
-    totalQuantity: float
+    totalQuantity: float | None
     executionPrice: float | None = None
     limitPrice: float | None = None
     stopPrice: float | None = None

@@ -77,12 +77,12 @@ class Position(BaseModel):
     """Individual portfolio position (matches api.ts Position)."""
 
     symbol: str
-    accountId: str
-    quantity: float
+    accountId: str | None
+    quantity: float | None
     averageBuyPrice: float
     currentPrice: float
-    equity: float
-    openPnl: float
+    equity: float | None
+    openPnl: float | None
     openPnlPercent: float
     dayChange: float | None
     dayChangePercent: float | None
@@ -98,14 +98,14 @@ class Position(BaseModel):
 class PortfolioSummary(BaseModel):
     """Portfolio summary metrics (matches api.ts PortfolioSummary)."""
 
-    totalValue: float
-    totalEquity: float  # Equity-only (positions market value, no cash)
-    totalCost: float
-    unrealizedPL: float
+    totalValue: float | None
+    totalEquity: float | None  # Equity-only (positions market value, no cash)
+    totalCost: float | None
+    unrealizedPL: float | None
     unrealizedPLPercent: float
-    dayChange: float
+    dayChange: float | None
     dayChangePercent: float
-    cashBalance: float
+    cashBalance: float | None
     positionsCount: int
     lastSync: str  # ISO timestamp
     source: str  # Data source: 'snaptrade' | 'cache'
@@ -133,10 +133,10 @@ class ReconMeta(BaseModel):
     """Portfolio-level debug metadata — only returned when ?recon=1."""
 
     positions: list[ReconPositionMeta]
-    cashRaw: float
-    cashForTotal: float
-    totalEquityComputed: float
-    totalCostComputed: float
+    cashRaw: float | None
+    cashForTotal: float | None
+    totalEquityComputed: float | None
+    totalCostComputed: float | None
     priceSourceBreakdown: dict[str, int]
 
 
@@ -745,8 +745,8 @@ class MoverItem(BaseModel):
     dayChange: float | None
     dayChangePct: float | None  # null = no intraday data
     openPnlPct: float  # always present (0.0 if no cost basis)
-    quantity: float
-    equity: float
+    quantity: float | None
+    equity: float | None
 
 
 class MoversResponse(BaseModel):

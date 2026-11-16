@@ -62,8 +62,8 @@ class EnrichedTrade(BaseModel):
     type: str  # BUY, SELL, DIVIDEND, etc. (maps from DB side/action)
     price: float | None = None
     units: float | None = None
-    amount: float = 0.0
-    fee: float = 0.0
+    amount: float | None = 0.0
+    fee: float | None = 0.0
     tradeDate: str | None = None  # ISO timestamp
     source: str  # "activity" or "order"
     description: str | None = None
