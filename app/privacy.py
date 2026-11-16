@@ -104,8 +104,16 @@ PUBLIC: dict[str, frozenset[str]] = {
     "TranscriptItem": _fs("quarter", "year"),
     "Order": _fs("executionPrice", "limitPrice", "stopPrice"),
     "OrdersResponse": _fs("total"),
-    "MoverItem": _fs("currentPrice", "previousClose", "dayChangePct", "openPnlPct"),
-    "PortfolioSummary": _fs("unrealizedPLPercent", "dayChangePercent", "positionsCount"),
+    "MoverItem": _fs("currentPrice", "previousClose", "dayChangePct", "openPnlPct", "weightPct"),
+    "PortfolioSummary": _fs(
+        "unrealizedPLPercent",
+        "dayChangePercent",
+        "positionsCount",
+        "assetBreakdownPct",
+        "cryptoWeightPct",
+        "cryptoPnlPct",
+        "cashWeightPct",
+    ),
     "Position": _fs(
         "averageBuyPrice",
         "currentPrice",

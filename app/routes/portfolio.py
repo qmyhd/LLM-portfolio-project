@@ -14,9 +14,12 @@ from collections import defaultdict
 from datetime import date, timedelta
 from typing import Any
 
-from fastapi import APIRouter, HTTPException, Query
+from fastapi import APIRouter, HTTPException, Query, Request
+from fastapi.responses import JSONResponse
 from pydantic import BaseModel
 
+from app.portfolio_total import pick_price
+from app.privacy import redact, viewer_of
 from src.bucket import BucketQuery, bucket_filter_sql, validate_bucket
 from src.db import execute_sql
 from src.market_data_service import (
@@ -114,6 +117,11 @@ class PortfolioSummary(BaseModel):
     cryptoValue: float | None = None  # Total crypto equity
     cryptoPnl: float | None = None  # Total crypto unrealized P/L
     connectionStatus: str | None = None  # 'connected' | 'disconnected' | 'error' | 'deleted'
+    # Percentages only, sent to every role (computed before redaction)
+    assetBreakdownPct: dict[str, float] = {}  # {assetType: share of total equity}, sums to 100
+    cryptoWeightPct: float | None = None  # crypto equity / total equity
+    cryptoPnlPct: float | None = None  # crypto unrealized P/L / crypto cost basis
+    cashWeightPct: float | None = None  # positive cash / (equity + positive cash)
 
 
 class ReconPositionMeta(BaseModel):
@@ -150,6 +158,7 @@ class PortfolioResponse(BaseModel):
 
 @router.get("", response_model=PortfolioResponse)
 async def get_portfolio(
+    request: Request,
     recon: bool = Query(False, description="Include debug metadata for reconciliation"),
     asset_class: str | None = Query(
         None,
@@ -168,6 +177,11 @@ async def get_portfolio(
     Pass ?asset_class=equity for stocks/ETFs only, or ?asset_class=crypto for crypto only.
     Pass ?account_id=<id> to filter to a single account.
     """
+    viewer = viewer_of(request)
+    if not viewer.sees_money:
+        # Non-owners get the whole portfolio as percentages: no per-account view, no debug dollars.
+        account_id = None
+        recon = False
     try:
         # Normalize 'all' to None for simpler logic
         if asset_class and asset_class.lower() == "all":
@@ -324,41 +338,15 @@ async def get_portfolio(
             quantity = float(row_dict["quantity"] or 0)
             avg_cost = float(row_dict["average_cost"] or 0)
 
-            # Get current price: Databento → SnapTrade → yfinance → avg_cost → 0
+            # Get current price: Databento → SnapTrade → yfinance → avg_cost → 0 (see pick_price)
             snaptrade_price = float(row_dict.get("snaptrade_price") or 0)
             databento_price = prices_map.get(symbol)
             yf_quote = yf_quotes.get(symbol)
             yf_price = yf_quote["price"] if yf_quote else None
 
-            if databento_price:
-                current_price = float(databento_price)
-                price_source = "databento"
-            elif snaptrade_price > 0:
-                logger.info(
-                    f"💱 {symbol}: Databento missing, using SnapTrade price "
-                    f"${snaptrade_price:.2f} (avg_cost=${avg_cost:.2f})"
-                )
-                current_price = snaptrade_price
-                price_source = "snaptrade"
-            elif yf_price:
-                current_price = float(yf_price)
-                logger.info(
-                    f"📊 {symbol}: Using yfinance price ${current_price:.2f}"
-                )
-                price_source = "yfinance"
-            else:
-                current_price = avg_cost or 0.0
-                if current_price > 0:
-                    logger.warning(
-                        f"⚠️ {symbol}: No price sources, "
-                        f"falling back to avg_cost=${current_price:.2f}"
-                    )
-                else:
-                    logger.warning(
-                        f"⚠️ {symbol}: No price sources and no avg_cost, "
-                        f"using $0.00"
-                    )
-                price_source = "avgcost"
+            current_price, price_source = pick_price(
+                symbol, avg_cost, snaptrade_price, databento_price, yf_price
+            )
 
             source_counts[price_source] += 1
 
@@ -518,12 +506,14 @@ async def get_portfolio(
         asset_breakdown: dict[str, float] = defaultdict(float)
         crypto_value = 0.0
         crypto_pnl = 0.0
+        crypto_cost = 0.0
         for pos in positions:
             at = pos.assetType or "equity"
             asset_breakdown[at] += pos.equity
             if at.lower() in ("crypto", "cryptocurrency"):
                 crypto_value += pos.equity
                 crypto_pnl += pos.openPnl
+                crypto_cost += pos.quantity * pos.averageBuyPrice
 
         # Compute portfolio diversity for each position
         if total_equity > 0:
@@ -630,6 +620,18 @@ async def get_portfolio(
             cryptoValue=r2(crypto_value) if crypto_value > 0 else None,
             cryptoPnl=r2(crypto_pnl) if crypto_value > 0 else None,
             connectionStatus=connection_status,
+            assetBreakdownPct=(
+                {k: r2(v / total_equity * 100) for k, v in asset_breakdown.items()}
+                if total_equity > 0
+                else {}
+            ),
+            cryptoWeightPct=(
+                r2(crypto_value / total_equity * 100) if crypto_value > 0 and total_equity > 0 else None
+            ),
+            cryptoPnlPct=r2(crypto_pnl / crypto_cost * 100) if crypto_cost > 0 else None,
+            cashWeightPct=(
+                r2(cash_for_total / total_portfolio_value * 100) if total_portfolio_value > 0 else None
+            ),
         )
 
         recon_meta = None
@@ -643,11 +645,15 @@ async def get_portfolio(
                 priceSourceBreakdown=dict(source_counts),
             )
 
-        return PortfolioResponse(
+        response = PortfolioResponse(
             summary=summary,
             positions=positions,
             recon=recon_meta,
         )
+        if viewer.sees_money:
+            return response
+        # `recon` is absent (not null) for non-owners.
+        return JSONResponse(redact(response, viewer).model_dump(mode="json", exclude={"recon"}))
 
     except Exception as e:
         logger.error(f"Error fetching portfolio: {e}", exc_info=True)
@@ -747,6 +753,7 @@ class MoverItem(BaseModel):
     openPnlPct: float  # always present (0.0 if no cost basis)
     quantity: float | None
     equity: float | None
+    weightPct: float | None = None  # share of all positions' equity in the bucket (all roles)
 
 
 class MoversResponse(BaseModel):
@@ -763,6 +770,7 @@ class MoversResponse(BaseModel):
 
 @router.get("/movers", response_model=MoversResponse)
 async def get_movers(
+    request: Request,
     limit: int = Query(10, ge=1, le=50),
     bucket: str | None = BucketQuery,
 ):
@@ -802,6 +810,7 @@ async def get_movers(
             fetch_results=True,
         )
 
+        viewer = viewer_of(request)
         if not positions_data:
             return MoversResponse(topGainers=[], topLosers=[], source="intraday")
 
@@ -885,6 +894,17 @@ async def get_movers(
                 "openPnlPct": r2(open_pnl_pct),
             })
 
+        # Weight of each ticker in ALL current positions (not only the movers shown), merged
+        # across accounts: the same share as portfolioDiversity in GET /portfolio.
+        equity_by_symbol: dict[str, float] = defaultdict(float)
+        for i in items:
+            equity_by_symbol[i["symbol"]] += i["equity"]
+        all_equity = sum(equity_by_symbol.values())
+        for i in items:
+            i["weightPct"] = (
+                r2(equity_by_symbol[i["symbol"]] / all_equity * 100) if all_equity > 0 else None
+            )
+
         # Deduplicate by symbol (keep entry with highest absolute change)
         seen: dict[str, dict] = {}
         for i in items:
@@ -922,6 +942,7 @@ async def get_movers(
                 openPnlPct=i["openPnlPct"],
                 quantity=i["quantity"],
                 equity=i["equity"],
+                weightPct=i["weightPct"],
             )
 
         gainers = [
@@ -932,7 +953,7 @@ async def get_movers(
             _to_mover(i) for i in reversed(sorted_items) if (i[sort_key] or 0) < 0
         ][:limit]
 
-        return MoversResponse(topGainers=gainers, topLosers=losers, source=source)
+        return redact(MoversResponse(topGainers=gainers, topLosers=losers, source=source), viewer)
 
     except Exception as e:
         logger.error(f"Error fetching movers: {e}")
