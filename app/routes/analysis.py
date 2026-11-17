@@ -11,8 +11,11 @@ from __future__ import annotations
 
 import logging
 
-from fastapi import APIRouter, Query
+from fastapi import APIRouter, Query, Request
+from pydantic import BaseModel
 
+from app.privacy import guest_analysis, guest_risk, viewer_of
+from app.routes.stocks import _validate_ticker
 from src.analysis.orchestrator import get_portfolio_risk, get_stock_analysis
 from src.bucket import BucketQuery, validate_bucket
 
@@ -21,8 +24,19 @@ logger = logging.getLogger(__name__)
 router = APIRouter()
 
 
+def _stock_body(report: dict | None, symbol: str, is_owner: bool) -> dict:
+    """Owner: the stored report plus available. Non-owner: the allowlisted report, or not available."""
+    if report is None:
+        return {"available": False, "ticker": symbol}
+    if isinstance(report, BaseModel):
+        report = report.model_dump(mode="json")
+    body = report if is_owner else guest_analysis(report)
+    return {**body, "available": True}
+
+
 @router.get("/stocks/{ticker}/analysis")
 async def stock_analysis(
+    request: Request,
     ticker: str,
     refresh: bool = Query(False, description="Force fresh analysis bypassing cache"),
     agents: str | None = Query(None, description="Comma-separated agent subset, e.g. 'technical,sentiment'"),
@@ -32,18 +46,24 @@ async def stock_analysis(
 
     Pass ``?bucket=<name>`` to scope the position context and portfolio
     value fed to the risk agent. Each bucket has its own cache entry.
+    Non-owners only read a saved row; nothing is computed for them.
     """
+    symbol = _validate_ticker(ticker)
+    is_owner = viewer_of(request).is_owner
     agent_list = [a.strip() for a in agents.split(",")] if agents else None
-    return await get_stock_analysis(
-        ticker,
+    report = await get_stock_analysis(
+        symbol,
         refresh=refresh,
         agents=agent_list,
         bucket=validate_bucket(bucket),
+        allow_compute=is_owner,
     )
+    return _stock_body(report, symbol, is_owner)
 
 
 @router.get("/stocks/{ticker}/analysis/technical")
 async def stock_analysis_technical(
+    request: Request,
     ticker: str,
     refresh: bool = Query(False),
     bucket: str | None = BucketQuery,
@@ -51,38 +71,55 @@ async def stock_analysis_technical(
     """Technical analysis only (single agent). Technical signals are
     stock-wide but the cache is bucket-keyed for consistency with the
     full-analysis route."""
-    return await get_stock_analysis(
-        ticker,
+    symbol = _validate_ticker(ticker)
+    is_owner = viewer_of(request).is_owner
+    report = await get_stock_analysis(
+        symbol,
         refresh=refresh,
         agents=["technical"],
         bucket=validate_bucket(bucket),
+        allow_compute=is_owner,
     )
+    return _stock_body(report, symbol, is_owner)
 
 
 @router.get("/stocks/{ticker}/analysis/risk")
 async def stock_analysis_risk(
+    request: Request,
     ticker: str,
     refresh: bool = Query(False),
     bucket: str | None = BucketQuery,
 ):
     """Per-stock risk analysis only. Bucket scopes the position-sizing
     inputs (current holdings + portfolio value)."""
-    return await get_stock_analysis(
-        ticker,
+    symbol = _validate_ticker(ticker)
+    is_owner = viewer_of(request).is_owner
+    report = await get_stock_analysis(
+        symbol,
         refresh=refresh,
         agents=["risk"],
         bucket=validate_bucket(bucket),
+        allow_compute=is_owner,
     )
+    return _stock_body(report, symbol, is_owner)
 
 
 @router.get("/portfolio/risk")
 async def portfolio_risk(
+    request: Request,
     refresh: bool = Query(False, description="Force fresh risk computation"),
     bucket: str | None = BucketQuery,
 ):
     """Portfolio-wide risk analysis (VaR, concentration, correlation).
 
     Pass ``?bucket=<name>`` to scope risk to a single strategy bucket.
-    Each bucket has its own cache entry.
+    Each bucket has its own cache entry. Non-owners only read a saved row,
+    without the dollar VaR fields.
     """
-    return await get_portfolio_risk(refresh=refresh, bucket=validate_bucket(bucket))
+    is_owner = viewer_of(request).is_owner
+    report = await get_portfolio_risk(
+        refresh=refresh, bucket=validate_bucket(bucket), allow_compute=is_owner
+    )
+    if report is None:
+        return {"available": False}
+    return {**(report if is_owner else guest_risk(report)), "available": True}

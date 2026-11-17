@@ -330,3 +330,79 @@ def redact(obj: Any, viewer: Viewer) -> Any:
     if viewer.sees_money:
         return obj
     return _scrub(obj)
+
+# ---------------------------------------------------------------------------
+# Cached analysis and risk JSON (no response model): explicit allowlists.
+# A key not listed here is dropped for non-owners, so a field added later stays
+# hidden until someone allows it. Nested objects each have their own set.
+# ---------------------------------------------------------------------------
+GUEST_ANALYSIS_KEYS = _fs(
+    "ticker",
+    "overall_signal",
+    "overall_confidence",
+    "bull_bear_score",
+    "agent_signals",
+    "summary",
+    "data_sources",
+    "computed_at",
+    "model_used",
+)
+# One AnalystSignal. `metrics` is agent-defined indicator output (RSI, volatility, per-share
+# values, percentages); no agent reads the position, so it carries no sizes (inventory 2a).
+GUEST_SIGNAL_KEYS = _fs("agent_id", "signal", "confidence", "reasoning", "metrics")
+# PortfolioRiskReport without var_95_1d and var_95_5d (dollars).
+GUEST_RISK_KEYS = _fs(
+    "var_95_1d_pct",
+    "var_95_5d_pct",
+    "concentration_hhi",
+    "diversification_ratio",
+    "correlation_matrix",
+    "top_risk_contributors",
+    "sector_exposure",
+    "computed_at",
+    "data_sources",
+)
+# One entry of top_risk_contributors.
+GUEST_RISK_CONTRIBUTOR_KEYS = _fs("ticker", "weight_pct", "annualized_vol", "contribution_pct")
+
+
+def _keep(obj: Any, allowed: frozenset[str]) -> dict[str, Any]:
+    return {k: v for k, v in obj.items() if k in allowed} if isinstance(obj, dict) else {}
+
+
+def _clean_sources(sources: Any) -> Any:
+    """`Portfolio positions (...)` becomes plain `Portfolio positions` (old rows carried a share count)."""
+    if not isinstance(sources, list):
+        return sources
+    return [
+        "Portfolio positions"
+        if isinstance(s, str) and s.strip().lower().startswith("portfolio positions")
+        else s
+        for s in sources
+    ]
+
+
+def guest_analysis(report: dict[str, Any]) -> dict[str, Any]:
+    """A cached ConsensusReport as a non-owner may see it."""
+    out = _keep(report, GUEST_ANALYSIS_KEYS)
+    if "agent_signals" in out:
+        signals = out["agent_signals"]
+        out["agent_signals"] = (
+            [_keep(s, GUEST_SIGNAL_KEYS) for s in signals] if isinstance(signals, list) else signals
+        )
+    if "data_sources" in out:
+        out["data_sources"] = _clean_sources(out["data_sources"])
+    return out
+
+
+def guest_risk(report: dict[str, Any]) -> dict[str, Any]:
+    """A cached PortfolioRiskReport as a non-owner may see it."""
+    out = _keep(report, GUEST_RISK_KEYS)
+    if "top_risk_contributors" in out:
+        rows = out["top_risk_contributors"]
+        out["top_risk_contributors"] = (
+            [_keep(r, GUEST_RISK_CONTRIBUTOR_KEYS) for r in rows] if isinstance(rows, list) else rows
+        )
+    if "data_sources" in out:
+        out["data_sources"] = _clean_sources(out["data_sources"])
+    return out

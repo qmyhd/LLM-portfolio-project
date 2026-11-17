@@ -65,7 +65,7 @@ def test_get_stock_analysis_refresh(client):
     assert resp.status_code == 200
     # bucket=None is the unfiltered default; routes pass it explicitly now
     # so the orchestrator caches under bucket='all'.
-    mock_fn.assert_called_once_with("AAPL", refresh=True, agents=None, bucket=None)
+    mock_fn.assert_called_once_with("AAPL", refresh=True, agents=None, bucket=None, allow_compute=True)
 
 
 def test_get_stock_analysis_technical(client):
@@ -89,7 +89,7 @@ def test_get_stock_analysis_technical(client):
 
     assert resp.status_code == 200
     mock_fn.assert_called_once_with(
-        "TSLA", refresh=False, agents=["technical"], bucket=None,
+        "TSLA", refresh=False, agents=["technical"], bucket=None, allow_compute=True,
     )
 
 

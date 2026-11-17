@@ -277,8 +277,7 @@ def _assemble_input(
                     unrealized_pnl=unrealized_pnl,
                     unrealized_pnl_pct=unrealized_pnl_pct,
                 )
-                scope = f"bucket={bucket}" if bucket else "all buckets"
-                data_sources.append(f"Portfolio positions ({qty:g} shares, {scope})")
+                data_sources.append("Portfolio positions")
     except Exception:
         logger.warning("Failed to fetch position for %s", ticker_upper, exc_info=True)
 
@@ -424,7 +423,8 @@ async def get_stock_analysis(
     refresh: bool = False,
     agents: list[str] | None = None,
     bucket: str | None = None,
-) -> dict:
+    allow_compute: bool = True,
+) -> dict | None:
     """Main entry point for stock analysis.
 
     1. Check cache (unless refresh=True)
@@ -439,8 +439,16 @@ async def get_stock_analysis(
         bucket: Strategy bucket filter (long_term/swing/day/retirement/other).
             Scopes the position context and portfolio value fed to the
             risk agent. None = portfolio-wide (cached under 'all').
+        allow_compute: False for non-owners. Only the saved row for exactly
+            this (ticker, agents, bucket) is read: a missing row returns None,
+            a stale row is returned as is, and nothing is computed, scheduled
+            or refreshed (``refresh`` is ignored).
     """
     analysis_type = "full" if not agents else ",".join(sorted(agents))
+
+    if not allow_compute:
+        cached = _check_cache(ticker, analysis_type, bucket=bucket)
+        return cached["result"] if cached else None
 
     if not refresh:
         cached = _check_cache(ticker, analysis_type, bucket=bucket)
@@ -503,7 +511,8 @@ async def _compute_analysis(
 async def get_portfolio_risk(
     refresh: bool = False,
     bucket: str | None = None,
-) -> dict:
+    allow_compute: bool = True,
+) -> dict | None:
     """Compute portfolio-wide risk metrics.
 
     Fetches positions, gets OHLCV for top 15 holdings by market value,
@@ -511,12 +520,16 @@ async def get_portfolio_risk(
     computation is scoped to accounts in that bucket (long_term, swing,
     day, retirement, other). Result is cached per bucket — passing None
     or 'all' caches under bucket='all' for the portfolio-wide view.
+
+    With ``allow_compute=False`` (non-owners) only the saved row is read: fresh
+    or stale it is returned as is, a missing row returns None, and nothing is
+    computed (``refresh`` is ignored).
     """
     # Cache key uses 'all' to represent the unfiltered (portfolio-wide) entry.
     cache_bucket = bucket if bucket else "all"
 
     # Check cache
-    if not refresh:
+    if not refresh or not allow_compute:
         rows = execute_sql(
             """
             SELECT result, expires_at
@@ -533,11 +546,13 @@ async def get_portfolio_risk(
             now = datetime.now(tz=timezone.utc)
             if hasattr(expires_at, "tzinfo") and expires_at.tzinfo is None:
                 expires_at = expires_at.replace(tzinfo=timezone.utc)
-            if now < expires_at:
+            if now < expires_at or not allow_compute:
                 result = m["result"]
                 if isinstance(result, str):
                     result = json.loads(result)
                 return result
+        if not allow_compute:
+            return None
 
     # Fetch top 15 positions by market value. Filter to:
     # - non-zero quantity
