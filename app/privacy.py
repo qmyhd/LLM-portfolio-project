@@ -347,9 +347,78 @@ GUEST_ANALYSIS_KEYS = _fs(
     "computed_at",
     "model_used",
 )
-# One AnalystSignal. `metrics` is agent-defined indicator output (RSI, volatility, per-share
-# values, percentages); no agent reads the position, so it carries no sizes (inventory 2a).
+# One AnalystSignal. `metrics` is filtered per agent by GUEST_METRICS_KEYS / GUEST_METRICS_NESTED.
 GUEST_SIGNAL_KEYS = _fs("agent_id", "signal", "confidence", "reasoning", "metrics")
+
+# Top-level keys of `metrics` a non-owner may see, by agent id (built from what each agent in
+# src/analysis writes). An agent id not listed gets empty metrics. A key that holds a dict is
+# kept only when it also has an entry in GUEST_METRICS_NESTED; otherwise it is dropped.
+GUEST_METRICS_KEYS: dict[str, frozenset[str]] = {
+    "technical": _fs(
+        "bars_available", "strategies", "rsi_14", "bb_position", "ema_8", "ema_21", "ema_55",
+        "adx", "momentum_1m", "hurst_exponent", "macd_histogram", "macd_signal",
+    ),
+    "fundamental": _fs("profitability", "growth", "financial_health", "valuation"),
+    "valuation": _fs(
+        "current_price", "weighted_gap_pct", "models_used",
+        "owner_earnings", "dcf", "ev_ebitda", "residual_income",
+    ),
+    "sentiment": _fs("discord_ideas", "discord_sentiment", "news", "credibility"),
+    "risk": _fs(
+        "annualized_volatility", "volatility_percentile", "max_drawdown",
+        "position_size_recommendation_pct", "bars_available",
+    ),
+}
+
+# Allowed keys of the dict-valued `metrics` entries. A frozenset is a leaf set (scalars and
+# lists of scalars only); a dict is a branch: key -> None (scalar) | frozenset | dict.
+_SIG = ("signal", "confidence")
+GUEST_METRICS_NESTED: dict[str, dict[str, Any]] = {
+    "technical": {
+        "strategies": {
+            "trend": _fs(*_SIG, "ema_8", "ema_21", "ema_55", "adx"),
+            "mean_reversion": _fs(*_SIG, "z_score", "rsi_14", "rsi_28", "bb_position"),
+            "momentum": _fs(
+                *_SIG, "momentum_1m", "momentum_3m", "momentum_6m", "volume_ratio", "momentum_score"
+            ),
+            "volatility": _fs(*_SIG, "annualized_vol", "vol_regime", "vol_z_score", "atr_ratio"),
+            "stat_arb": _fs(*_SIG, "hurst_exponent", "skewness", "kurtosis"),
+        },
+    },
+    "fundamental": {
+        "profitability": {
+            **dict.fromkeys((*_SIG, "roe", "net_margin", "roa")),
+            "scores": _fs("roe", "net_margin", "roa"),
+        },
+        "growth": _fs(*_SIG, "peg_ratio", "dividend_yield"),
+        "financial_health": _fs(*_SIG, "current_ratio", "debt_to_equity", "fcf_to_eps"),
+        "valuation": _fs(*_SIG, "pe_ratio", "price_to_book", "price_to_sales"),
+    },
+    "valuation": {
+        "owner_earnings": _fs("model", "owner_earnings", "intrinsic_value", "gap_pct"),
+        "dcf": {
+            **dict.fromkeys(("model", "wacc", "intrinsic_value", "gap_pct")),
+            "scenarios": _fs("bear", "base", "bull"),
+        },
+        "ev_ebitda": _fs("model", "ebitda", "ev_multiple", "intrinsic_value", "gap_pct"),
+        "residual_income": _fs("model", "book_value_ps", "roe", "intrinsic_value", "gap_pct"),
+    },
+    "sentiment": {
+        "discord_ideas": {
+            **dict.fromkeys((
+                *_SIG, "idea_count", "bullish_count", "bearish_count", "bullish_pct",
+                "avg_confidence", "weighted_score",
+            )),
+            "credibility": _fs("baseline_score", "adjusted_score", "delta"),  # no contributors
+        },
+        "discord_sentiment": _fs(*_SIG, "message_count", "compound_score"),
+        "news": _fs(*_SIG, "article_count", "avg_sentiment"),
+        "credibility": _fs("baseline_score", "adjusted_score", "delta"),
+    },
+}
+
+# Belt and braces: no key containing one of these survives at any depth, whatever the sets say.
+_IDENTITY_MARKERS = ("author", "person", "name", "contributor", "user")
 # PortfolioRiskReport without var_95_1d and var_95_5d (dollars).
 GUEST_RISK_KEYS = _fs(
     "var_95_1d_pct",
@@ -382,13 +451,50 @@ def _clean_sources(sources: Any) -> Any:
     ]
 
 
+def _filter_metrics(value: Any, spec: Any) -> Any:
+    if not isinstance(value, dict):
+        return None
+    out: dict[str, Any] = {}
+    for key, v in value.items():
+        if any(m in key.lower() for m in _IDENTITY_MARKERS):
+            continue
+        if isinstance(spec, frozenset):
+            if key in spec and not isinstance(v, dict):
+                out[key] = v
+        elif key in spec:
+            sub = spec[key]
+            if sub is None:
+                if not isinstance(v, dict):
+                    out[key] = v
+            elif isinstance(v, dict):
+                out[key] = _filter_metrics(v, sub)
+    return out
+
+
+def guest_metrics(agent_id: Any, metrics: Any) -> dict[str, Any]:
+    """A signal's `metrics` for a non-owner: per-agent allowlist, empty for an unknown agent."""
+    top = GUEST_METRICS_KEYS.get(agent_id) if isinstance(agent_id, str) else None
+    if top is None or not isinstance(metrics, dict):
+        return {}
+    nested = GUEST_METRICS_NESTED.get(agent_id, {})
+    spec: dict[str, Any] = {k: nested.get(k) for k in top}
+    return _filter_metrics(metrics, spec)
+
+
+def _guest_signal(sig: Any) -> dict[str, Any]:
+    out = _keep(sig, GUEST_SIGNAL_KEYS)
+    if "metrics" in out:
+        out["metrics"] = guest_metrics(out.get("agent_id"), out["metrics"])
+    return out
+
+
 def guest_analysis(report: dict[str, Any]) -> dict[str, Any]:
     """A cached ConsensusReport as a non-owner may see it."""
     out = _keep(report, GUEST_ANALYSIS_KEYS)
     if "agent_signals" in out:
         signals = out["agent_signals"]
         out["agent_signals"] = (
-            [_keep(s, GUEST_SIGNAL_KEYS) for s in signals] if isinstance(signals, list) else signals
+            [_guest_signal(s) for s in signals] if isinstance(signals, list) else signals
         )
     if "data_sources" in out:
         out["data_sources"] = _clean_sources(out["data_sources"])

@@ -11,7 +11,7 @@ from __future__ import annotations
 
 import logging
 
-from fastapi import APIRouter, Query, Request
+from fastapi import APIRouter, HTTPException, Query, Request
 from pydantic import BaseModel
 
 from app.privacy import guest_analysis, guest_risk, viewer_of
@@ -22,6 +22,20 @@ from src.bucket import BucketQuery, validate_bucket
 logger = logging.getLogger(__name__)
 
 router = APIRouter()
+
+
+MAX_AGENTS_LEN = 200
+MAX_AGENTS_ITEMS = 10
+
+
+def _parse_agents(agents: str | None) -> list[str] | None:
+    """Split the comma-separated subset; 400 when over 200 characters or 10 items."""
+    if not agents:
+        return None
+    items = [a.strip() for a in agents.split(",")]
+    if len(agents) > MAX_AGENTS_LEN or len(items) > MAX_AGENTS_ITEMS:
+        raise HTTPException(status_code=400, detail="Invalid agents")
+    return items
 
 
 def _stock_body(report: dict | None, symbol: str, is_owner: bool) -> dict:
@@ -50,7 +64,7 @@ async def stock_analysis(
     """
     symbol = _validate_ticker(ticker)
     is_owner = viewer_of(request).is_owner
-    agent_list = [a.strip() for a in agents.split(",")] if agents else None
+    agent_list = _parse_agents(agents)
     report = await get_stock_analysis(
         symbol,
         refresh=refresh,

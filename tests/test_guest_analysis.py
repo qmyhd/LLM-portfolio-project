@@ -182,6 +182,85 @@ def test_guest_refresh_flag_is_refused_before_the_handler(run):
     assert_nothing_started(mocks)
 
 
+SENTIMENT_ROW = {
+    **OLD_STOCK_ROW,
+    "agent_signals": [
+        {
+            "agent_id": "sentiment",
+            "signal": "bullish",
+            "confidence": 0.6,
+            "reasoning": "bullish (60%)",
+            "metrics": {
+                "discord_ideas": {
+                    "signal": "bullish", "confidence": 0.6, "idea_count": 4, "bullish_pct": 75.0,
+                    "weighted_score": 0.5,
+                    "credibility": {
+                        "baseline_score": 0.4, "adjusted_score": 0.5, "delta": 0.1,
+                        "contributors": [
+                            {"author_id": "123456789012345678", "person": "Secret Person",
+                             "tiers": ["a"], "effective_mult": 1.2}
+                        ],
+                    },
+                },
+                "credibility": {
+                    "adjusted_score": 0.5,
+                    "contributors": [{"author_id": "123456789012345678", "person": "Secret Person"}],
+                },
+                "news": {"signal": "neutral", "confidence": 0.0, "article_count": 2, "avg_sentiment": 0.1},
+            },
+        },
+        {
+            "agent_id": "technical",
+            "signal": "neutral",
+            "confidence": 0.5,
+            "reasoning": "neutral",
+            "metrics": {"rsi_14": 55.5, "strategies": {"trend": {"signal": "bullish", "adx": 20.0, "future_metric": 77.77}},
+                        "future_metric": 77.77},
+        },
+        {"agent_id": "mystery", "signal": "neutral", "confidence": 0.1, "reasoning": "x", "metrics": {"rsi_14": 1.0}},
+    ],
+}
+METRIC_SENTINELS = ("123456789012345678", "Secret Person", "77.77", "future_metric", "contributors")
+
+
+def test_guest_metrics_are_allowlisted_per_agent(run):
+    resp, mocks = run("guest", "/stocks/NVDA/analysis", stock_rows={KEY: (SENTIMENT_ROW, FRESH)})
+    for s in METRIC_SENTINELS:
+        assert s not in resp.text, s
+    sig = {x["agent_id"]: x for x in resp.json()["agent_signals"]}
+    assert sig["sentiment"]["metrics"]["discord_ideas"]["idea_count"] == 4
+    assert sig["sentiment"]["metrics"]["discord_ideas"]["credibility"] == {
+        "baseline_score": 0.4, "adjusted_score": 0.5, "delta": 0.1,
+    }
+    assert sig["sentiment"]["metrics"]["credibility"] == {"adjusted_score": 0.5}
+    assert sig["technical"]["metrics"]["rsi_14"] == 55.5
+    assert sig["technical"]["metrics"]["strategies"] == {"trend": {"signal": "bullish", "adx": 20.0}}
+    assert sig["mystery"]["metrics"] == {}
+    assert_nothing_started(mocks)
+
+
+def test_owner_metrics_unchanged(run):
+    resp, _ = run("owner", "/stocks/NVDA/analysis", stock_rows={KEY: (SENTIMENT_ROW, FRESH)})
+    assert resp.json() == {**SENTIMENT_ROW, "available": True}
+    for s in METRIC_SENTINELS:
+        assert s in resp.text
+
+
+@pytest.mark.parametrize("role", ["guest", "owner"])
+@pytest.mark.parametrize("agents", ["a" * 201, ",".join(["risk"] * 11)])
+def test_agents_param_is_capped(run, role, agents):
+    resp, mocks = run(role, f"/stocks/NVDA/analysis?agents={agents}")
+    assert resp.status_code == 400
+    for name in WORK:
+        assert not mocks[name].called
+    assert mocks["sql"] == []
+
+
+def test_agents_param_at_the_cap_is_accepted(run):
+    resp, _ = run("guest", "/stocks/NVDA/analysis?agents=" + ",".join(["risk"] * 10))
+    assert resp.status_code == 200
+
+
 # --- non-owner: nothing saved for this exact key ---------------------------------------------
 
 
