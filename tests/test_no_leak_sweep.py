@@ -264,6 +264,10 @@ def _value(name: str, expr: str, ctx: dict[str, Any]) -> Any:
         return DESCRIPTION if "activities" in ctx["sql"].lower() else "A description."
     if n in BOT_TEXT_NAMES:
         return BOT_TEXT if bot_row else "A human wrote this."
+    if "user_ideas" in ctx["sql"].lower() and n == "author":
+        return "discord-handle"  # shown with the note itself (accepted gap); the id is what is private
+    if "user_ideas" in ctx["sql"].lower() and n == "author_id":
+        return AUTHOR_ID
     if n in BLOB_NAMES:
         return _blob_for(ctx["sql"])
     if n == "tags" or n == "symbols" or n == "labels":
@@ -416,7 +420,7 @@ def select_items(sql: str) -> list[tuple[str, str]]:
 _ALL_NAMES = sorted(
     QUANTITY_NAMES | DOLLAR_NAMES | CASH_NAMES | TOTAL_NAMES | PRICE_NAMES | ACCOUNT_ID_NAMES
     | ACCOUNT_NAME_NAMES | DESCRIPTION_NAMES | BOT_TEXT_NAMES | PERCENT_NAMES | BLOB_NAMES
-    | TICKER_NAMES | {"id", "is_bot", "bucket", "expires_at", "computed_at", "created_at", "total"}
+    | TICKER_NAMES | {"id", "author", "author_id", "is_bot", "bucket", "expires_at", "computed_at", "created_at", "total"}
 )
 
 
@@ -657,12 +661,6 @@ NOT_EXERCISED: dict[str, str] = {
     "GET /auth/me": "echoes the caller's own role and email; no portfolio data",
     "GET /credibility/categories": "public category labels; no portfolio data",
     "GET /credibility/tier-multipliers": "public scoring constants; no portfolio data",
-    "GET /ideas": "saved ideas: free text and tickers, no sizes (raw Discord notes are the accepted gap)",
-    "GET /ideas/timeline": "same rows as /ideas",
-    "GET /identities/unmatched": "Discord handles awaiting a person; no portfolio data",
-    "GET /people": "people directory (names, tiers); no portfolio data",
-    "GET /people/{id}": "one person's public profile; no portfolio data",
-    "GET /people/{id}/revisions": "edit history of a person row; no portfolio data",
     "GET /portfolio/return-series": "percent return series only; weights are computed inside and never returned",
     "GET /portfolio/sparklines": "per-share closes and dates; public market data",
     "GET /profiles": "which (symbol, bucket) pairs have a profile or are held; no sizes",
@@ -679,6 +677,9 @@ NOT_EXERCISED: dict[str, str] = {
     "GET /watchlist": "market prices and volume for a fixed ticker list",
 }
 
+# Routes whose private field is the Discord author id of a saved idea, not a size.
+AUTHOR_ID_ROUTES = {"GET /ideas", "GET /ideas/timeline", "GET /ideas/{idea_id}/context"}
+
 # Routes the inventory (section 1) lists private fields for, plus the routes that serve
 # Discord message text (bot rows). None of these may sit in NOT_EXERCISED.
 INVENTORY_PRIVATE = {
@@ -689,7 +690,7 @@ INVENTORY_PRIVATE = {
     "GET /trades/recent", "POST /stocks/{ticker}/chat", "GET /stocks/{ticker}/profile",
     "GET /stocks/{ticker}/profile/revisions", "GET /ideas/discord-parsed", "GET /ideas/{idea_id}/context",
     "GET /stocks/{ticker}/ideas", "GET /stocks/{ticker}/ideas/{message_id}/context",
-    "GET /sentiment/messages", "GET /sentiment/feed",
+    "GET /sentiment/messages", "GET /sentiment/feed", "GET /ideas", "GET /ideas/timeline",
 }
 
 
@@ -717,9 +718,55 @@ ROUTE_QUERY: dict[tuple[str, str], dict[str, str]] = {
     ("GET", "/stocks/{ticker}/profile"): {"bucket": "long_term"},
     ("GET", "/stocks/{ticker}/profile/revisions"): {"bucket": "long_term"},
 }
+# Optional-parameter variants, each called as every role in addition to the plain call. They are the
+# switches that change what a handler computes: recon metadata, account and asset-class filters,
+# hidden-row flags, type filters. `bucket` is added automatically wherever a route takes it.
+VARIANTS: dict[tuple[str, str], list[dict[str, str]]] = {
+    ("GET", "/portfolio"): [
+        {"recon": "1"},
+        {"account_id": "some-account"},
+        {"asset_class": "Common Stock"},
+        {"recon": "1", "account_id": "some-account", "asset_class": "Common Stock"},
+    ],
+    ("GET", "/portfolio/movers"): [{"limit": "50"}],
+    ("GET", "/orders"): [
+        {"include_drip": "1"},
+        {"status": "FILLED", "ticker": TICKER, "include_drip": "true"},
+    ],
+    ("GET", "/activities"): [
+        {"activity_type": "CONTRIBUTION"},
+        {"symbol": TICKER, "start_date": "2026-01-01", "end_date": "2026-12-31"},
+    ],
+    ("GET", "/trades/recent"): [{"types": "all"}, {"types": "all", "days": "365"}],
+    ("GET", "/stocks/{ticker}/ideas"): [{"direction": "BUY"}],
+    ("GET", "/stocks/{ticker}/ideas/{message_id}/context"): [{"context_window": "20"}],
+    ("GET", "/stocks/{ticker}/ohlcv"): [{"period": "MAX"}, {"period": "1Y"}],
+    ("GET", "/stocks/{ticker}/analysis"): [{"agents": "technical,sentiment"}, {"refresh": "false"}],
+    ("GET", "/stocks/{ticker}/analysis/technical"): [{"refresh": "false"}],
+    ("GET", "/stocks/{ticker}/analysis/risk"): [{"refresh": "false"}],
+    ("GET", "/portfolio/risk"): [{"refresh": "false"}],
+    ("GET", "/ideas"): [{"symbol": TICKER, "q": "nvda"}],
+    ("GET", "/ideas/timeline"): [{"author": "someone", "symbol": TICKER}],
+    ("GET", "/ideas/discord-parsed"): [{"include_noise": "1"}, {"review_status": "unreviewed"}],
+    ("GET", "/ideas/{idea_id}/context"): [{"context_window": "20"}],
+    ("GET", "/sentiment/messages"): [{"cursor": "1", "limit": "100"}],
+    ("GET", "/sentiment/feed"): [{"channel_type": "ideas", "days": "365"}],
+    ("GET", "/profiles"): [{"queue": "1"}],
+}
 
 
-def build_url(app, method: str, path: str) -> str:
+def query_variants(app, method: str, path: str) -> list[dict[str, str]]:
+    """The plain call (empty dict) first, then the declared variants, then `bucket` where accepted."""
+    route = _route_for(app, method, path)
+    variants: list[dict[str, str]] = [{}, *VARIANTS.get((method, path), [])]
+    if any(f.name == "bucket" for f in route.dependant.query_params) and (
+        "bucket" not in ROUTE_QUERY.get((method, path), {})
+    ):
+        variants.append({"bucket": "long_term"})
+    return variants
+
+
+def build_url(app, method: str, path: str, extra: dict[str, str] | None = None) -> str:
     """The route's path filled from the sample map (by the parameter's type), plus required query values."""
     route = _route_for(app, method, path)
     values: dict[str, str] = {}
@@ -732,7 +779,7 @@ def build_url(app, method: str, path: str) -> str:
         else:
             values[f.name] = PATH_SAMPLES.get(f.name, "1")
     url = re.sub(r"\{(\w+)\}", lambda m: values[m.group(1)], path)
-    query = dict(ROUTE_QUERY.get((method, path), {}))
+    query = {**ROUTE_QUERY.get((method, path), {}), **(extra or {})}
     for f in route.dependant.query_params:
         if f.field_info.is_required() and f.name not in query:
             query[f.name] = QUERY_SAMPLES.get(f.name, "1")
@@ -749,16 +796,33 @@ def _client(app, role: str, strict: bool = False) -> TestClient:
     return TestClient(app, raise_server_exceptions=strict, headers={"X-App-User": SAMPLE_UUID})
 
 
-def call(app, role: str, method: str, path: str, strict: bool = False):
+def call(app, role: str, method: str, path: str, extra: dict[str, str] | None = None, strict: bool = False):
     client = _client(app, role, strict)
-    url = build_url(app, method, path)
+    url = build_url(app, method, path, extra)
     if method == "POST":
         return client.post(url, json={"message": "hello"})
     return client.get(url)
 
 
+# Numeric sentinels. Derived values are what the routes compute from the seed (two rows of
+# 7.7777 at 165.36 merge to 15.5554 shares; totals add the cash), so a route that builds a
+# dollar or share figure from private inputs still matches one of them.
+NUMERIC_SENTINELS = (
+    "7.7777", "12345.67", "98765.43", "4321.09",
+    "15.5554", "1286.12", "2572.24", "6893.33", "24691.34", "7.78", "15.56",
+)
+MONEY_SENTINELS = NUMERIC_SENTINELS  # a dollar or share-count value, original or derived
+
+
+def _numeric_hits(text: str, token: str) -> bool:
+    """token appears in text as a whole number (not inside a longer run of digits or a decimal)."""
+    return re.search(rf"(?<![\d.]){re.escape(token)}(?!\d)", text) is not None
+
+
 def sentinels_in(text: str) -> list[str]:
-    return [s for s in SENTINELS if s in text]
+    hits = [s for s in SENTINELS if s not in NUMERIC_SENTINELS and s in text]
+    hits += [s for s in NUMERIC_SENTINELS if _numeric_hits(text, s)]
+    return hits
 
 
 @pytest.fixture
@@ -771,8 +835,15 @@ def app_obj():
     app.dependency_overrides.update(saved)
 
 
-def route_key(method: str, path: str) -> str:
-    return f"{method} {path}"
+def route_key(method: str, path: str, extra: dict[str, str] | None = None) -> str:
+    key = f"{method} {path}"
+    if extra:
+        key += "?" + "&".join(f"{k}={v}" for k, v in extra.items())
+    return key
+
+
+def base_key(key: str) -> str:
+    return key.split("?")[0]
 
 
 # --------------------------------------------------------------------------------------
@@ -801,10 +872,67 @@ QTY_PRICE_PAIRS = [
 ]
 # Every private field name in privacy.PRIVATE. A non-owner object may carry these only as null.
 PRIVATE_NAMES = frozenset().union(*PRIVATE.values())
-# (route, key) pairs where a private name holds public content in another model; each needs a reason.
-PUBLIC_NAME_CLASH: dict[tuple[str, str], str] = {
-    ("GET /credibility/categories", "description"): "a category's own description text, not a broker description",
-    ("GET /portfolio", "equity"): "an asset-type key inside summary.assetBreakdownPct, where it holds a percentage",
+# (route, JSON path of the object, key) where a private name holds public content; each needs a reason.
+PUBLIC_NAME_CLASH: dict[tuple[str, str, str], str] = {
+    ("GET /credibility/categories", "$.categories[]", "description"): "a category's own description text, not a broker description",
+    ("GET /portfolio", "$.summary.assetBreakdownPct", "equity"): "an asset-type key of the percentage map (summary.assetBreakdown.equity is the dollar one and stays private)",
+}
+
+# Numeric keys a non-owner may see: percentages, per-share prices and price levels, counts,
+# ratios and scores, ids, ranks, years. Reviewed by hand against every guest response; a key
+# that could hold the owner's dollars or a share count must NOT be added here.
+NUMERIC_OK: dict[str, str] = {
+    **dict.fromkeys(
+        (
+            "price", "averageBuyPrice", "currentPrice", "avgBuyPrice", "avgCost", "executionPrice",
+            "limitPrice", "stopPrice", "previousClose", "previousClosePrice", "latestClosePrice",
+            "yearHigh", "yearLow", "open", "high", "low", "close", "closes", "fxRate", "marketCap",
+            "peRatio", "pay", "yearBorn", "volume", "avgVolume30d",
+        ),
+        "a per-share or market price level, or public market data",
+    ),
+    **dict.fromkeys(
+        (
+            "tradePct", "portfolioPct", "portfolioDiversity", "positionWeightPct", "weightPct",
+            "currentWeightPct", "cashWeightPct", "dayChangePercent", "dayChangePct", "dailyChangePct",
+            "openPnlPercent", "openPnlPct", "unrealizedPLPercent", "unrealizedPnlPct", "realizedPnlPct",
+            "returnPct", "periodReturnPct", "bullishPct", "bearishPct", "neutralPct",
+            "bullishMentionPct", "bearishMentionPct", "neutralMentionPct", "winRate", "best", "worst",
+            "var_95_1d_pct", "var_95_5d_pct", "weight_pct", "contribution_pct",
+        ),
+        "a percentage",
+    ),
+    **dict.fromkeys(
+        (
+            "total", "totalMentions", "totalMentionCount", "mentionCount30d", "mentionCount7d",
+            "totalOrdersCount", "buyOrdersCount", "sellOrdersCount", "labelTradeExecutionCount",
+            "labelTradePlanCount", "labelTechnicalAnalysisCount", "labelOptionsCount",
+            "labelCatalystNewsCount", "positionsCount", "tradeCount", "idea_count", "parsedCount",
+            "rawCount", "parsedIdeas", "pending", "ok", "error", "skipped", "noise", "backlogDays",
+            "appUsersCount", "ownerEmailsCount", "avgHoldDays",
+        ),
+        "a count or a duration",
+    ),
+    **dict.fromkeys(
+        (
+            "confidence", "overall_confidence", "bull_bear_score", "adjusted_score", "baseline_score",
+            "delta", "sentimentScore", "avgSentimentScore", "avgSentimentScore30d", "avgSentimentScore7d",
+            "annualized_vol", "annualized_volatility", "concentration_hhi", "diversification_ratio",
+            "conviction", "sortOrder",
+        ),
+        "a score, ratio or volatility",
+    ),
+    **dict.fromkeys(
+        ("id", "personId", "attributedPersonId", "stockThesisProfileId", "startSeconds", "endSeconds"),
+        "an id or a video timestamp",
+    ),
+}
+# Keys whose children are dynamic names (tickers, asset types, sectors, tiers) holding public numbers.
+NUMERIC_MAPS: dict[str, str] = {
+    "assetBreakdownPct": "asset type -> percentage of the positions total",
+    "sector_exposure": "sector -> weight percentage",
+    "correlation_matrix": "ticker pair -> correlation",
+    "multipliers": "tier -> credibility multiplier",
 }
 
 
@@ -819,15 +947,34 @@ def walk_objects(node: Any, path: str = "$"):
             yield from walk_objects(v, f"{path}[]")
 
 
+def walk_numbers(node: Any, key: str | None = None, chain: tuple[str, ...] = (), path: str = "$"):
+    """(path, nearest key, ancestor keys, value) for every number (not bool) in `node`."""
+    if isinstance(node, bool):
+        return
+    if isinstance(node, (int, float)):
+        yield path, key, chain, node
+    elif isinstance(node, dict):
+        for k, v in node.items():
+            yield from walk_numbers(v, k, (*chain, k), f"{path}.{k}")
+    elif isinstance(node, list):
+        for v in node:
+            yield from walk_numbers(v, key, chain, f"{path}[]")
+
+
 def structural_problems(route: str, payload: Any) -> list[str]:
+    base = base_key(route)
     problems = []
     for path, obj in walk_objects(payload):
         for a, b in DOLLAR_PCT_PAIRS + QTY_PRICE_PAIRS:
             if obj.get(a) is not None and obj.get(b) is not None:
                 problems.append(f"{route} {path}: holds both {a} and {b}")
         for name in PRIVATE_NAMES:
-            if obj.get(name) is not None and (route, name) not in PUBLIC_NAME_CLASH:
+            if obj.get(name) is not None and (base, path, name) not in PUBLIC_NAME_CLASH:
                 problems.append(f"{route} {path}: private field {name} is not null")
+    for path, key, chain, value in walk_numbers(payload):
+        if key in NUMERIC_OK or any(k in NUMERIC_MAPS for k in chain):
+            continue
+        problems.append(f"{route} {path}: number {value!r} under {key!r}, which is not on the public numeric allowlist")
     return problems
 
 
@@ -837,24 +984,48 @@ def structural_problems(route: str, payload: Any) -> list[str]:
 
 
 def sweep(app, role: str) -> dict[str, tuple[int, str, Any]]:
-    """Call every guest route as `role`; {route key: (status, raw text, parsed JSON or None)}."""
+    """Call every guest route and each of its variants as `role`; {key: (status, raw text, parsed JSON or None)}."""
     out = {}
     for method, path in guest_routes(app):
-        r = call(app, role, method, path)
-        try:
-            data = r.json()
-        except ValueError:
-            data = None
-        out[route_key(method, path)] = (r.status_code, r.text, data)
+        for extra in query_variants(app, method, path):
+            r = call(app, role, method, path, extra)
+            try:
+                data = r.json()
+            except ValueError:
+                data = None
+            out[route_key(method, path, extra)] = (r.status_code, r.text, data)
     return out
+
+
+def test_no_role_between_guest_and_owner(app_obj):
+    """A route needing a role strictly between guest and owner would be skipped by the sweep; none may exist."""
+    from app.identity import ROLE_RANK
+
+    low, high = ROLE_RANK["guest"], ROLE_RANK["owner"]
+    assert not [r for r, k in ROLE_RANK.items() if low < k < high], "a role ranks between guest and owner"
+    odd = []
+    for r in app_obj.routes:
+        if not isinstance(r, APIRoute) or r.path in OPEN_PATHS:
+            continue
+        for m in r.methods - {"HEAD", "OPTIONS"}:
+            for query in ({}, {"refresh": "true"}):
+                need = required_role(m, r.path, query)
+                if need not in ("guest", "owner"):
+                    odd.append(f"{m} {r.path} needs {need!r}")
+    assert not odd, f"routes the sweep would skip: {odd}"
 
 
 def test_not_exercised_names_real_routes(app_obj):
     keys = {route_key(m, p) for m, p in guest_routes(app_obj)}
-    assert len(keys) >= 45, f"only {len(keys)} guest routes found"
+    assert len(keys) >= 40, f"only {len(keys)} guest routes found"
     assert not set(NOT_EXERCISED) - keys, f"unknown routes in NOT_EXERCISED: {set(NOT_EXERCISED) - keys}"
     assert not set(NOT_EXERCISED) & INVENTORY_PRIVATE, "an inventory route with private fields is NOT_EXERCISED"
     assert all(NOT_EXERCISED.values()), "every NOT_EXERCISED entry needs a reason"
+    assert not INVENTORY_PRIVATE - keys, f"INVENTORY_PRIVATE names unknown routes: {INVENTORY_PRIVATE - keys}"
+
+
+def _money_in(text: str) -> bool:
+    return any(_numeric_hits(text, s) for s in MONEY_SENTINELS)
 
 
 def test_owner_control(fake_world, app_obj):
@@ -862,12 +1033,19 @@ def test_owner_control(fake_world, app_obj):
     results = sweep(app_obj, "owner")
     broken = [k for k, (code, _, _) in results.items() if code != 200]
     assert not broken, f"harness gap, route cannot be called with the samples: {broken}"
-    exercised = {k for k, (_, text, _) in results.items() if sentinels_in(text)}
-    unlisted = sorted(set(results) - exercised - set(NOT_EXERCISED))
+    base = {k: v for k, v in results.items() if "?" not in k}
+    exercised = {k for k, (_, text, _) in base.items() if sentinels_in(text)}
+    unlisted = sorted(set(base) - exercised - set(NOT_EXERCISED))
     assert not unlisted, f"owner response holds no sentinel and the route is not in NOT_EXERCISED: {unlisted}"
     stale = sorted(set(NOT_EXERCISED) & exercised)
     assert not stale, f"in NOT_EXERCISED but the owner response holds a sentinel; remove: {stale}"
-    assert not (INVENTORY_PRIVATE - exercised), sorted(INVENTORY_PRIVATE - exercised)
+    # For the routes the inventory lists private fields for, a dollar or share-count sentinel (or a
+    # value derived from them) must reach the owner response; an account name alone proves nothing.
+    # The idea routes carry no sizes; what they hold is the Discord author id, so that is their sentinel.
+    no_money = sorted(k for k in INVENTORY_PRIVATE - AUTHOR_ID_ROUTES if not _money_in(base[k][1]))
+    assert not no_money, f"no dollar or quantity sentinel in the owner response: {no_money}"
+    no_id = sorted(k for k in AUTHOR_ID_ROUTES if AUTHOR_ID not in base[k][1])
+    assert not no_id, f"no Discord author id in the owner response: {no_id}"
 
 
 @pytest.mark.parametrize("role", ["guest", "family"])

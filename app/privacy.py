@@ -74,6 +74,8 @@ PRIVATE: dict[str, frozenset[str]] = {
     "ChartOrder": _fs("quantity"),
     # GET /stocks/{t}/activities
     "StockActivity": _fs("units", "amount", "fee", "description"),
+    # GET /ideas, /ideas/timeline, /ideas/{id}/context: the Discord author id of the note
+    "IdeaOut": _fs("authorId"),
     # GET /stocks/{t}/trades, /trades/recent
     "EnrichedTrade": _fs(
         "units",

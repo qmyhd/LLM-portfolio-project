@@ -22,7 +22,7 @@ from openai import OpenAI
 from pydantic import BaseModel, Field
 from sqlalchemy import text
 
-from app.privacy import guest_human_message_clause, viewer_of
+from app.privacy import guest_human_message_clause, redact, viewer_of
 from src.db import execute_sql, transaction
 from src.discord_ingest import compute_content_hash
 from src.retry_utils import hardened_retry
@@ -309,6 +309,7 @@ def _idea_select_columns() -> str:
 
 @router.get("", response_model=IdeasListResponse)
 async def list_ideas(
+    request: Request,
     symbol: str | None = Query(None, description="Filter by primary symbol"),
     tag: str | None = Query(None, description="Filter by tag"),
     source: str | None = Query(None, description="Filter by source"),
@@ -382,7 +383,9 @@ async def list_ideas(
         ideas_list = [_row_to_idea(row) for row in (rows or [])[:limit]]
         has_more = len(rows or []) > limit
 
-        return IdeasListResponse(ideas=ideas_list, total=total, hasMore=has_more)
+        return redact(
+            IdeasListResponse(ideas=ideas_list, total=total, hasMore=has_more), viewer_of(request)
+        )
 
     except HTTPException:
         raise
@@ -393,6 +396,7 @@ async def list_ideas(
 
 @router.get("/timeline", response_model=TimelineResponse)
 async def ideas_timeline(
+    request: Request,
     source: str | None = Query(None),
     thread_key: str | None = Query(None),
     author: str | None = Query(None),
@@ -428,7 +432,10 @@ async def ideas_timeline(
         params=params,
         fetch_results=True,
     ) or []
-    return TimelineResponse(ideas=[_row_to_idea(row) for row in rows], total=len(rows))
+    return redact(
+        TimelineResponse(ideas=[_row_to_idea(row) for row in rows], total=len(rows)),
+        viewer_of(request),
+    )
 
 
 @router.post("/import/messages", response_model=ImportMessagesResponse, status_code=201)
@@ -1176,8 +1183,11 @@ async def get_idea_context(
                     isParent=cd["message_id"] == idea.originMessageId,
                 ))
 
-    return IdeaContextResponse(
-        idea=idea,
-        parentMessage=parent_msg,
-        contextMessages=context_msgs,
+    return redact(
+        IdeaContextResponse(
+            idea=idea,
+            parentMessage=parent_msg,
+            contextMessages=context_msgs,
+        ),
+        viewer_of(request),
     )

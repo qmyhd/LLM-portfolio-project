@@ -85,6 +85,13 @@ def _stub_handler(monkeypatch, app_obj, method, path, result):
         ("GET", "/portfolio", {}, "guest"),
         ("GET", "/portfolio/equity-curve", {}, "owner"),
         ("GET", "/connections", {}, "owner"),
+        ("GET", "/people", {}, "owner"),
+        ("GET", "/people/{id}", {}, "owner"),
+        ("GET", "/people/{id}/revisions", {}, "owner"),
+        ("GET", "/identities/unmatched", {}, "owner"),
+        ("POST", "/people", {}, "owner"),
+        ("GET", "/credibility/categories", {}, "guest"),
+        ("GET", "/credibility/tier-multipliers", {}, "guest"),
         ("GET", "/stocks/{ticker}/analysis", {"refresh": "true"}, "owner"),
         ("GET", "/stocks/{ticker}/analysis", {}, "guest"),
         ("GET", "/stocks/{ticker}/analysis", {"refresh": "false"}, "guest"),
@@ -108,6 +115,14 @@ def _stub_handler(monkeypatch, app_obj, method, path, result):
 )
 def test_required_role(method, path, query, expected):
     assert required_role(method, path, query) == expected
+
+
+@pytest.mark.parametrize("role", ["guest", "family"])
+def test_people_pages_are_owner_only_through_the_app(client_as, role):
+    c = client_as(role)
+    for url in ("/people", "/people/1", "/people/1/revisions", "/identities/unmatched"):
+        r = c.get(url)
+        assert (r.status_code, r.json()["detail"]) == (403, OWNER_MSG), url
 
 
 def test_repeated_refresh_param_any_truthy_requires_owner():

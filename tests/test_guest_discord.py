@@ -273,3 +273,50 @@ def test_chat_ideas_query_uses_the_shared_clause(as_role, role):
     _chat(as_role(role), [], seen=seen)
     ideas_sql = next(q for q in seen if "FROM discord_parsed_ideas" in q)
     assert CLAUSE in ideas_sql
+
+
+# ---------------------------------------------------------------------------
+# Saved ideas carry the Discord author id: owner only.
+# ---------------------------------------------------------------------------
+
+IDEA_ROW = Row(
+    id="11111111-1111-1111-1111-111111111111", symbol="NVDA", symbols=["NVDA"], content="A note",
+    source="discord", status="draft", tags=[], origin_message_id="100", title=None, source_url=None,
+    source_created_at=None, author="handle", author_id="123456789012345678", platform_message_id="100",
+    thread_key=None, source_metadata={}, review_status="unreviewed", review_notes=None,
+    attributed_person_id=None, attribution_kind="self", filing_type=None, filing_period=None,
+    institution_name=None, content_hash="h", created_at="2026-11-10", updated_at="2026-11-10",
+)
+
+
+@pytest.mark.parametrize("path", ["/ideas", "/ideas/timeline"])
+@pytest.mark.parametrize("role,sees_id", [("owner", True), ("guest", False), ("family", False)])
+def test_idea_author_id_is_owner_only(as_role, role, sees_id, path):
+    def fake(query, params=None, fetch_results=False, **_):
+        if "COUNT(" in query.upper():
+            return [Row(cnt=1, total=1)]
+        return [IDEA_ROW]
+
+    with patch("app.routes.ideas.execute_sql", side_effect=fake):
+        r = as_role(role).get(path)
+    assert r.status_code == 200
+    ideas = r.json()["ideas"]
+    assert ideas
+    assert all((i["authorId"] == "123456789012345678") is sees_id for i in ideas)
+    assert ("123456789012345678" in r.text) is sees_id
+    assert ideas[0]["author"] == "handle"  # the handle shows with the note (accepted gap)
+
+
+@pytest.mark.parametrize("role,sees_id", [("owner", True), ("guest", False)])
+def test_idea_context_author_id_is_owner_only(as_role, role, sees_id):
+    def fake(query, params=None, fetch_results=False, **_):
+        if "FROM user_ideas" in query:
+            return [IDEA_ROW]
+        if "FROM discord_messages" in query:
+            return [HUMAN_MSG]
+        return []
+
+    with patch("app.routes.ideas.execute_sql", side_effect=fake):
+        r = as_role(role).get(f"/ideas/{IDEA_ROW['id']}/context")
+    assert r.status_code == 200
+    assert r.json()["idea"]["authorId"] == ("123456789012345678" if sees_id else None)

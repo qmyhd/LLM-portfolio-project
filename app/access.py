@@ -28,6 +28,8 @@ OWNER_ONLY_PREFIXES: tuple[str, ...] = (
     "/options",
     "/portfolio/equity-curve",
     "/portfolio/sync",
+    "/people",
+    "/identities",
 )
 _READ_METHODS = frozenset({"GET", "HEAD", "OPTIONS"})
 # `refresh` is parsed by pydantic as a bool, which accepts more spellings than
