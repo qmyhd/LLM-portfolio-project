@@ -19,12 +19,29 @@ from fastapi import APIRouter, HTTPException, Path, Query, Request
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 
-from app.portfolio_total import positions_total_value
-from app.privacy import guest_activity_clause, opaque_ids, redact, trade_pct, viewer_of
+from app.portfolio_total import (
+    equity_by_symbol,
+    fetch_price_inputs,
+    positions_total_value,
+    positions_where,
+)
+from app.privacy import (
+    guest_activity_clause,
+    guest_order_filter,
+    opaque_ids,
+    redact,
+    trade_pct,
+    viewer_of,
+)
 from src.bucket import BucketQuery, bucket_filter_sql, validate_bucket
 from src.db import execute_sql
-from src.market_data_service import _CRYPTO_SYMBOLS
-from src.price_service import get_latest_close, get_ohlcv, get_previous_close
+from src.market_data_service import _CRYPTO_SYMBOLS, get_realtime_quotes_batch
+from src.price_service import (
+    get_latest_close,
+    get_latest_closes_batch,
+    get_ohlcv,
+    get_previous_close,
+)
 
 logger = logging.getLogger(__name__)
 router = APIRouter()
@@ -104,6 +121,10 @@ class StockProfileCurrent(BaseModel):
     buyOrdersCount: int = 0
     sellOrdersCount: int = 0
     avgOrderSize: float | None = None
+    # Whole-portfolio view, sent to every role: held across all accounts (no bucket filter)
+    # and that ticker's share of the positions total, in percent.
+    held: bool = False
+    positionWeightPct: float | None = None
     firstTradeDate: str | None = None
     lastTradeDate: str | None = None
 
@@ -248,8 +269,45 @@ class StockActivitiesResponse(BaseModel):
     total: int
 
 
+def _position_weight(symbol: str) -> tuple[bool, float | None]:
+    """(held, weight in percent) for a ticker across all accounts, no bucket filter.
+
+    Same position rows, price cascade and total as `GET /portfolio`, so the weight equals
+    that route's `portfolioDiversity` for the ticker. Weight is None when not held or when
+    the total is 0 (or cannot be computed).
+    """
+    where, params = positions_where(None)
+    rows = execute_sql(
+        f"""
+        SELECT p.symbol, p.quantity, p.average_buy_price as average_cost,
+               p.price as snaptrade_price
+        FROM positions p
+        WHERE {where} AND UPPER(p.symbol) = :sym
+        """,
+        params={**params, "sym": symbol},
+        fetch_results=True,
+    )
+    position_rows = [dict(r._mapping) if hasattr(r, "_mapping") else dict(r) for r in rows or []]
+    if not position_rows:
+        return False, None
+    try:
+        prices_map, _, yf_quotes = fetch_price_inputs(
+            [r["symbol"] for r in position_rows],
+            latest_closes=get_latest_closes_batch,
+            previous_closes=None,
+            realtime_quotes=get_realtime_quotes_batch,
+        )
+        equity = round(sum(equity_by_symbol(position_rows, prices_map, yf_quotes).values()), 2)
+        total = positions_total_value(None)
+    except Exception:
+        logger.warning("Could not compute the position weight for %s", symbol, exc_info=True)
+        return True, None
+    return True, (round(equity / total * 100, 2) if total else None)
+
+
 @router.get("/{ticker}", response_model=StockProfileCurrent)
 async def get_stock_profile(
+    request: Request,
     ticker: str = Path(..., description="Stock ticker symbol"),
     bucket: str | None = BucketQuery,
 ):
@@ -266,6 +324,9 @@ async def get_stock_profile(
     symbol = _validate_ticker(ticker)
     bucket = validate_bucket(bucket)
     bucket_clause, bucket_params = bucket_filter_sql(bucket, alias="acc")
+    viewer = viewer_of(request)
+    # Non-owners count only what they may see as orders: stock BUY and SELL, no options.
+    order_guest_clause = "" if viewer.sees_money else f"AND {guest_order_filter('o')}"
 
     try:
         # ---- 1. Current / previous close -----------------------------------
@@ -368,6 +429,7 @@ async def get_stock_profile(
             WHERE UPPER(o.symbol) = :s
               AND UPPER(o.status) IN ('EXECUTED', 'FILLED')
               AND COALESCE(acc.connection_status, 'connected') != 'deleted'
+              {order_guest_clause}
               {bucket_clause}
             """,
             params={"s": symbol, **bucket_params},
@@ -445,7 +507,9 @@ async def get_stock_profile(
         except Exception as exc:
             logger.debug("yfinance enrichment skipped for %s: %s", symbol, exc)
 
-        return StockProfileCurrent(
+        held, position_weight_pct = _position_weight(symbol)
+
+        profile = StockProfileCurrent(
             ticker=symbol,
             lastUpdated=now_str,
             latestClosePrice=round(latest, 2) if latest else None,
@@ -482,6 +546,8 @@ async def get_stock_profile(
             avgOrderSize=(
                 round(float(od["avg_size"]), 2) if od.get("avg_size") else None
             ),
+            held=held,
+            positionWeightPct=position_weight_pct,
             firstTradeDate=str(od["first_trade"]) if od.get("first_trade") else None,
             lastTradeDate=str(od["last_trade"]) if od.get("last_trade") else None,
             # Sentiment
@@ -514,6 +580,7 @@ async def get_stock_profile(
             industry=(yf_company or {}).get("industry") or None,
             marketCap=(yf_company or {}).get("marketCap") or None,
         )
+        return redact(profile, viewer)
 
     except HTTPException:
         raise
@@ -735,6 +802,7 @@ async def get_stock_idea_context(
 
 @router.get("/{ticker}/ohlcv", response_model=OHLCVSeries)
 async def get_stock_ohlcv(
+    request: Request,
     ticker: str = Path(..., description="Stock ticker symbol"),
     period: str = Query(
         "1M",
@@ -756,6 +824,9 @@ async def get_stock_ohlcv(
     symbol = _validate_ticker(ticker)
     bucket = validate_bucket(bucket)
     bucket_clause, bucket_params = bucket_filter_sql(bucket, alias="acc")
+    viewer = viewer_of(request)
+    # Non-owners see stock BUY/SELL markers only, in SQL so option orders never leave the database.
+    order_guest_clause = "" if viewer.sees_money else f"AND {guest_order_filter('o')}"
 
     # Validate period
     today = date.today()
@@ -819,6 +890,7 @@ async def get_stock_ohlcv(
               AND o.time_executed >= :start_date
               AND UPPER(o.status) IN ('EXECUTED', 'FILLED')
               AND COALESCE(acc.connection_status, 'connected') != 'deleted'
+              {order_guest_clause}
               {bucket_clause}
             ORDER BY o.time_executed
             """,
@@ -851,10 +923,11 @@ async def get_stock_ohlcv(
             orders=orders,
         )
 
-        # Return with Cache-Control header for frontend revalidation
+        # JSONResponse bypasses response_model, so redact here: marker sizes are private.
+        # The body depends on who asks, so no shared cache may keep it.
         return JSONResponse(
-            content=payload.model_dump(),
-            headers={"Cache-Control": "public, max-age=300, stale-while-revalidate=60"},
+            content=redact(payload, viewer).model_dump(),
+            headers={"Cache-Control": "private, no-store"},
         )
 
     except HTTPException:

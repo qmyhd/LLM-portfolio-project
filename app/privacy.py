@@ -194,6 +194,8 @@ PUBLIC: dict[str, frozenset[str]] = {
         "labelOptionsCount",
         "labelCatalystNewsCount",
         "marketCap",
+        "held",
+        "positionWeightPct",
     ),
     "EnrichedTrade": _fs(
         "price",
