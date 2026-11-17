@@ -10,15 +10,15 @@ from app.identity import OWNER_VIEWER, Viewer, resolve_viewer
 from app.main import app
 
 
-
 def row(data: dict):
     r = MagicMock()
     r._mapping = data
     return r
 
 
-def _pos(symbol, qty, avg, snap, acct, asset_type, name):
+def _pos(symbol, qty, avg, snap, acct, asset_type, name, bucket="long_term", deleted=False):
     return {
+        "_bucket": bucket, "_deleted": deleted,
         "symbol": symbol, "quantity": qty, "average_cost": avg, "snaptrade_price": snap,
         "raw_symbol": symbol, "account_id": acct, "exchange_code": None,
         "asset_type": asset_type, "company_name": name,
@@ -47,7 +47,14 @@ def make_sql(positions=POSITIONS, cash=CASH, calls=None):
             calls.append((query, params))
         q = " ".join(query.split())
         if "FROM positions p" in q:
-            return [row(p) for p in positions]
+            rows = positions
+            if "p.quantity > 0" in q:
+                rows = [p for p in rows if p["quantity"] > 0]
+            if "connection_status = 'deleted'" in q:
+                rows = [p for p in rows if not p["_deleted"]]
+            if params and params.get("bucket"):
+                rows = [p for p in rows if p["_bucket"] == params["bucket"]]
+            return [row(p) for p in rows]
         if "FROM account_balances" in q:
             return [row({"total_cash": cash, "total_buying_power": cash})]
         if "MAX(sync_timestamp)" in q:
@@ -59,16 +66,16 @@ def make_sql(positions=POSITIONS, cash=CASH, calls=None):
     return fake
 
 
-def patched(module="app.routes.portfolio", calls=None, positions=POSITIONS):
+def patched(module="app.routes.portfolio", calls=None, positions=POSITIONS, latest=LATEST, yf=YF):
     """Context managers patching the SQL and price helpers of `module`."""
     from contextlib import ExitStack
 
     stack = ExitStack()
     stack.enter_context(patch(f"{module}.execute_sql", side_effect=make_sql(positions, calls=calls)))
-    stack.enter_context(patch(f"{module}.get_latest_closes_batch", return_value=LATEST))
+    stack.enter_context(patch(f"{module}.get_latest_closes_batch", return_value=latest))
     if module == "app.routes.portfolio":  # the total never needs previous closes
         stack.enter_context(patch(f"{module}.get_previous_closes_batch", return_value=PREV))
-    stack.enter_context(patch(f"{module}.get_realtime_quotes_batch", return_value=YF))
+    stack.enter_context(patch(f"{module}.get_realtime_quotes_batch", return_value=yf))
     return stack
 
 
@@ -245,11 +252,11 @@ def get_as():
     """Call a route as a given role with the seeded data; returns the response."""
     saved = dict(app.dependency_overrides)
 
-    def call(role: str, url: str, calls=None):
+    def call(role: str, url: str, calls=None, **seed):
         viewer = OWNER_VIEWER if role == "owner" else Viewer(f"{role}-id", role)
         app.dependency_overrides[resolve_viewer] = lambda: viewer
         app.dependency_overrides[require_api_key] = lambda: None
-        with patched(calls=calls), patch("app.routes.portfolio.get_return_metrics", return_value=None):
+        with patched(calls=calls, **seed), patch("app.routes.portfolio.get_return_metrics", return_value=None):
             return TestClient(app).get(url)
 
     yield call
@@ -362,12 +369,14 @@ def test_non_owner_asset_class_still_filters(get_as):
 @pytest.mark.parametrize("role", ["guest", "family"])
 def test_non_owner_movers(get_as, role):
     data = get_as(role, "/portfolio/movers?limit=10").json()
+    portfolio = get_as(role, "/portfolio").json()["positions"]
+    diversity = {p["symbol"]: p["portfolioDiversity"] for p in portfolio}
     items = data["topGainers"] + data["topLosers"]
     assert {i["symbol"] for i in items} == {"MSFT", "BTC", "AAPL", "VOO"}
     for i in items:
         for k in ("quantity", "equity", "dayChange"):
             assert k in i and i[k] is None, k
-        assert i["weightPct"] is not None
+        assert i["weightPct"] == diversity[i["symbol"]]
         assert i["currentPrice"] and i["dayChangePct"] is not None
 
 
@@ -401,3 +410,64 @@ def test_positions_total_value_empty_and_bucket():
     with patch("app.portfolio_total.execute_sql", side_effect=make_sql([], calls=calls)):
         assert positions_total_value("retirement") == 0.0
     assert calls[0][1] == {"bucket": "retirement"}
+
+
+@pytest.mark.parametrize("role", ["guest", "family"])
+def test_non_owner_movers_merge_multi_account_ticker(get_as, role):
+    portfolio = {p["symbol"]: p for p in get_as(role, "/portfolio").json()["positions"]}
+    data = get_as(role, "/portfolio/movers?limit=10").json()
+    movers = {i["symbol"]: i for i in data["topGainers"] + data["topLosers"]}
+    # AAPL is held in two accounts: the per-account figure would be 18.67, the merged one 16.09
+    assert movers["AAPL"]["openPnlPct"] == portfolio["AAPL"]["openPnlPercent"] == 16.09
+    assert movers["AAPL"]["weightPct"] == portfolio["AAPL"]["portfolioDiversity"]
+    for sym, m in movers.items():
+        assert m["openPnlPct"] == portfolio[sym]["openPnlPercent"], sym
+        assert m["dayChangePct"] == portfolio[sym]["dayChangePercent"], sym
+        assert m["weightPct"] == portfolio[sym]["portfolioDiversity"], sym
+
+
+# ---------------------------------------------------------------------------
+# awkward rows: the total and the weights must follow the route's own filters
+# ---------------------------------------------------------------------------
+
+AWKWARD = [
+    *POSITIONS,
+    # deleted account: excluded everywhere
+    _pos("DELD", 3, 50, 50, "ACC-GONE", "Common Stock", "Deleted Co", deleted=True),
+    # zero quantity: excluded
+    _pos("ZERO", 0, 10, 10, "ACC-SECRET-1", "Common Stock", "Zero Co"),
+    # only a realtime quote prices it (no Databento, no SnapTrade price)
+    _pos("RTONLY", 4, 10, 0, "ACC-SECRET-2", "Common Stock", "Realtime Co", bucket="swing"),
+    # no price from any source and no cost: priced at 0
+    _pos("NOPX", 2, 0, 0, "ACC-SECRET-2", "Common Stock", "No Price Co", bucket="swing"),
+]
+AWKWARD_YF = {**YF, "RTONLY": {"price": 25.0, "previousClose": 24.0, "dayChangePct": 4.17}}
+
+
+@pytest.mark.parametrize("bucket", [None, "long_term", "swing"])
+def test_total_matches_route_with_awkward_rows(get_as, bucket):
+    from app.portfolio_total import positions_total_value
+
+    with patched("app.portfolio_total", positions=AWKWARD, yf=AWKWARD_YF):
+        total = positions_total_value(bucket)
+    query = f"/portfolio?bucket={bucket}" if bucket else "/portfolio"
+    route = get_as("owner", query, positions=AWKWARD, yf=AWKWARD_YF).json()
+    assert total == route["summary"]["totalEquity"]
+    if bucket is None:
+        assert total == 45371.22 + 100.0  # RTONLY 4 x 25; DELD, ZERO and NOPX add nothing
+        assert {p["symbol"] for p in route["positions"]} == {"AAPL", "MSFT", "VOO", "BTC", "RTONLY", "NOPX"}
+    if bucket == "swing":
+        assert total == 100.0
+
+
+@pytest.mark.parametrize("role", ["owner", "guest"])
+def test_movers_weight_matches_diversity_with_awkward_rows(get_as, role):
+    portfolio = {
+        p["symbol"]: p
+        for p in get_as(role, "/portfolio", positions=AWKWARD, yf=AWKWARD_YF).json()["positions"]
+    }
+    data = get_as(role, "/portfolio/movers?limit=20", positions=AWKWARD, yf=AWKWARD_YF).json()
+    movers = data["topGainers"] + data["topLosers"]
+    assert {m["symbol"] for m in movers} >= {"RTONLY"}
+    for m in movers:
+        assert m["weightPct"] == portfolio[m["symbol"]]["portfolioDiversity"], m["symbol"]

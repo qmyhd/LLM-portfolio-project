@@ -18,7 +18,7 @@ from fastapi import APIRouter, HTTPException, Query, Request
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel
 
-from app.portfolio_total import pick_price
+from app.portfolio_total import equity_by_symbol, fetch_price_inputs, pick_price, positions_where
 from app.privacy import redact, viewer_of
 from src.bucket import BucketQuery, bucket_filter_sql, validate_bucket
 from src.db import execute_sql
@@ -193,30 +193,7 @@ async def get_portfolio(
         # Get positions from database (join symbols for asset_type + company name).
         # Exclude positions from accounts marked as 'deleted' (orphaned re-links)
         # unless a specific account_id is requested.
-        pos_where = "p.quantity > 0"
-        pos_params: dict[str, Any] = {}
-        if account_id:
-            pos_where += " AND p.account_id = :account_id"
-            pos_params["account_id"] = account_id
-        else:
-            pos_where += (
-                " AND NOT EXISTS ("
-                "   SELECT 1 FROM accounts a"
-                "   WHERE a.id = p.account_id"
-                "   AND a.connection_status = 'deleted'"
-                " )"
-            )
-
-        # Bucket filter — composes with the deleted-account subquery above.
-        if bucket:
-            pos_where += (
-                " AND EXISTS ("
-                "   SELECT 1 FROM accounts ab"
-                "   WHERE ab.id = p.account_id"
-                "   AND ab.bucket = :bucket"
-                " )"
-            )
-            pos_params["bucket"] = bucket
+        pos_where, pos_params = positions_where(bucket, account_id)
 
         positions_data = execute_sql(
             f"""
@@ -235,7 +212,7 @@ async def get_portfolio(
             WHERE {pos_where}
             ORDER BY p.symbol
             """,
-            params=pos_params if pos_params else None,
+            params=pos_params or None,
             fetch_results=True,
         )
 
@@ -306,24 +283,13 @@ async def get_portfolio(
             symbols_to_fetch.append(sym)
 
         # ---- Phase 1B: Batch fetch prices ----
-        # CRITICAL: Split by asset type to avoid crypto/equity ticker collisions.
-        # Databento ohlcv_daily has equity tickers (BTC=Grayscale, ETH=Ethan Allen)
-        # that collide with crypto symbols. Never send crypto to Databento.
-        crypto_syms = [s for s in symbols_to_fetch if s in _CRYPTO_SYMBOLS]
-        equity_syms = [s for s in symbols_to_fetch if s not in _CRYPTO_SYMBOLS]
-
-        # Databento ONLY for equities
-        prices_map = get_latest_closes_batch(equity_syms) if equity_syms else {}
-        prev_closes_map = get_previous_closes_batch(equity_syms) if equity_syms else {}
-
-        # yfinance for ALL crypto + equity symbols Databento doesn't cover
-        yf_quotes: dict[str, dict] = {}
-        yf_needed = crypto_syms + [s for s in equity_syms if s not in prices_map]
-        if yf_needed:
-            try:
-                yf_quotes = get_realtime_quotes_batch(yf_needed)
-            except Exception as exc:
-                logger.debug("yfinance batch quotes skipped: %s", exc)
+        # CRITICAL: crypto never goes to Databento (ticker collisions, see fetch_price_inputs).
+        prices_map, prev_closes_map, yf_quotes = fetch_price_inputs(
+            symbols_to_fetch,
+            latest_closes=get_latest_closes_batch,
+            previous_closes=get_previous_closes_batch,
+            realtime_quotes=get_realtime_quotes_batch,
+        )
 
         positions = []
         total_value = 0.0
@@ -780,37 +746,23 @@ async def get_movers(
     Uses intraday day-change when available, falls back to unrealized P/L %.
     Only includes positions with valid price data.
     """
+    viewer = viewer_of(request)
     try:
         bucket = validate_bucket(bucket)
-        bucket_clause = ""
-        movers_params: dict[str, Any] = {}
-        if bucket:
-            bucket_clause = (
-                " AND EXISTS ("
-                "   SELECT 1 FROM accounts ab"
-                "   WHERE ab.id = p.account_id AND ab.bucket = :bucket"
-                " )"
-            )
-            movers_params["bucket"] = bucket
+        movers_where, movers_params = positions_where(bucket)
 
         positions_data = execute_sql(
             f"""
             SELECT p.symbol, p.quantity, p.average_buy_price as average_cost,
                    p.price as snaptrade_price
             FROM positions p
-            WHERE p.quantity > 0
-            AND NOT EXISTS (
-                SELECT 1 FROM accounts a
-                WHERE a.id = p.account_id AND a.connection_status = 'deleted'
-            )
-            {bucket_clause}
+            WHERE {movers_where}
             ORDER BY p.symbol
             """,
-            params=movers_params if movers_params else None,
+            params=movers_params or None,
             fetch_results=True,
         )
 
-        viewer = viewer_of(request)
         if not positions_data:
             return MoversResponse(topGainers=[], topLosers=[], source="intraday")
 
@@ -822,20 +774,13 @@ async def get_movers(
             position_rows.append(rd)
             symbols.append(rd["symbol"])
 
-        # Crypto-safe price routing (same pattern as GET /portfolio)
-        crypto_syms = [s for s in symbols if s in _CRYPTO_SYMBOLS]
-        equity_syms = [s for s in symbols if s not in _CRYPTO_SYMBOLS]
-
-        prices_map = get_latest_closes_batch(equity_syms) if equity_syms else {}
-        prev_closes_map = get_previous_closes_batch(equity_syms) if equity_syms else {}
-
-        yf_quotes: dict = {}
-        yf_needed = crypto_syms + [s for s in equity_syms if s not in prices_map]
-        if yf_needed:
-            try:
-                yf_quotes = get_realtime_quotes_batch(yf_needed)
-            except Exception as exc:
-                logger.debug("yfinance batch quotes skipped: %s", exc)
+        # Crypto-safe price routing (same as GET /portfolio)
+        prices_map, prev_closes_map, yf_quotes = fetch_price_inputs(
+            symbols,
+            latest_closes=get_latest_closes_batch,
+            previous_closes=get_previous_closes_batch,
+            realtime_quotes=get_realtime_quotes_batch,
+        )
 
         # Build mover items with crypto-aware day change
         items: list[dict] = []
@@ -892,31 +837,55 @@ async def get_movers(
                 "quantity": qty,
                 "equity": r2(equity),
                 "openPnlPct": r2(open_pnl_pct),
+                # raw parts for merging a ticker held in several accounts (non-owners)
+                "_pnl": r2(equity - qty * avg_cost),
+                "_cost": qty * r2(avg_cost),
             })
 
-        # Weight of each ticker in ALL current positions (not only the movers shown), merged
-        # across accounts: the same share as portfolioDiversity in GET /portfolio.
-        equity_by_symbol: dict[str, float] = defaultdict(float)
-        for i in items:
-            equity_by_symbol[i["symbol"]] += i["equity"]
-        all_equity = sum(equity_by_symbol.values())
+        # Weight of each ticker in ALL current positions, merged across accounts: the same
+        # equity and total as GET /portfolio, so it equals portfolioDiversity there.
+        merged_equity = equity_by_symbol(position_rows, prices_map, yf_quotes)
+        all_equity = round(sum(merged_equity.values()), 2)
         for i in items:
             i["weightPct"] = (
-                r2(equity_by_symbol[i["symbol"]] / all_equity * 100) if all_equity > 0 else None
+                r2(merged_equity[i["symbol"]] / all_equity * 100) if all_equity > 0 else None
             )
 
-        # Deduplicate by symbol (keep entry with highest absolute change)
-        seen: dict[str, dict] = {}
-        for i in items:
-            sym = i["symbol"]
-            if sym not in seen:
-                seen[sym] = i
-            else:
-                existing_abs = abs(seen[sym].get("dayChangePct") or seen[sym]["openPnlPct"])
-                new_abs = abs(i.get("dayChangePct") or i["openPnlPct"])
-                if new_abs > existing_abs:
+        if viewer.sees_money:
+            # Deduplicate by symbol (keep entry with highest absolute change)
+            seen: dict[str, dict] = {}
+            for i in items:
+                sym = i["symbol"]
+                if sym not in seen:
                     seen[sym] = i
-        items = list(seen.values())
+                else:
+                    existing_abs = abs(seen[sym].get("dayChangePct") or seen[sym]["openPnlPct"])
+                    new_abs = abs(i.get("dayChangePct") or i["openPnlPct"])
+                    if new_abs > existing_abs:
+                        seen[sym] = i
+            items = list(seen.values())
+        else:
+            # Non-owners: one row per ticker computed from the ticker merged across accounts,
+            # exactly as GET /portfolio merges it, so no figure reveals how many accounts hold it.
+            groups: dict[str, list[dict]] = defaultdict(list)
+            for i in items:
+                groups[i["symbol"]].append(i)
+            items = []
+            for sym, group in groups.items():
+                first = group[0]
+                if len(group) == 1:
+                    items.append(first)
+                    continue
+                total_cost = sum(g["_cost"] for g in group)
+                total_pnl = sum(g["_pnl"] for g in group)
+                changes = [g["dayChange"] for g in group if g["dayChange"] is not None]
+                items.append({
+                    **first,
+                    "dayChange": r2(sum(changes)) if changes else None,
+                    "quantity": sum(g["quantity"] for g in group),
+                    "equity": merged_equity[sym],
+                    "openPnlPct": r2(total_pnl / total_cost * 100) if total_cost > 0 else 0.0,
+                })
 
         # Check if any items have day change data
         has_day_change = any(i["dayChangePct"] is not None for i in items)
