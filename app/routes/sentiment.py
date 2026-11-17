@@ -287,13 +287,16 @@ def _sentiment_to_direction(score: Any) -> str:
 
 def _parse_tickers_field(raw: Any) -> list[str]:
     """`discord_messages.tickers_detected` is a comma-separated text column.
-    Split, uppercase, dedupe while preserving order."""
+    Split, strip the cashtag `$`, uppercase, dedupe while preserving order.
+
+    The column stores cashtags as written (``"$CRWV, $MU"``). Passing the
+    `$` through made the research feed link to ``/stock/%24CRWV``, a page
+    for a symbol that doesn't exist."""
     if not raw:
         return []
-    if isinstance(raw, list):
-        items = [str(t).strip().upper() for t in raw if str(t).strip()]
-    else:
-        items = [t.strip().upper() for t in str(raw).split(",") if t.strip()]
+    parts = raw if isinstance(raw, list) else str(raw).split(",")
+    items = [str(t).strip().lstrip("$").strip().upper() for t in parts]
+    items = [t for t in items if t]
     # Dedupe preserving order
     seen: set[str] = set()
     out: list[str] = []
