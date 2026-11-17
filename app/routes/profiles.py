@@ -26,7 +26,7 @@ from openai import OpenAI
 from pydantic import BaseModel
 from sqlalchemy import text
 
-from app.privacy import _clean_sources, viewer_of
+from app.privacy import _clean_sources, guest_human_message_clause, viewer_of
 from app.track_record import compute_stock_track_record, guest_track_record
 from src.analysis.orchestrator import get_stock_analysis
 from src.bucket import BucketQuery, validate_bucket
@@ -337,12 +337,14 @@ async def list_profiles(
 
 
 def _ideas_digest(symbol: str) -> list[dict]:
+    # Bot-written messages (fill notices) never feed a profile prompt, for any role.
     rows = execute_sql(
-        """
+        f"""
         SELECT dpi.direction, dpi.labels, dpi.idea_text, dm.created_at, dm.author
         FROM discord_parsed_ideas dpi
         LEFT JOIN discord_messages dm ON dpi.message_id::text = dm.message_id
         WHERE UPPER(dpi.primary_symbol) = :symbol
+          AND {guest_human_message_clause("dm")}
         ORDER BY dm.created_at DESC NULLS LAST
         LIMIT 10
         """,

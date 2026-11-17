@@ -30,6 +30,7 @@ from src.analysis.models import (
     PositionData,
 )
 from src.analysis.risk import compute_portfolio_risk
+from app.privacy import guest_human_message_clause
 from src.db import execute_sql
 
 logger = logging.getLogger(__name__)
@@ -208,14 +209,16 @@ def _assemble_input(
     #    no ticker/created_at/author columns; author/created_at live on
     #    discord_messages, matching the working chat.py query).
     try:
+        # Bot-written messages (fill notices) are never trading ideas, for any role.
         idea_rows = execute_sql(
-            """
+            f"""
             SELECT dpi.direction, dpi.confidence, dpi.labels, dpi.idea_text,
                    dm.created_at, dm.author, dm.author_id
             FROM discord_parsed_ideas dpi
             LEFT JOIN discord_messages dm ON dpi.message_id::text = dm.message_id
             WHERE UPPER(dpi.primary_symbol) = :ticker
               AND dm.created_at > NOW() - INTERVAL '30 days'
+              AND {guest_human_message_clause("dm")}
             ORDER BY dm.created_at DESC
             LIMIT 50
             """,

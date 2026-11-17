@@ -443,8 +443,12 @@ async def get_stock_profile(
         )
 
         # ---- 5. Sentiment / mention metrics --------------------------------
+        # Non-owners: human-written messages only, so these agree with /sentiment/summary.
+        sent_guest = (
+            "" if viewer.sees_money else f"\n              AND {guest_human_message_clause('dm')}"
+        )
         sent = execute_sql(
-            """
+            f"""
             SELECT
                 COUNT(*)                                                  AS total_mentions,
                 COUNT(*) FILTER (WHERE dm.created_at >= NOW() - INTERVAL '30 days') AS m30d,
@@ -459,7 +463,7 @@ async def get_stock_profile(
                 MAX(dm.created_at) AS last_at
             FROM discord_parsed_ideas dpi
             LEFT JOIN discord_messages dm ON dpi.message_id::text = dm.message_id
-            WHERE UPPER(dpi.primary_symbol) = :s
+            WHERE UPPER(dpi.primary_symbol) = :s{sent_guest}
             """,
             params={"s": symbol},
             fetch_results=True,
@@ -475,16 +479,24 @@ async def get_stock_profile(
             return round(n / total_ment * 100, 1) if total_ment else None
 
         # ---- 6. Label counts -----------------------------------------------
+        if viewer.sees_money:
+            label_from = "discord_parsed_ideas\n            WHERE UPPER(primary_symbol) = :s"
+        else:
+            label_from = (
+                "discord_parsed_ideas dpi\n"
+                "            LEFT JOIN discord_messages dm ON dpi.message_id::text = dm.message_id\n"
+                "            WHERE UPPER(dpi.primary_symbol) = :s\n"
+                f"              AND {guest_human_message_clause('dm')}"
+            )
         label_counts = execute_sql(
-            """
+            f"""
             SELECT
                 COUNT(*) FILTER (WHERE 'TRADE_EXECUTION'     = ANY(labels)) AS exec,
                 COUNT(*) FILTER (WHERE 'TRADE_PLAN'           = ANY(labels)) AS plan,
                 COUNT(*) FILTER (WHERE 'TECHNICAL_ANALYSIS'   = ANY(labels)) AS ta,
                 COUNT(*) FILTER (WHERE 'OPTIONS'              = ANY(labels)) AS opt,
                 COUNT(*) FILTER (WHERE 'CATALYST_NEWS'        = ANY(labels)) AS cat
-            FROM discord_parsed_ideas
-            WHERE UPPER(primary_symbol) = :s
+            FROM {label_from}
             """,
             params={"s": symbol},
             fetch_results=True,
