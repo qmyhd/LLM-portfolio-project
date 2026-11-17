@@ -27,6 +27,7 @@ from app.portfolio_total import (
 )
 from app.privacy import (
     guest_activity_clause,
+    guest_human_message_clause,
     guest_order_filter,
     opaque_ids,
     redact,
@@ -591,6 +592,7 @@ async def get_stock_profile(
 
 @router.get("/{ticker}/ideas", response_model=IdeasResponse)
 async def get_stock_ideas(
+    request: Request,
     ticker: str = Path(..., description="Stock ticker symbol"),
     direction: str | None = Query(
         None, description="Filter by direction (bullish, bearish, neutral)"
@@ -603,10 +605,14 @@ async def get_stock_ideas(
     Returns the ``IdeasResponse`` shape matching frontend ``types/api.ts``.
     """
     symbol = _validate_ticker(ticker)
+    viewer = viewer_of(request)
 
     try:
         # Build query — search both primary_symbol and symbols[] array
         conditions = ["(UPPER(dpi.primary_symbol) = :symbol OR :symbol = ANY(dpi.symbols))"]
+        if not viewer.sees_money:
+            # Non-owners see only ideas parsed from human-written messages (no bot fills).
+            conditions.append(guest_human_message_clause("dm"))
         params: dict = {"symbol": symbol, "limit": limit}
 
         if direction:
@@ -690,9 +696,17 @@ async def get_stock_ideas(
             )
 
         # Get total count (may be more than returned due to limit)
-        count_q = """
-            SELECT COUNT(*) as cnt FROM discord_parsed_ideas dpi
-            WHERE (UPPER(dpi.primary_symbol) = :symbol OR :symbol = ANY(dpi.symbols))
+        count_join = (
+            ""
+            if viewer.sees_money
+            else "\n            LEFT JOIN discord_messages dm ON dpi.message_id::text = dm.message_id"
+        )
+        count_guest = (
+            "" if viewer.sees_money else f"\n            AND {guest_human_message_clause('dm')}"
+        )
+        count_q = f"""
+            SELECT COUNT(*) as cnt FROM discord_parsed_ideas dpi{count_join}
+            WHERE (UPPER(dpi.primary_symbol) = :symbol OR :symbol = ANY(dpi.symbols)){count_guest}
         """
         if direction:
             count_q += " AND dpi.direction = :direction"
@@ -712,6 +726,7 @@ async def get_stock_ideas(
 
 @router.get("/{ticker}/ideas/{message_id}/context", response_model=StockIdeaContextResponse)
 async def get_stock_idea_context(
+    request: Request,
     ticker: str = Path(..., description="Stock ticker symbol"),
     message_id: str = Path(..., description="Discord message snowflake ID"),
     context_window: int = Query(5, ge=1, le=20, description="Messages before/after parent"),
@@ -724,13 +739,24 @@ async def get_stock_idea_context(
     """
     _validate_ticker(ticker)  # validate + normalize ticker (consistent with all sibling endpoints)
 
+    viewer = viewer_of(request)
+    # Non-owners get a bot-written message exactly as if it did not exist, and never see
+    # bot messages among the surrounding ones.
+    if viewer.sees_money:
+        dm_alias, parent_guest, ctx_guest = "", "", ""
+    else:
+        human = guest_human_message_clause("dm")
+        dm_alias, parent_guest, ctx_guest = " dm", f" AND {human}", f"\n           AND {human}"
+
     # 1. Fetch the parent message
     msg_rows = execute_sql(
         "SELECT message_id, content, author, timestamp, channel "
-        "FROM discord_messages WHERE message_id = :msg_id",
+        f"FROM discord_messages{dm_alias} WHERE message_id = :msg_id{parent_guest}",
         params={"msg_id": message_id},
         fetch_results=True,
     )
+    if not msg_rows and not viewer.sees_money:
+        raise HTTPException(status_code=404, detail="Message not found")
     if not msg_rows:
         # Message not found — return empty context rather than 404
         return StockIdeaContextResponse(messageId=message_id, contextMessages=[])
@@ -749,16 +775,16 @@ async def get_stock_idea_context(
     ctx_rows = execute_sql(
         f"""
         (SELECT message_id, content, author, timestamp, channel
-         FROM discord_messages
+         FROM discord_messages{dm_alias}
          WHERE channel = :channel AND timestamp <= :ts
-           {bot_filter}
+           {bot_filter}{ctx_guest}
          ORDER BY timestamp DESC
          LIMIT :before)
         UNION ALL
         (SELECT message_id, content, author, timestamp, channel
-         FROM discord_messages
+         FROM discord_messages{dm_alias}
          WHERE channel = :channel AND timestamp > :ts
-           {bot_filter}
+           {bot_filter}{ctx_guest}
          ORDER BY timestamp ASC
          LIMIT :after)
         ORDER BY timestamp ASC

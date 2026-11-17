@@ -13,7 +13,7 @@ from fastapi import APIRouter, HTTPException, Path, Request
 from openai import OpenAI
 from pydantic import BaseModel, Field
 
-from app.privacy import viewer_of
+from app.privacy import guest_human_message_clause, viewer_of
 from app.routes.stocks import _position_weight
 from src.bucket import BucketQuery, bucket_filter_sql, validate_bucket
 from src.db import execute_sql
@@ -94,7 +94,7 @@ def chat_about_stock(
 
         # Get recent ideas
         # Non-owners never see ideas parsed from bot-written messages (fills, order notices).
-        bot_clause = "" if sees_money else "AND COALESCE(dm.is_bot, false) = false"
+        bot_clause = "" if sees_money else f"AND {guest_human_message_clause('dm')}"
         ideas_data = execute_sql(
             f"""
             SELECT

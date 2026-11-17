@@ -267,6 +267,16 @@ def guest_activity_clause(alias: str = "a") -> tuple[str, dict[str, str]]:
     return f"AND {guest_activity_filter(alias)} AND {desc}", params
 
 
+def guest_human_message_clause(dm_alias: str = "dm") -> str:
+    """SQL condition (no leading AND) a non-owner's Discord-derived rows must carry.
+
+    A row is shown only when its `discord_messages` row exists and is human-written, so a
+    bot post (fill notices, order notes), a missing message and an unknown `is_bot` are all
+    hidden. With a LEFT JOIN from `discord_parsed_ideas` it behaves as an inner join.
+    """
+    return f"({dm_alias}.message_id IS NOT NULL AND {dm_alias}.is_bot = false)"
+
+
 def trade_pct(size: float | None, total: float | None, activity_type: str | None = None) -> float | None:
     """A row's dollar size as a percentage of the positions total, rounded to 2 places.
 

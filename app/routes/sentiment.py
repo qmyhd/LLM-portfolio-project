@@ -10,9 +10,10 @@ import logging
 from datetime import UTC
 from typing import Any, Optional
 
-from fastapi import APIRouter, HTTPException, Query
+from fastapi import APIRouter, HTTPException, Query, Request
 from pydantic import BaseModel
 
+from app.privacy import guest_human_message_clause, viewer_of
 from src.db import execute_sql
 
 logger = logging.getLogger(__name__)
@@ -107,6 +108,7 @@ class FeedResponse(BaseModel):
 
 @router.get("/summary", response_model=SentimentSummary)
 async def get_sentiment_summary(
+    request: Request,
     ticker: str = Query(..., description="Stock ticker symbol"),
     window: str = Query("30d", description="Time window: 7d, 30d, 90d, 1y"),
 ):
@@ -124,9 +126,16 @@ async def get_sentiment_summary(
             detail=f"Invalid window '{window}'. Use: {', '.join(_WINDOW_DAYS.keys())}",
         )
 
+    # Non-owners' counts cover human-written messages only, matching the ideas they can see.
+    guest = (
+        ""
+        if viewer_of(request).sees_money
+        else f"\n              AND {guest_human_message_clause('dm')}"
+    )
+
     try:
         rows = execute_sql(
-            """
+            f"""
             SELECT
                 COUNT(*)                                               AS total,
                 COUNT(*) FILTER (WHERE dpi.direction = 'bullish')     AS bull,
@@ -136,7 +145,7 @@ async def get_sentiment_summary(
                 MAX(dm.created_at)                                    AS last_at
             FROM discord_parsed_ideas dpi
             LEFT JOIN discord_messages dm ON dpi.message_id::text = dm.message_id
-            WHERE UPPER(dpi.primary_symbol) = :symbol
+            WHERE UPPER(dpi.primary_symbol) = :symbol{guest}
               AND (
                   dm.created_at IS NULL
                   OR dm.created_at >= NOW() - (:days || ' days')::interval
@@ -176,6 +185,7 @@ async def get_sentiment_summary(
 
 @router.get("/messages", response_model=MessagesResponse)
 async def get_sentiment_messages(
+    request: Request,
     ticker: str = Query(..., description="Stock ticker symbol"),
     limit: int = Query(20, ge=1, le=100, description="Max messages to return"),
     cursor: int = Query(0, ge=0, description="Pagination offset"),
@@ -187,10 +197,12 @@ async def get_sentiment_messages(
     response to get the next page.
     """
     symbol = ticker.strip().upper()
+    sees_money = viewer_of(request).sees_money
+    guest = "" if sees_money else f"\n              AND {guest_human_message_clause('dm')}"
 
     try:
         rows = execute_sql(
-            """
+            f"""
             SELECT
                 dpi.id,
                 dpi.message_id,
@@ -203,7 +215,7 @@ async def get_sentiment_messages(
                 dm.created_at
             FROM discord_parsed_ideas dpi
             LEFT JOIN discord_messages dm ON dpi.message_id::text = dm.message_id
-            WHERE UPPER(dpi.primary_symbol) = :symbol
+            WHERE UPPER(dpi.primary_symbol) = :symbol{guest}
             ORDER BY dm.created_at DESC NULLS LAST
             LIMIT :limit OFFSET :offset
             """,
@@ -211,8 +223,17 @@ async def get_sentiment_messages(
             fetch_results=True,
         )
 
+        count_sql = (
+            "SELECT COUNT(*) AS total FROM discord_parsed_ideas WHERE UPPER(primary_symbol) = :symbol"
+            if sees_money
+            else (
+                "SELECT COUNT(*) AS total FROM discord_parsed_ideas dpi "
+                "LEFT JOIN discord_messages dm ON dpi.message_id::text = dm.message_id "
+                f"WHERE UPPER(dpi.primary_symbol) = :symbol AND {guest_human_message_clause('dm')}"
+            )
+        )
         count_rows = execute_sql(
-            "SELECT COUNT(*) AS total FROM discord_parsed_ideas WHERE UPPER(primary_symbol) = :symbol",
+            count_sql,
             params={"symbol": symbol},
             fetch_results=True,
         )
@@ -306,6 +327,7 @@ def _parse_tickers_field(raw: Any) -> list[str]:
 
 @router.get("/feed", response_model=FeedResponse)
 async def get_sentiment_feed(
+    request: Request,
     limit: int = Query(40, ge=1, le=200, description="Max items to return"),
     days: int = Query(30, ge=1, le=365, description="Lookback window in days"),
     channel_type: str | None = Query(
@@ -354,6 +376,10 @@ async def get_sentiment_feed(
         "COALESCE(dm.parse_status, 'pending') NOT IN ('noise', 'skipped')",
     ]
     params: dict[str, Any] = {"days": str(days), "limit": limit}
+
+    if not viewer_of(request).sees_money:
+        # Non-owners: human-written messages only, whatever the parse state.
+        where_clauses.append(guest_human_message_clause("dm"))
 
     if ct:
         where_clauses.append("LOWER(COALESCE(dm.channel_type, '')) = :ct")

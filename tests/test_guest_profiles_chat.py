@@ -124,7 +124,7 @@ def test_non_owner_ideas_query_excludes_bot_messages(as_role, role):
     seen = []
     _chat(as_role(role), [], seen=seen)
     ideas_sql = next(q for q in seen if "FROM discord_parsed_ideas" in q)
-    assert "COALESCE(dm.is_bot, false) = false" in ideas_sql
+    assert "dm.is_bot = false" in ideas_sql
 
 
 def test_owner_chat_prompt_is_unchanged(as_role):

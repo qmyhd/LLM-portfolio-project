@@ -17,11 +17,12 @@ from datetime import datetime
 from typing import Any, Optional
 from uuid import UUID
 
-from fastapi import APIRouter, HTTPException, Path, Query
+from fastapi import APIRouter, HTTPException, Path, Query, Request
 from openai import OpenAI
 from pydantic import BaseModel, Field
 from sqlalchemy import text
 
+from app.privacy import guest_human_message_clause, viewer_of
 from src.db import execute_sql, transaction
 from src.discord_ingest import compute_content_hash
 from src.retry_utils import hardened_retry
@@ -498,6 +499,7 @@ async def import_messages(body: ImportMessagesRequest):
 
 @router.get("/discord-parsed", response_model=ParsedIdeasListResponse)
 async def list_discord_parsed_ideas(
+    request: Request,
     review_status: str | None = Query(None, description="Filter by review status"),
     symbol: str | None = Query(None, description="Filter by primary or secondary symbol"),
     label: str | None = Query(None, description="Filter by NLP label"),
@@ -508,7 +510,11 @@ async def list_discord_parsed_ideas(
     """List parsed Discord ideas with their source message, for the review queue."""
     conditions: list[str] = []
     params: dict = {"limit": limit, "offset": offset}
+    guest = not viewer_of(request).sees_money
 
+    if guest:
+        # Non-owners see only ideas parsed from human-written messages (no bot fills).
+        conditions.append(guest_human_message_clause("dm"))
     if review_status:
         if review_status not in _VALID_REVIEW_STATUSES:
             raise HTTPException(status_code=400, detail=f"Invalid review status: {review_status}")
@@ -524,10 +530,11 @@ async def list_discord_parsed_ideas(
         conditions.append("COALESCE(dpi.is_noise, false) = false")
 
     where_clause = (" WHERE " + " AND ".join(conditions)) if conditions else ""
+    count_join = " LEFT JOIN discord_messages dm ON dm.message_id = dpi.message_id" if guest else ""
 
     try:
         count_rows = execute_sql(
-            f"SELECT COUNT(*) FROM discord_parsed_ideas dpi{where_clause}",
+            f"SELECT COUNT(*) FROM discord_parsed_ideas dpi{count_join}{where_clause}",
             params={k: v for k, v in params.items() if k not in ("limit", "offset")},
             fetch_results=True,
         )
@@ -1089,6 +1096,7 @@ def refine_idea(
 
 @router.get("/{idea_id}/context", response_model=IdeaContextResponse)
 async def get_idea_context(
+    request: Request,
     idea_id: str = Path(..., description="Idea UUID"),
     context_window: int = Query(5, ge=1, le=20, description="Messages before/after parent"),
 ):
@@ -1102,6 +1110,12 @@ async def get_idea_context(
         raise HTTPException(status_code=404, detail="Idea not found")
 
     idea = _row_to_idea(idea_rows[0])
+    guest = not viewer_of(request).sees_money
+    if guest:
+        human = guest_human_message_clause("dm")
+        dm_alias, parent_guest, ctx_guest = " dm", f" AND {human}", f"\n                   AND {human}"
+    else:
+        dm_alias, parent_guest, ctx_guest = "", "", ""
 
     # 2. Fetch parent message
     parent_msg = None
@@ -1110,9 +1124,12 @@ async def get_idea_context(
     if idea.originMessageId:
         msg_rows = execute_sql(
             "SELECT message_id, content, author, timestamp, channel "
-            "FROM discord_messages WHERE message_id = :msg_id",
+            f"FROM discord_messages{dm_alias} WHERE message_id = :msg_id{parent_guest}",
             params={"msg_id": idea.originMessageId}, fetch_results=True,
         )
+        if not msg_rows and guest:
+            # Bot-written or missing source message: same answer as an unknown idea.
+            raise HTTPException(status_code=404, detail="Idea not found")
         if msg_rows:
             mr = dict(msg_rows[0]._mapping)
             parent_msg = ContextMessage(
@@ -1126,16 +1143,16 @@ async def get_idea_context(
 
             # 3. Fetch surrounding messages from same channel
             ctx_rows = execute_sql(
-                """
+                f"""
                 (SELECT message_id, content, author, timestamp, channel
-                 FROM discord_messages
-                 WHERE channel = :channel AND timestamp <= :ts
+                 FROM discord_messages{dm_alias}
+                 WHERE channel = :channel AND timestamp <= :ts{ctx_guest}
                  ORDER BY timestamp DESC
                  LIMIT :before)
                 UNION ALL
                 (SELECT message_id, content, author, timestamp, channel
-                 FROM discord_messages
-                 WHERE channel = :channel AND timestamp > :ts
+                 FROM discord_messages{dm_alias}
+                 WHERE channel = :channel AND timestamp > :ts{ctx_guest}
                  ORDER BY timestamp ASC
                  LIMIT :after)
                 ORDER BY timestamp ASC
