@@ -78,7 +78,26 @@ for _o in ORDERS:
     _o["description"] = None
 
 
-def make_sql(calls=None):
+def _extra_order(id_, side, option_ticker=None):
+    o = {"id": id_, "symbol": "NVDA", "side": side, "type": "market", "quantity": 1.0,
+         "filled_quantity": 1.0, "limit_price": None, "stop_price": None, "execution_price": 20.0,
+         "status": "FILLED", "time_placed": "2026-11-13 09:00:00", "time_executed": "2026-11-13 09:00:01",
+         "notified": False, "option_ticker": option_ticker}
+    o.update(price=20.0, units=1.0 + len(id_) / 100, amount=20.0, fee=0, executed_at=o["time_executed"],
+             description=None)
+    return o
+
+
+# Option orders the broker left without an option_ticker, and a reinvestment order.
+EXTRA_ORDERS = [
+    _extra_order("ord-buy-open", "BUY_OPEN"),
+    _extra_order("ord-sell-close", "SELL_CLOSE"),
+    _extra_order("ord-drip", "DRIP"),
+]
+TRADE_ACTIONS = ("BUY", "SELL", "BUY_OPEN", "SELL_CLOSE", "BUY_TO_COVER", "SELL_SHORT")
+
+
+def make_sql(calls=None, extra_orders=False, ignore_desc_filter=False):
     """execute_sql stand-in: answers by query shape and applies the SQL conditions it can see."""
     from app.privacy import guest_activity_filter, guest_order_filter
 
@@ -96,6 +115,11 @@ def make_sql(calls=None):
                 rows = [r for r in rows
                         if r["activity_type"].upper() in ("BUY", "SELL", "DIVIDEND", "REI")
                         and not (r["option_type"] or "")]
+            if ":optdesc_0" in q and not ignore_desc_filter:
+                markers = [v.strip("%") for k, v in params.items() if k.startswith("optdesc_")]
+                assert len(markers) == 6
+                rows = [r for r in rows
+                        if not any(m in (r["description"] or "").upper() for m in markers)]
             for key in ("symbol", "ticker"):
                 if key in params and (f"= :{key}" in q or f"= UPPER(:{key})" in q):
                     rows = [r for r in rows if r["symbol"].upper() == params[key].upper()]
@@ -112,9 +136,12 @@ def make_sql(calls=None):
                 rows = rows[params["offset"]: params["offset"] + params["limit"]]
             return rows
         if "FROM orders o" in q:
-            rows = [] if "AND FALSE" in q else list(ORDERS)
+            rows = [] if "AND FALSE" in q else [*ORDERS, *(EXTRA_ORDERS if extra_orders else [])]
             if guest_order_filter("o") in q:
-                rows = [r for r in rows if r["option_ticker"] is None]
+                rows = [r for r in rows
+                        if r["side"].upper() in ("BUY", "SELL") and r["option_ticker"] is None]
+            if "UPPER(o.action) IN (:act_0" in q:  # include_drip false
+                rows = [r for r in rows if r["side"].upper() in TRADE_ACTIONS]
             if "COUNT(*)" in q:
                 return [{"cnt": len(rows), "total": len(rows)}]
             if "OFFSET :offset" in q:
@@ -1071,10 +1098,9 @@ PUBLIC_FIELDS = {
     STOCK_ACTS: ("price", "tradePct"),
 }
 # raw ids a guest may see on each route. The row whose option_type is empty but whose
-# description reads like an option is only caught by the second layer, which runs on the
-# trades routes (where `total` is computed after the merge).
+# description reads like an option is removed in SQL on every route.
 _TRADES_GUEST = {"act-buy", "act-sell", "act-div", "act-rei", "ord-stock"}
-_PLAIN_GUEST = {"act-buy", "act-sell", "act-div", "act-rei", "act-opt-desc"}
+_PLAIN_GUEST = {"act-buy", "act-sell", "act-div", "act-rei"}
 GUEST_IDS = {
     RECENT: _TRADES_GUEST,
     STOCK_TRADES: _TRADES_GUEST,
@@ -1214,8 +1240,6 @@ def test_non_owner_sees_only_allowed_rows(get_as, role, url):
     seen = set(_ids(url, data))
     assert seen == {opaque_id(r) for r in GUEST_IDS[url]}
     for hidden in [*HIDDEN_IDS, "ord-opt"]:
-        if hidden == "act-opt-desc" and url in (ACTIVITIES_URL, STOCK_ACTS):
-            continue  # only the trades routes read the description text
         assert opaque_id(hidden) not in seen, hidden
     assert data["total"] == len(GUEST_IDS[url])  # total counts only visible rows
     if LIST_KEY[url] != "orders":
@@ -1336,11 +1360,11 @@ def test_non_owner_sql_carries_the_filter(get_as):
 @pytest.mark.parametrize("role", ROLES)
 def test_pagination_total_matches_filtered_count(get_as, role):
     pages = [get_as(role, f"{ACTIVITIES_URL}&limit=2&offset={o}").json() for o in (0, 2, 4)]
-    assert [p["total"] for p in pages] == [5, 5, 5]
-    assert [len(p["activities"]) for p in pages] == [2, 2, 1]
+    assert [p["total"] for p in pages] == [4, 4, 4]
+    assert [len(p["activities"]) for p in pages] == [2, 2, 0]
     assert get_as("owner", f"{ACTIVITIES_URL}&limit=2").json()["total"] == 12
     stock = get_as(role, "/stocks/NVDA/activities?limit=3&offset=3").json()
-    assert stock["total"] == 5 and len(stock["activities"]) == 2
+    assert stock["total"] == 4 and len(stock["activities"]) == 1
     orders = get_as(role, "/orders?limit=1").json()
     assert orders["total"] == 1 and orders["hasMore"] is False
     assert get_as("owner", "/orders?limit=1").json()["hasMore"] is True
@@ -1348,11 +1372,96 @@ def test_pagination_total_matches_filtered_count(get_as, role):
     assert trades["total"] == 5 and len(trades["trades"]) == 1
 
 
-def test_description_text_second_layer_on_trades(get_as):
-    """A BUY row with an empty option_type but option text in its description is dropped."""
+def _get(role, url, **sql):
+    viewer = OWNER_VIEWER if role == "owner" else Viewer(f"{role}-id", role)
+    module = _module_of(url)
+    saved = dict(app.dependency_overrides)
+    app.dependency_overrides[resolve_viewer] = lambda: viewer
+    app.dependency_overrides[require_api_key] = lambda: None
+    try:
+        with patch(f"{module}.execute_sql", side_effect=make_sql(**sql)), patch(
+            f"{module}.positions_total_value", return_value=TOTAL
+        ):
+            return TestClient(app).get(url).json()
+    finally:
+        app.dependency_overrides.clear()
+        app.dependency_overrides.update(saved)
+
+
+def test_description_text_second_layer_on_trades():
+    """With the SQL description filter bypassed, the Python check still drops the option row."""
     from app.privacy import opaque_id
 
     for url in (RECENT, STOCK_TRADES):
-        data = get_as("guest", url).json()
+        data = _get("guest", url, ignore_desc_filter=True)
         assert opaque_id("act-opt-desc") not in {t["id"] for t in data["trades"]}
         assert data["total"] == 5
+
+
+EXTRA_IDS = {"ord-buy-open", "ord-sell-close", "ord-drip"}
+ORDER_URLS = [
+    "/orders?include_drip=true",
+    "/orders",
+    "/stocks/NVDA/trades",
+    "/trades/recent?types=all&limit=50",
+]
+
+
+@pytest.mark.parametrize("role", ROLES)
+@pytest.mark.parametrize("url", ORDER_URLS)
+def test_non_owner_never_sees_option_or_drip_orders(role, url):
+    from app.privacy import opaque_id
+
+    key = "brokerageOrderId" if url.startswith("/orders") else "id"
+    listing = "orders" if url.startswith("/orders") else "trades"
+    ids = {i[key] for i in _get(role, url, extra_orders=True)[listing]}
+    hidden = EXTRA_IDS | {"ord-opt"}
+    assert not ids & hidden and not ids & {opaque_id(h) for h in hidden}
+    assert opaque_id("ord-stock") in ids
+
+
+def test_owner_still_sees_option_and_drip_orders():
+    data = _get("owner", "/orders?include_drip=true", extra_orders=True)
+    assert EXTRA_IDS | {"ord-opt", "ord-stock"} == {o["brokerageOrderId"] for o in data["orders"]}
+    # without include_drip the owner keeps the existing action filter: option actions stay, DRIP goes
+    default = {o["brokerageOrderId"] for o in _get("owner", "/orders", extra_orders=True)["orders"]}
+    assert {"ord-buy-open", "ord-sell-close"} <= default and "ord-drip" not in default
+    for url in ("/stocks/NVDA/trades", "/trades/recent?types=all&limit=50"):
+        ids = {t["id"] for t in _get("owner", url, extra_orders=True)["trades"]}
+        assert EXTRA_IDS | {"ord-opt"} <= ids
+
+
+def test_guest_order_filter_text():
+    from app.privacy import guest_order_filter
+
+    flt = guest_order_filter("o")
+    assert "UPPER(o.action) IN ('BUY', 'SELL')" in flt and "o.option_ticker IS NULL" in flt
+
+
+@pytest.mark.parametrize("kind", ["DRIP", "drip", "DIVIDEND", "dividend_reinvest", "REI", "rei"])
+def test_trade_pct_none_for_drip_dividend_rei(kind):
+    from app.privacy import trade_pct
+
+    assert trade_pct(50.0, 10000.0, kind) is None
+    assert trade_pct(50.0, 10000.0, "BUY") == 0.5
+
+
+def test_option_description_row_hidden_for_guest_and_visible_to_owner():
+    from app.privacy import opaque_id
+
+    for url in (ACTIVITIES_URL, STOCK_ACTS, RECENT, STOCK_TRADES):
+        key = ID_KEY[LIST_KEY[url]]
+        guest = _get("guest", url)
+        assert opaque_id("act-opt-desc") not in {i[key] for i in _items(url, guest)}
+        assert guest["total"] == len(GUEST_IDS[url])
+        owner = _get("owner", url)
+        assert "act-opt-desc" in {i[key] for i in _items(url, owner)}
+
+
+def test_option_description_filter_uses_bound_params():
+    from app.privacy import OPTION_DESC_MARKERS, guest_option_desc_filter
+
+    sql, params = guest_option_desc_filter("a")
+    assert sql.count("NOT LIKE") == len(OPTION_DESC_MARKERS)
+    assert params["optdesc_0"] == f"%{OPTION_DESC_MARKERS[0]}%"
+    assert not any(m in sql for m in OPTION_DESC_MARKERS)

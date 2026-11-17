@@ -20,7 +20,7 @@ from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 
 from app.portfolio_total import positions_total_value
-from app.privacy import guest_activity_filter, opaque_ids, redact, trade_pct, viewer_of
+from app.privacy import guest_activity_clause, opaque_ids, redact, trade_pct, viewer_of
 from src.bucket import BucketQuery, bucket_filter_sql, validate_bucket
 from src.db import execute_sql
 from src.market_data_service import _CRYPTO_SYMBOLS
@@ -883,7 +883,7 @@ async def get_stock_activities(
     bucket_clause, bucket_params = bucket_filter_sql(bucket, alias="acc")
     viewer = viewer_of(request)
     # Non-owners: allowed types and no options, in SQL so total/offset stay consistent.
-    guest_clause = "" if viewer.sees_money else f"AND {guest_activity_filter('a')}"
+    guest_clause, guest_params = ("", {}) if viewer.sees_money else guest_activity_clause("a")
 
     try:
         count_q = f"""
@@ -896,7 +896,7 @@ async def get_stock_activities(
               {bucket_clause}
         """
         count_rows = execute_sql(
-            count_q, params={"ticker": clean, **bucket_params}, fetch_results=True
+            count_q, params={"ticker": clean, **bucket_params, **guest_params}, fetch_results=True
         )
         total = int(count_rows[0]["cnt"]) if count_rows else 0
 
@@ -913,7 +913,13 @@ async def get_stock_activities(
         """
         rows = execute_sql(
             query,
-            params={"ticker": clean, "limit": limit, "offset": offset, **bucket_params},
+            params={
+                "ticker": clean,
+                "limit": limit,
+                "offset": offset,
+                **bucket_params,
+                **guest_params,
+            },
             fetch_results=True,
         ) or []
 

@@ -24,6 +24,20 @@ from app.identity import PENDING_VIEWER, Viewer
 
 # Non-owners only ever see these activity types (everything else is owner-only).
 GUEST_ACTIVITY_TYPES = frozenset({"BUY", "SELL", "DIVIDEND", "REI"})
+# Non-owners only ever see these order actions (BUY_OPEN, SELL_CLOSE, DRIP, ... are option or reinvestment orders).
+GUEST_ORDER_ACTIONS = frozenset({"BUY", "SELL"})
+
+# Option-contract description markers. SnapTrade rolls option trades into `activities` with
+# the underlying as `symbol`; the description text ("LONG CALL 1.000 units of NVDA @ $123.00
+# (OPEN)") is the reliable signal when `option_type` is empty.
+OPTION_DESC_MARKERS = (
+    "LONG CALL",
+    "SHORT CALL",
+    "LONG PUT",
+    "SHORT PUT",
+    "(OPEN)",
+    "(CLOSE)",
+)
 
 
 def _fs(*names: str) -> frozenset[str]:
@@ -223,8 +237,32 @@ def guest_activity_filter(alias: str = "a") -> str:
 
 
 def guest_order_filter(alias: str = "o") -> str:
-    """SQL condition (no leading AND) a non-owner's `orders` query must carry: no option orders."""
-    return f"{alias}.option_ticker IS NULL"
+    """SQL condition (no leading AND) a non-owner's `orders` query must carry.
+
+    Only BUY and SELL, and no option orders (some option orders carry BUY_OPEN or
+    SELL_CLOSE with no `option_ticker`, so both tests are needed).
+    """
+    actions = ", ".join(f"'{a}'" for a in sorted(GUEST_ORDER_ACTIONS))
+    return f"(UPPER({alias}.action) IN ({actions}) AND {alias}.option_ticker IS NULL)"
+
+
+def guest_option_desc_filter(alias: str = "a") -> tuple[str, dict[str, str]]:
+    """SQL condition (no leading AND) and bound params excluding option-style descriptions."""
+    parts: list[str] = []
+    params: dict[str, str] = {}
+    for i, marker in enumerate(OPTION_DESC_MARKERS):
+        parts.append(f"UPPER(COALESCE({alias}.description, '')) NOT LIKE :optdesc_{i}")
+        params[f"optdesc_{i}"] = f"%{marker}%"
+    return "(" + " AND ".join(parts) + ")", params
+
+
+def guest_activity_clause(alias: str = "a") -> tuple[str, dict[str, str]]:
+    """The full non-owner `activities` condition (with leading AND) and its bound params.
+
+    Allowed types, no `option_type`, and no option-style description text.
+    """
+    desc, params = guest_option_desc_filter(alias)
+    return f"AND {guest_activity_filter(alias)} AND {desc}", params
 
 
 def trade_pct(size: float | None, total: float | None, activity_type: str | None = None) -> float | None:
@@ -233,7 +271,8 @@ def trade_pct(size: float | None, total: float | None, activity_type: str | None
     None when the size or the total is missing or zero, and always None for dividends and
     reinvestments (a dividend against the portfolio is the account's yield, not a trade size).
     """
-    if (activity_type or "").upper() in ("DIVIDEND", "REI"):
+    kind = (activity_type or "").upper()
+    if kind == "DRIP" or "DIV" in kind or "REI" in kind:
         return None
     if not size or not total:
         return None

@@ -126,8 +126,10 @@ async def get_orders(
             params["ticker"] = ticker
 
         if not viewer.sees_money:
-            # Non-owners: no option orders, in SQL so total/hasMore stay consistent.
+            # Non-owners: BUY/SELL stock orders only (never DRIP or option orders), in SQL so
+            # total/hasMore stay consistent. include_drip is ignored for them.
             conditions.append(guest_order_filter("o"))
+            include_drip = False
 
         if not include_drip:
             conditions.append("UPPER(o.action) IN (:act_0, :act_1, :act_2, :act_3, :act_4, :act_5)")

@@ -21,8 +21,9 @@ from pydantic import BaseModel, Field
 
 from app.portfolio_total import positions_total_value
 from app.privacy import (
-    guest_activity_filter,
+    guest_activity_clause,
     guest_order_filter,
+    OPTION_DESC_MARKERS,
     opaque_ids,
     redact,
     trade_pct,
@@ -223,14 +224,7 @@ def _trade_sort_key(t: dict) -> str:
 # Without this filter, every option contract gets credited to the
 # underlying's running stock basis as 1 share at the contract premium,
 # tanking qty_held and producing nonsensical realized P/L.
-_OPTION_DESC_MARKERS = (
-    "LONG CALL",
-    "SHORT CALL",
-    "LONG PUT",
-    "SHORT PUT",
-    "(OPEN)",
-    "(CLOSE)",
-)
+_OPTION_DESC_MARKERS = OPTION_DESC_MARKERS
 
 
 def _is_option_row(trade: dict) -> bool:
@@ -500,7 +494,7 @@ async def get_stock_trades(
     bucket_clause, bucket_params = bucket_filter_sql(bucket, alias="acc")
     viewer = viewer_of(request)
     # Non-owners: allowed types and no options, in SQL so total/offset stay consistent.
-    guest_act = "" if viewer.sees_money else f"AND {guest_activity_filter('a')}"
+    guest_act, guest_params = ("", {}) if viewer.sees_money else guest_activity_clause("a")
     guest_ord = "" if viewer.sees_money else f"AND {guest_order_filter('o')}"
     # Historical-basis computation needs the *full* per-symbol trade history,
     # not just the paginated window. 5000 is a generous ceiling for any
@@ -531,7 +525,12 @@ async def get_stock_trades(
             ORDER BY a.trade_date DESC
             LIMIT :fetch_limit
             """,
-            params={"symbol": symbol, "fetch_limit": HISTORICAL_FETCH_LIMIT, **bucket_params},
+            params={
+                "symbol": symbol,
+                "fetch_limit": HISTORICAL_FETCH_LIMIT,
+                **bucket_params,
+                **guest_params,
+            },
             fetch_results=True,
         ) or []
 
@@ -678,7 +677,7 @@ async def get_recent_trades(
         bucket_clause, bucket_params = bucket_filter_sql(bucket, alias="acc")
         # Non-owners: allowed types and no options, in SQL so total stays consistent. A
         # request for a hidden type (or types=all) just returns the allowed rows that match.
-        guest_act = "" if viewer.sees_money else f"AND {guest_activity_filter('a')}"
+        guest_act, guest_params = ("", {}) if viewer.sees_money else guest_activity_clause("a")
         guest_ord = "" if viewer.sees_money else f"AND {guest_order_filter('o')}"
 
         # Parse the types filter. 'all' or empty list (after splitting) means
@@ -744,7 +743,13 @@ async def get_recent_trades(
             ORDER BY a.trade_date DESC
             LIMIT :fetch_limit
             """,
-            params={"cutoff": cutoff, "fetch_limit": limit + 100, **bucket_params, **type_params},
+            params={
+                "cutoff": cutoff,
+                "fetch_limit": limit + 100,
+                **bucket_params,
+                **type_params,
+                **guest_params,
+            },
             fetch_results=True,
         ) or []
 
@@ -837,7 +842,7 @@ async def get_recent_trades(
                 ORDER BY a.trade_date ASC
                 LIMIT 5000
                 """,
-                params={"cutoff": cutoff, **sym_params, **bucket_params},
+                params={"cutoff": cutoff, **sym_params, **bucket_params, **guest_params},
                 fetch_results=True,
             ) or []
             history_for_basis: list[dict] = []

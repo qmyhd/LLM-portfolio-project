@@ -14,7 +14,7 @@ from fastapi import APIRouter, Query, Request
 from pydantic import BaseModel
 
 from app.portfolio_total import positions_total_value
-from app.privacy import guest_activity_filter, opaque_ids, redact, trade_pct, viewer_of
+from app.privacy import guest_activity_filter, guest_option_desc_filter, opaque_ids, redact, trade_pct, viewer_of
 from src.bucket import BucketQuery, validate_bucket
 from src.db import execute_sql
 
@@ -132,6 +132,9 @@ async def get_activities(
         if not viewer.sees_money:
             # Non-owners: allowed types and no options, in SQL so total/offset stay consistent.
             conditions.append(guest_activity_filter("a"))
+            desc_condition, desc_params = guest_option_desc_filter("a")
+            conditions.append(desc_condition)
+            params.update(desc_params)
 
         if activity_type:
             conditions.append("UPPER(a.activity_type) = UPPER(:activity_type)")
