@@ -66,7 +66,7 @@ def make_sql(positions=POSITIONS, cash=CASH, calls=None):
     return fake
 
 
-def patched(module="app.routes.portfolio", calls=None, positions=POSITIONS, latest=LATEST, yf=YF):
+def patched(module="app.routes.portfolio", calls=None, positions=POSITIONS, latest=LATEST, yf=YF, prev=PREV):
     """Context managers patching the SQL and price helpers of `module`."""
     from contextlib import ExitStack
 
@@ -74,7 +74,7 @@ def patched(module="app.routes.portfolio", calls=None, positions=POSITIONS, late
     stack.enter_context(patch(f"{module}.execute_sql", side_effect=make_sql(positions, calls=calls)))
     stack.enter_context(patch(f"{module}.get_latest_closes_batch", return_value=latest))
     if module == "app.routes.portfolio":  # the total never needs previous closes
-        stack.enter_context(patch(f"{module}.get_previous_closes_batch", return_value=PREV))
+        stack.enter_context(patch(f"{module}.get_previous_closes_batch", return_value=prev))
     stack.enter_context(patch(f"{module}.get_realtime_quotes_batch", return_value=yf))
     return stack
 
@@ -303,6 +303,8 @@ def test_owner_movers_unchanged_plus_weight(get_as):
         for item in data[side]:
             weights[item["symbol"]] = item.pop("weightPct")
     assert data == OWNER_MOVERS_BEFORE
+    # helper keys used to merge rows never reach a response
+    assert not [k for side in ("topGainers", "topLosers") for i in data[side] for k in i if k.startswith("_")]
     # share of ALL positions, merged per ticker: matches portfolioDiversity
     assert weights == {"MSFT": 27.21, "BTC": 65.02, "AAPL": 5.88, "VOO": 1.89}
 
@@ -471,3 +473,47 @@ def test_movers_weight_matches_diversity_with_awkward_rows(get_as, role):
     assert {m["symbol"] for m in movers} >= {"RTONLY"}
     for m in movers:
         assert m["weightPct"] == portfolio[m["symbol"]]["portfolioDiversity"], m["symbol"]
+
+
+# ---------------------------------------------------------------------------
+# merged tickers: the guest's mover figures follow /portfolio's merge rules
+# ---------------------------------------------------------------------------
+
+_PREV_TWO = {**PREV, "TWOA": 90.0, "CAPD": 50.0}
+_TWOA = [
+    # different SnapTrade prices per account; the second account has no cost
+    _pos("TWOA", 10, 40, 100, "ACC-SECRET-1", "Common Stock", "Two Accounts"),
+    _pos("TWOA", 5, 0, 110, "ACC-SECRET-2", "Common Stock", "Two Accounts"),
+]
+_CAPD = [
+    # 100 / 50 = +100% is kept; 400 / 50 = +700% breaches the 300% cap, so that row's day change is null
+    _pos("CAPD", 10, 20, 100, "ACC-SECRET-1", "Common Stock", "Capped"),
+    _pos("CAPD", 5, 30, 400, "ACC-SECRET-2", "Common Stock", "Capped"),
+]
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+@pytest.mark.parametrize("role", ["guest", "family"])
+def test_non_owner_movers_match_portfolio_merge_rules(get_as, role, reverse):
+    rows = [*POSITIONS]
+    for group in (_TWOA, _CAPD):
+        rows += list(reversed(group)) if reverse else group
+    seed = {"positions": rows, "prev": _PREV_TWO}
+    portfolio = {
+        p["symbol"]: p for p in get_as(role, "/portfolio", **seed).json()["positions"]
+    }
+    data = get_as(role, "/portfolio/movers?limit=20", **seed).json()
+    movers = {i["symbol"]: i for i in data["topGainers"] + data["topLosers"]}
+    assert "TWOA" in movers
+    for sym, m in movers.items():
+        assert m["openPnlPct"] == portfolio[sym]["openPnlPercent"], sym
+        assert m["dayChangePct"] == portfolio[sym]["dayChangePercent"], sym
+        assert m["weightPct"] == portfolio[sym]["portfolioDiversity"], sym
+        assert m["currentPrice"] == portfolio[sym]["currentPrice"], sym
+    # one account with cost 0 and one with a real cost: pnl over the summed cost
+    assert movers["TWOA"]["openPnlPct"] == portfolio["TWOA"]["openPnlPercent"] != 0
+    # a row whose day change is null (cap) decides the merged value exactly as /portfolio does
+    if reverse:
+        assert portfolio["CAPD"]["dayChangePercent"] is None and "CAPD" not in movers
+    else:
+        assert movers["CAPD"]["dayChangePct"] == portfolio["CAPD"]["dayChangePercent"] == 100.0

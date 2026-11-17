@@ -764,7 +764,7 @@ async def get_movers(
         )
 
         if not positions_data:
-            return MoversResponse(topGainers=[], topLosers=[], source="intraday")
+            return redact(MoversResponse(topGainers=[], topLosers=[], source="intraday"), viewer)
 
         # Collect symbols and batch fetch prices
         position_rows = []
@@ -796,14 +796,14 @@ async def get_movers(
             databento_price = prices_map.get(symbol) if not is_crypto else None
             yf_quote = yf_quotes.get(symbol)
 
-            if databento_price:
-                current_price = databento_price
-            elif snaptrade_price > 0:
-                current_price = snaptrade_price
-            elif yf_quote:
-                current_price = yf_quote["price"]
-            else:
-                current_price = avg_cost
+            # Same cascade as GET /portfolio, so the first row of a ticker agrees with it.
+            current_price, _ = pick_price(
+                symbol,
+                avg_cost,
+                snaptrade_price,
+                databento_price,
+                yf_quote["price"] if yf_quote else None,
+            )
 
             equity = qty * current_price
 
