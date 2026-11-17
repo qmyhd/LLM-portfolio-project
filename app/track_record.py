@@ -16,6 +16,24 @@ from src.db import execute_sql
 
 _HIST_LIMIT = 5000
 
+# Keys of the dict `compute_stock_track_record` returns that a non-owner may see. An explicit
+# allowlist: a key added to the track record later is hidden until it is listed here.
+#   shown:  symbol, bucket (labels); tradeCount (a count of trades); realizedPnlPct, winRate,
+#           best, worst (percentages); avgHoldDays; currentWeightPct (the weight);
+#           firstTradeDate, lastTradeDate (dates)
+#   hidden: currentQty (share count)
+GUEST_TRACK_RECORD_KEYS = frozenset({
+    "symbol", "bucket", "tradeCount", "realizedPnlPct", "winRate", "avgHoldDays",
+    "best", "worst", "currentWeightPct", "firstTradeDate", "lastTradeDate",
+})
+
+
+def guest_track_record(track_record: dict[str, Any] | None) -> dict[str, Any] | None:
+    """The track record as a non-owner sees it: allowlisted keys only."""
+    if track_record is None:
+        return None
+    return {k: v for k, v in track_record.items() if k in GUEST_TRACK_RECORD_KEYS}
+
 
 def _parse_dt(v: Any) -> datetime | None:
     if v is None:

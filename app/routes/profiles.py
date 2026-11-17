@@ -18,13 +18,16 @@ import json
 import logging
 import os
 
-from fastapi import APIRouter, HTTPException, Path, Query
+from typing import Any
+
+from fastapi import APIRouter, HTTPException, Path, Query, Request
 from fastapi.concurrency import run_in_threadpool
 from openai import OpenAI
 from pydantic import BaseModel
 from sqlalchemy import text
 
-from app.track_record import compute_stock_track_record
+from app.privacy import _clean_sources, viewer_of
+from app.track_record import compute_stock_track_record, guest_track_record
 from src.analysis.orchestrator import get_stock_analysis
 from src.bucket import BucketQuery, validate_bucket
 from src.db import execute_sql, transaction
@@ -119,6 +122,7 @@ def _fetch_profile_row(symbol: str, bucket: str) -> dict | None:
 
 @router.get("/stocks/{ticker}/profile", response_model=ThesisProfile)
 async def get_profile(
+    request: Request,
     ticker: str = Path(...),
     bucket: str | None = BucketQuery,
 ):
@@ -127,6 +131,8 @@ async def get_profile(
     if rd is None:
         raise HTTPException(status_code=404, detail="No profile for this (symbol, bucket)")
     tr = compute_stock_track_record(ticker, b)
+    if not viewer_of(request).sees_money:
+        tr = guest_track_record(tr)
     return _row_to_profile(rd, tr)
 
 
@@ -213,13 +219,14 @@ async def delete_profile(
 
 @router.get("/stocks/{ticker}/profile/revisions")
 async def get_revisions(
+    request: Request,
     ticker: str = Path(...),
     bucket: str | None = BucketQuery,
 ):
     b = _require_concrete_bucket(bucket)
     rows = execute_sql(
         """
-        SELECT r.snapshot_json, r.conviction, r.created_at
+        SELECT r.id, r.snapshot_json, r.conviction, r.created_at
         FROM stock_thesis_profile_revisions r
         WHERE UPPER(r.symbol) = :symbol AND r.bucket = :bucket
         ORDER BY r.created_at DESC LIMIT 100
@@ -227,9 +234,18 @@ async def get_revisions(
         params={"symbol": ticker.upper(), "bucket": b},
         fetch_results=True,
     ) or []
+    sees_money = viewer_of(request).sees_money
     out = []
     for row in rows:
         rd = dict(row._mapping) if hasattr(row, "_mapping") else dict(row)
+        if not sees_money:
+            # Snapshots hold the saved profile and its autofill JSON; non-owners get the index only.
+            out.append({
+                "id": rd.get("id"),
+                "createdAt": str(rd["created_at"]) if rd.get("created_at") else None,
+                "conviction": rd.get("conviction"),
+            })
+            continue
         out.append({
             "snapshot": rd.get("snapshot_json"),
             "conviction": rd.get("conviction"),
@@ -399,6 +415,27 @@ _PROFILE_MODEL_LIGHT = os.getenv("OPENAI_MODEL_PROFILE_LIGHT", "gpt-5-mini")
 _PROFILE_MODEL_SYNTH = os.getenv("OPENAI_MODEL_PROFILE_SYNTH", "gpt-5-mini")
 
 
+# Keys that carry a share count or a dollar position value. They never go into a model prompt.
+_SIZE_KEYS = frozenset({
+    "currentQty", "quantity", "qty", "units", "shares", "equity", "marketValue",
+    "positionValue", "totalValue", "totalEquity", "totalCost", "openPnl", "dayChange",
+})
+
+
+def _strip_sizes(obj: Any) -> Any:
+    """Copy of `obj` without share counts or dollar position values (the weight stays)."""
+    if isinstance(obj, dict):
+        out = {}
+        for k, v in obj.items():
+            if k in _SIZE_KEYS:
+                continue
+            out[k] = _clean_sources(v) if k in ("data_sources", "dataSources") else _strip_sizes(v)
+        return out
+    if isinstance(obj, list):
+        return [_strip_sizes(v) for v in obj]
+    return obj
+
+
 def _strip_fences(raw: str) -> str:
     raw = raw.strip()
     if raw.startswith("```"):
@@ -442,7 +479,7 @@ def interview(
             '{"questions":[{"field": "thesis|sell_trigger|conviction|catalyst|risk", '
             '"question": "..."}]}. No markdown.'
         )
-        user = f"SYMBOL: {symbol} ({b})\nDATA:\n{json.dumps(body.autofill)[:3000]}"
+        user = f"SYMBOL: {symbol} ({b})\nDATA:\n{json.dumps(_strip_sizes(body.autofill))[:3000]}"
     else:
         system = (
             "You already asked questions and received answers. Inspect them against the data. "
@@ -451,7 +488,7 @@ def interview(
             'return an empty list. Return ONLY JSON: {"questions":[{"field":"...","question":"..."}]}.'
         )
         user = (
-            f"SYMBOL: {symbol} ({b})\nDATA:\n{json.dumps(body.autofill)[:2000]}\n\n"
+            f"SYMBOL: {symbol} ({b})\nDATA:\n{json.dumps(_strip_sizes(body.autofill))[:2000]}\n\n"
             f"ANSWERS:\n{json.dumps(body.answers)[:2000]}"
         )
 
@@ -481,7 +518,7 @@ def synthesize(
     b = _require_concrete_bucket(bucket)
     symbol = ticker.upper()
     base = (
-        f"SYMBOL: {symbol} ({b})\nDATA:\n{json.dumps(body.autofill)[:3000]}\n\n"
+        f"SYMBOL: {symbol} ({b})\nDATA:\n{json.dumps(_strip_sizes(body.autofill))[:3000]}\n\n"
         f"INVESTOR ANSWERS:\n{json.dumps(body.answers)[:2000]}"
     )
     refine_sys = (
