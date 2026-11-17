@@ -15,10 +15,12 @@ import re
 from datetime import date, datetime, timedelta
 from typing import Any, Optional
 
-from fastapi import APIRouter, HTTPException, Path, Query
+from fastapi import APIRouter, HTTPException, Path, Query, Request
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 
+from app.portfolio_total import positions_total_value
+from app.privacy import guest_activity_filter, opaque_ids, redact, trade_pct, viewer_of
 from src.bucket import BucketQuery, bucket_filter_sql, validate_bucket
 from src.db import execute_sql
 from src.market_data_service import _CRYPTO_SYMBOLS
@@ -235,6 +237,7 @@ class StockActivity(BaseModel):
     amount: float | None = 0.0
     fee: float | None = 0.0
     description: str | None = None
+    tradePct: float | None = None
 
 
 class StockActivitiesResponse(BaseModel):
@@ -865,6 +868,7 @@ async def get_stock_ohlcv(
 
 @router.get("/{ticker}/activities", response_model=StockActivitiesResponse)
 async def get_stock_activities(
+    request: Request,
     ticker: str = Path(..., description="Stock ticker symbol"),
     limit: int = Query(50, ge=1, le=200, description="Number of activities"),
     offset: int = Query(0, ge=0, description="Offset for pagination"),
@@ -877,6 +881,9 @@ async def get_stock_activities(
     clean = _validate_ticker(ticker)
     bucket = validate_bucket(bucket)
     bucket_clause, bucket_params = bucket_filter_sql(bucket, alias="acc")
+    viewer = viewer_of(request)
+    # Non-owners: allowed types and no options, in SQL so total/offset stay consistent.
+    guest_clause = "" if viewer.sees_money else f"AND {guest_activity_filter('a')}"
 
     try:
         count_q = f"""
@@ -885,6 +892,7 @@ async def get_stock_activities(
             LEFT JOIN accounts acc ON acc.id = a.account_id
             WHERE UPPER(a.symbol) = UPPER(:ticker)
               AND COALESCE(acc.connection_status, 'connected') != 'deleted'
+              {guest_clause}
               {bucket_clause}
         """
         count_rows = execute_sql(
@@ -898,6 +906,7 @@ async def get_stock_activities(
             LEFT JOIN accounts acc ON acc.id = a.account_id
             WHERE UPPER(a.symbol) = UPPER(:ticker)
               AND COALESCE(acc.connection_status, 'connected') != 'deleted'
+              {guest_clause}
               {bucket_clause}
             ORDER BY a.trade_date DESC, a.created_at DESC
             LIMIT :limit OFFSET :offset
@@ -907,6 +916,12 @@ async def get_stock_activities(
             params={"ticker": clean, "limit": limit, "offset": offset, **bucket_params},
             fetch_results=True,
         ) or []
+
+        try:
+            total_value = positions_total_value(bucket)
+        except Exception:
+            logger.warning("Could not compute the positions total for tradePct", exc_info=True)
+            total_value = 0.0
 
         activities = []
         for r in rows:
@@ -921,11 +936,19 @@ async def get_stock_activities(
                     amount=_safe_float(row.get("amount")),
                     fee=_safe_float(row.get("fee")),
                     description=row.get("description"),
+                    tradePct=trade_pct(
+                        _safe_float_optional(row.get("amount")), total_value, row.get("activity_type")
+                    ),
                 )
             )
 
-        return StockActivitiesResponse(ticker=clean, activities=activities, total=total)
+        return redact(
+            StockActivitiesResponse(
+                ticker=clean, activities=opaque_ids(activities, "id", viewer), total=total
+            ),
+            viewer,
+        )
 
     except Exception as e:
         logger.error(f"Error fetching activities for {clean}: {e}", exc_info=True)
-        return StockActivitiesResponse(ticker=clean, activities=[], total=0)
+        return redact(StockActivitiesResponse(ticker=clean, activities=[], total=0), viewer)

@@ -93,6 +93,13 @@ def _make_position_row(
 # Fixtures
 # ---------------------------------------------------------------------------
 
+@pytest.fixture(autouse=True)
+def _positions_total():
+    """tradePct needs the positions total; the route's own SQL mocks must not see that query."""
+    with patch("app.routes.trades.positions_total_value", return_value=0.0):
+        yield
+
+
 @pytest.fixture
 def client():
     """Create test client with auth disabled."""

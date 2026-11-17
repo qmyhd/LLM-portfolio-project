@@ -10,9 +10,11 @@ import math
 from datetime import UTC, datetime, timedelta, timezone
 from typing import Any, Optional
 
-from fastapi import APIRouter, Query
+from fastapi import APIRouter, Query, Request
 from pydantic import BaseModel
 
+from app.portfolio_total import positions_total_value
+from app.privacy import guest_activity_filter, opaque_ids, redact, trade_pct, viewer_of
 from src.bucket import BucketQuery, validate_bucket
 from src.db import execute_sql
 
@@ -60,6 +62,7 @@ class Activity(BaseModel):
     fxRate: float | None = None
     institution: str | None = None
     optionType: str | None = None
+    tradePct: float | None = None
 
 
 class ActivitiesResponse(BaseModel):
@@ -73,6 +76,7 @@ class ActivitiesResponse(BaseModel):
 
 @router.get("", response_model=ActivitiesResponse)
 async def get_activities(
+    request: Request,
     limit: int = Query(50, ge=1, le=500, description="Number of activities to return"),
     offset: int = Query(0, ge=0, description="Offset for pagination"),
     activity_type: str | None = Query(
@@ -102,6 +106,7 @@ async def get_activities(
     Pass ``?bucket=<name>`` to restrict to a single strategy bucket
     (long_term, swing, day, retirement, other).
     """
+    viewer = viewer_of(request)
     try:
         bucket = validate_bucket(bucket)
 
@@ -123,6 +128,10 @@ async def get_activities(
             "limit": limit,
             "offset": offset,
         }
+
+        if not viewer.sees_money:
+            # Non-owners: allowed types and no options, in SQL so total/offset stay consistent.
+            conditions.append(guest_activity_filter("a"))
 
         if activity_type:
             conditions.append("UPPER(a.activity_type) = UPPER(:activity_type)")
@@ -178,6 +187,12 @@ async def get_activities(
         """
         rows = execute_sql(query, params=params, fetch_results=True) or []
 
+        try:
+            total_value = positions_total_value(bucket)
+        except Exception:
+            logger.warning("Could not compute the positions total for tradePct", exc_info=True)
+            total_value = 0.0
+
         activities = []
         for row in rows:
             r = dict(row) if not isinstance(row, dict) else row
@@ -200,21 +215,30 @@ async def get_activities(
                     fxRate=safe_float_optional(r.get("fx_rate")),
                     institution=r.get("institution"),
                     optionType=r.get("option_type"),
+                    tradePct=trade_pct(
+                        safe_float_optional(r.get("amount")), total_value, r.get("activity_type")
+                    ),
                 )
             )
 
-        return ActivitiesResponse(
-            activities=activities,
-            total=total,
-            startDate=resolved_start,
-            endDate=resolved_end,
+        return redact(
+            ActivitiesResponse(
+                activities=opaque_ids(activities, "id", viewer),
+                total=total,
+                startDate=resolved_start,
+                endDate=resolved_end,
+            ),
+            viewer,
         )
 
     except Exception as e:
         logger.error(f"Error fetching activities: {e}", exc_info=True)
-        return ActivitiesResponse(
-            activities=[],
-            total=0,
-            startDate=start_date or "",
-            endDate=end_date or "",
+        return redact(
+            ActivitiesResponse(
+                activities=[],
+                total=0,
+                startDate=start_date or "",
+                endDate=end_date or "",
+            ),
+            viewer,
         )

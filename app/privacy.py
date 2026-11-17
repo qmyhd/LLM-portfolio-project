@@ -76,7 +76,7 @@ PRIVATE: dict[str, frozenset[str]] = {
 PUBLIC: dict[str, frozenset[str]] = {
     "AuthConfigStatus": _fs("ownerEmailsCount", "appUsersCount"),
     "ActivitiesResponse": _fs("total"),
-    "Activity": _fs("price", "fxRate"),
+    "Activity": _fs("price", "fxRate", "tradePct"),
     "IdeaOut": _fs("attributedPersonId"),
     "IdeasListResponse": _fs("total"),
     "ParsedIdeaReviewItem": _fs("confidence", "attributedPersonId"),
@@ -102,7 +102,7 @@ PUBLIC: dict[str, frozenset[str]] = {
     ),
     "NewsResponse": _fs("total"),
     "TranscriptItem": _fs("quarter", "year"),
-    "Order": _fs("executionPrice", "limitPrice", "stopPrice"),
+    "Order": _fs("executionPrice", "limitPrice", "stopPrice", "tradePct"),
     "OrdersResponse": _fs("total"),
     "MoverItem": _fs("currentPrice", "previousClose", "dayChangePct", "openPnlPct", "weightPct"),
     "PortfolioSummary": _fs(
@@ -144,7 +144,7 @@ PUBLIC: dict[str, frozenset[str]] = {
     "OHLCVBar": _fs("open", "high", "low", "close", "volume"),
     "PriceLevel": _fs("value"),
     "StockActivitiesResponse": _fs("total"),
-    "StockActivity": _fs("price"),
+    "StockActivity": _fs("price", "tradePct"),
     "StockIdea": _fs("id", "confidence"),
     "IdeasResponse": _fs("total"),
     "StockProfileCurrent": _fs(
@@ -188,6 +188,7 @@ PUBLIC: dict[str, frozenset[str]] = {
         "portfolioPct",
         "realizedPnlPct",
         "unrealizedPnlPct",
+        "tradePct",
     ),
     "RecentTradesResponse": _fs("total"),
     "TradesResponse": _fs("total"),
@@ -208,6 +209,42 @@ OPAQUE_REVIEWED: dict[str, frozenset[str]] = {
         "trackRecord",  # contains currentQty (share count); cleared in Task 6
     ),
 }
+
+
+def guest_activity_filter(alias: str = "a") -> str:
+    """SQL condition (no leading AND) a non-owner's `activities` query must carry.
+
+    Only the allowed types, compared case-insensitively, and no option trades. The
+    condition goes in the WHERE of the count query and the page query alike, so `total`,
+    `limit` and `offset` never show that hidden rows exist.
+    """
+    types = ", ".join(f"'{t}'" for t in sorted(GUEST_ACTIVITY_TYPES))
+    return f"(UPPER({alias}.activity_type) IN ({types}) AND COALESCE({alias}.option_type, '') = '')"
+
+
+def guest_order_filter(alias: str = "o") -> str:
+    """SQL condition (no leading AND) a non-owner's `orders` query must carry: no option orders."""
+    return f"{alias}.option_ticker IS NULL"
+
+
+def trade_pct(size: float | None, total: float | None, activity_type: str | None = None) -> float | None:
+    """A row's dollar size as a percentage of the positions total, rounded to 2 places.
+
+    None when the size or the total is missing or zero, and always None for dividends and
+    reinvestments (a dividend against the portfolio is the account's yield, not a trade size).
+    """
+    if (activity_type or "").upper() in ("DIVIDEND", "REI"):
+        return None
+    if not size or not total:
+        return None
+    return round(abs(size) / total * 100, 2)
+
+
+def opaque_ids(items: list[Any], field: str, viewer: Viewer) -> list[Any]:
+    """Replace the broker id in `field` of each model with `opaque_id` for non-owners."""
+    if viewer.sees_money:
+        return items
+    return [i.model_copy(update={field: opaque_id(getattr(i, field))}) for i in items]
 
 
 def viewer_of(request: Request) -> Viewer:
