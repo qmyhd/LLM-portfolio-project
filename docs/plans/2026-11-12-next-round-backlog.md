@@ -10,7 +10,7 @@ building, in review, live.
 
 | Section | Status | Last update | Notes |
 |---|---|---|---|
-| A. Roles, privacy, options, cost | building | 11/13 | **Plan 1 of 4** (roles, sign-in approval, password accounts, Users page, Discord alerts) is built and reviewed in both repos on `feat/roles-approval` (backend `8bf2ce9`, 976 tests; frontend `e958701`, 152 tests). Rollout with Qais is next (plan Task 12). **Plans 2 to 4** (%-only view, AI cap, options) not started. No guest or family approvals until Plans 2 and 3 are live |
+| A. Roles, privacy, options, cost | in review | 11/17 | **Plan 1** live 11/16. **Plan 2** (%-only guest view) built, swept for leaks (46 guest routes), final-reviewed and fixed on `feat/guest-view` in both repos; awaiting Qais's push, merge and guest test (plan Task 13). People/credibility owner-only (Qais 11/17). Ledger: `.superpowers/sdd/2026-11-16-guest-view-plan/progress.md`. **Plans 3–4** not started. No guest or family approvals until Plans 2 and 3 are live |
 | B. Prices and numbers | not started | 11/13 | Bug list captured. Two root causes found: the stock profile refresh has written nothing since 7/22 (confirmed again after the 11/13 nightly run), and `ohlcv_daily` dates are one day early |
 | C. Ideas, tags, sentiment, analysis | not started | 11/12 | Sentiment gauge and parsing ideas added 11/12 |
 | D. Layout and performance | not started | 11/12 | |
