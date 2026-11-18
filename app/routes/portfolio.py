@@ -10,6 +10,7 @@ Endpoints:
 from __future__ import annotations
 
 import logging
+import math
 from collections import defaultdict
 from datetime import date, timedelta
 from typing import Any
@@ -55,24 +56,36 @@ def _resolve_tv_symbol(symbol: str, exchange_code: str | None = None) -> str:
     return symbol
 
 
+def _round_finite(x: Any, places: int) -> float | None:
+    if x is None:
+        return None
+    try:
+        f = float(x)
+    except (TypeError, ValueError):
+        return None
+    return round(f, places) if math.isfinite(f) else None
+
+
 def r2(x: Any) -> float:
-    """Round to 2 decimal places, coercing None → 0.0."""
-    return 0.0 if x is None else round(float(x), 2)
+    """Round to 2 decimal places, coercing None, NaN and infinity to 0.0."""
+    v = _round_finite(x, 2)
+    return 0.0 if v is None else v
 
 
 def r4(x: Any) -> float:
-    """Round to 4 decimal places, coercing None → 0.0."""
-    return 0.0 if x is None else round(float(x), 4)
+    """Round to 4 decimal places, coercing None, NaN and infinity to 0.0."""
+    v = _round_finite(x, 4)
+    return 0.0 if v is None else v
 
 
 def r2n(x: Any) -> float | None:
-    """Round to 2 decimal places, preserving None."""
-    return None if x is None else round(float(x), 2)
+    """Round to 2 decimal places; None for None and for NaN or infinity."""
+    return _round_finite(x, 2)
 
 
 def r4n(x: Any) -> float | None:
-    """Round to 4 decimal places, preserving None."""
-    return None if x is None else round(float(x), 4)
+    """Round to 4 decimal places; None for None and for NaN or infinity."""
+    return _round_finite(x, 4)
 
 
 # Response models (match frontend types/api.ts)

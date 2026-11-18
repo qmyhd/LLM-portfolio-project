@@ -53,7 +53,7 @@ class IdeaOut(BaseModel):
     authorId: str | None = None
     platformMessageId: str | None = None
     threadKey: str | None = None
-    sourceMetadata: dict[str, Any] = Field(default_factory=dict)
+    sourceMetadata: dict[str, Any] | None = Field(default_factory=dict)
     reviewStatus: str = "unreviewed"
     reviewNotes: str | None = None
     attributedPersonId: int | None = None
@@ -287,6 +287,12 @@ def _row_to_idea(row) -> IdeaOut:
     )
 
 
+# Sources a non-owner may list: the owner's own notes and Discord notes. Imports of other
+# people's messages (iMessage, X, Twitter) and transcripts stay owner-only, filtered in SQL
+# so `total` matches the rows.
+GUEST_IDEA_SOURCES = ("manual", "discord")
+GUEST_IDEA_SQL = "source IN ('manual', 'discord')"
+
 _VALID_SOURCES = {"discord", "manual", "transcribe", "imessage", "twitter", "x"}
 _VALID_STATUSES = {"draft", "refined", "archived"}
 _VALID_REVIEW_STATUSES = {"unreviewed", "reviewed", "needs_review"}
@@ -322,6 +328,7 @@ async def list_ideas(
     offset: int = Query(0, ge=0),
 ):
     """Get paginated ideas with optional filters."""
+    viewer = viewer_of(request)
     try:
         # Build dynamic WHERE clauses
         conditions = []
@@ -348,9 +355,11 @@ async def list_ideas(
                 raise HTTPException(status_code=400, detail=f"Invalid review status: {review_status}")
             conditions.append("review_status = :review_status")
             params["review_status"] = review_status
-        if thread_key:
+        if thread_key and viewer.sees_money:  # a thread key identifies an imported conversation
             conditions.append("thread_key = :thread_key")
             params["thread_key"] = thread_key
+        if not viewer.sees_money:
+            conditions.append(GUEST_IDEA_SQL)
         if attribution_kind:
             if attribution_kind not in _VALID_ATTRIBUTION_KINDS:
                 raise HTTPException(status_code=400, detail=f"Invalid attribution kind: {attribution_kind}")
@@ -384,7 +393,7 @@ async def list_ideas(
         has_more = len(rows or []) > limit
 
         return redact(
-            IdeasListResponse(ideas=ideas_list, total=total, hasMore=has_more), viewer_of(request)
+            IdeasListResponse(ideas=ideas_list, total=total, hasMore=has_more), viewer
         )
 
     except HTTPException:
@@ -411,9 +420,12 @@ async def ideas_timeline(
             raise HTTPException(status_code=400, detail=f"Invalid source: {source}")
         conditions.append("source = :source")
         params["source"] = source
-    if thread_key:
+    viewer = viewer_of(request)
+    if thread_key and viewer.sees_money:
         conditions.append("thread_key = :thread_key")
         params["thread_key"] = thread_key
+    if not viewer.sees_money:
+        conditions.append(GUEST_IDEA_SQL)
     if author:
         conditions.append("author ILIKE :author")
         params["author"] = author
@@ -598,7 +610,7 @@ async def list_discord_parsed_ideas(
                     messageCreatedAt=str(rd["message_created_at"]) if rd.get("message_created_at") else None,
                 )
             )
-        return ParsedIdeasListResponse(items=items, total=total)
+        return redact(ParsedIdeasListResponse(items=items, total=total), viewer_of(request))
     except HTTPException:
         raise
     except Exception:
@@ -1109,8 +1121,9 @@ async def get_idea_context(
 ):
     """Get idea with parent Discord message and surrounding context."""
     # 1. Fetch the idea
+    guest_src = "" if viewer_of(request).sees_money else f" AND {GUEST_IDEA_SQL}"
     idea_rows = execute_sql(
-        "SELECT * FROM user_ideas WHERE id = :id",
+        f"SELECT * FROM user_ideas WHERE id = :id{guest_src}",
         params={"id": idea_id}, fetch_results=True,
     )
     if not idea_rows:

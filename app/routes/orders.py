@@ -12,9 +12,10 @@ from datetime import datetime
 from typing import Any, Optional
 
 from fastapi import APIRouter, Query, Request
+from fastapi.concurrency import run_in_threadpool
 from pydantic import BaseModel
 
-from app.portfolio_total import positions_total_value
+from app.portfolio_total import needs_total, positions_total_value
 from app.privacy import guest_order_filter, opaque_ids, redact, trade_pct, viewer_of
 from src.bucket import BucketQuery, validate_bucket
 from src.db import execute_sql
@@ -170,11 +171,17 @@ async def get_orders(
         has_more = len(orders_data or []) > limit
         orders_list = (orders_data or [])[:limit]
 
-        try:
-            total_value = positions_total_value(bucket)
-        except Exception:
-            logger.warning("Could not compute the positions total for tradePct", exc_info=True)
-            total_value = 0.0
+        def _order_size(rd: Any) -> float | None:
+            d = dict(rd._mapping) if hasattr(rd, "_mapping") else dict(rd)
+            px = safe_float_optional(d.get("execution_price"))
+            return safe_float(d.get("filled_quantity")) * px if px else None
+
+        total_value = 0.0
+        if needs_total([(_order_size(r), dict(r._mapping if hasattr(r, "_mapping") else r).get("side")) for r in orders_list]):
+            try:
+                total_value = await run_in_threadpool(positions_total_value, bucket)
+            except Exception:
+                logger.warning("Could not compute the positions total for tradePct", exc_info=True)
 
         orders = []
         for row in orders_list:

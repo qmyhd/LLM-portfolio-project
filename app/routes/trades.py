@@ -17,9 +17,10 @@ from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from fastapi import APIRouter, Path, Query, Request
+from fastapi.concurrency import run_in_threadpool
 from pydantic import BaseModel, Field
 
-from app.portfolio_total import positions_total_value
+from app.portfolio_total import needs_total, positions_total_value
 from app.privacy import (
     guest_activity_clause,
     guest_order_filter,
@@ -252,6 +253,13 @@ def _safe_positions_total(bucket: str | None) -> float:
     except Exception:
         logger.warning("Could not compute the positions total for tradePct", exc_info=True)
         return 0.0
+
+
+async def _page_total(bucket: str | None, page: list[dict]) -> float:
+    """The positions total, fetched off the event loop and only when a row on the page needs it."""
+    if not needs_total([(_safe_float_optional(t.get("amount")), t.get("side")) for t in page]):
+        return 0.0
+    return await run_in_threadpool(_safe_positions_total, bucket)
 
 
 def _compute_historical_basis(trades: list[dict]) -> None:
@@ -628,7 +636,7 @@ async def get_stock_trades(
         total_portfolio_value = _compute_total_portfolio_value(all_position_map)
 
         # 6. Enrich trades
-        trade_total = _safe_positions_total(bucket)
+        trade_total = await _page_total(bucket, page)
         enriched = [
             _enrich_trade(t, position_map, total_portfolio_value, trade_total)
             for t in page
@@ -880,7 +888,7 @@ async def get_recent_trades(
         total_portfolio_value = _compute_total_portfolio_value(position_map)
 
         # 6. Enrich trades
-        trade_total = _safe_positions_total(bucket)
+        trade_total = await _page_total(bucket, page)
         enriched = [
             _enrich_trade(t, position_map, total_portfolio_value, trade_total)
             for t in page

@@ -263,10 +263,12 @@ def test_non_owner_markers_keep_price_side_date_and_drop_quantity_and_options(ge
 
 
 @pytest.mark.parametrize("role", ["owner", "guest", "family"])
-def test_ohlcv_is_never_cached_publicly(get_as, role):
+def test_ohlcv_cache_control_owner_private_five_minutes_others_never_stored(get_as, role):
     resp = get_as(role, "/stocks/NVDA/ohlcv?period=1M")
     assert resp.status_code == 200
-    assert resp.headers["cache-control"] == "private, no-store"
+    assert resp.headers["cache-control"] == (
+        "private, max-age=300" if role == "owner" else "no-store"
+    )
 
 
 def test_guest_order_query_carries_the_sql_filter():
@@ -327,7 +329,8 @@ def test_weight_equals_portfolio_diversity_with_no_bucket_filter():
             "app.portfolio_total.get_realtime_quotes_batch",
             return_value={"BTC": {"price": 60000.0, "previousClose": 59000.0}},
         ):
-            pf = client.get("/portfolio").json()
+            with patch("app.routes.portfolio.get_return_metrics", return_value=None):
+                pf = client.get("/portfolio").json()
             diversity = {p["symbol"]: p["portfolioDiversity"] for p in pf["positions"]}
         for sym in ("AAPL", "MSFT", "VOO", "BTC"):
             with ExitStack() as stack:

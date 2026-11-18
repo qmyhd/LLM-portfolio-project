@@ -7,10 +7,11 @@ from __future__ import annotations
 
 import logging
 
-from fastapi import APIRouter, HTTPException, Path, Query
-from pydantic import BaseModel
+from fastapi import APIRouter, HTTPException, Path, Query, Request
+from pydantic import BaseModel, Field
 from sqlalchemy import text
 
+from app.privacy import redact, viewer_of
 from src.db import execute_sql, transaction
 from src.youtube import fetch_oembed, fetch_transcript, parse_channel_key, parse_video_id
 
@@ -98,6 +99,36 @@ class QuoteBody(BaseModel):
     notes: str | None = None
 
 
+class QuoteOut(BaseModel):
+    """One saved video quote as listed. `personId`, `notes` and `thesisNote` are private (privacy.PRIVATE)."""
+
+    id: int
+    videoId: str | None = None
+    videoUrl: str | None = None
+    videoTitle: str | None = None
+    channelName: str | None = None
+    channelUrl: str | None = None
+    quoteText: str
+    startSeconds: float | None = None
+    endSeconds: float | None = None
+    personId: int | None = None
+    personName: str | None = None
+    categorySlug: str | None = None
+    categoryLabel: str | None = None
+    ticker: str | None = None
+    stockThesisProfileId: int | None = None
+    thesisNote: str | None = None
+    tags: list[str] = Field(default_factory=list)
+    notes: str | None = None
+    status: str | None = None
+    savedAt: str | None = None
+    updatedAt: str | None = None
+
+
+class QuotesResponse(BaseModel):
+    quotes: list[QuoteOut]
+
+
 _QUOTE_SELECT = """
     SELECT vq.id, vq.video_id, vq.video_url, vq.video_title, vq.channel_name,
            vq.channel_url, vq.quote_text, vq.start_seconds, vq.end_seconds,
@@ -175,8 +206,9 @@ async def create_quote(body: QuoteBody):
     }
 
 
-@router.get("/quotes")
+@router.get("/quotes", response_model=QuotesResponse)
 async def list_quotes(
+    request: Request,
     q: str | None = Query(None),
     person_id: int | None = Query(None),
     category: str | None = Query(None),
@@ -184,6 +216,9 @@ async def list_quotes(
     video_id: str | None = Query(None),
     status: str = Query("active"),
 ):
+    viewer = viewer_of(request)
+    if not viewer.sees_money:
+        status = "active"  # archived quotes are the owner's own curation
     where = ["vq.status = :status"]
     params: dict = {"status": status}
     if q:
@@ -206,15 +241,19 @@ async def list_quotes(
         params=params,
         fetch_results=True,
     ) or []
-    return {"quotes": [_quote_out(r) for r in rows]}
+    return {"quotes": [redact(QuoteOut(**_quote_out(r)), viewer).model_dump() for r in rows]}
 
 
-@router.get("/quotes/{id}")
-async def get_quote(id: int = Path(...)):
-    rows = execute_sql(_QUOTE_SELECT + " WHERE vq.id = :id", params={"id": id}, fetch_results=True) or []
+@router.get("/quotes/{id}", response_model=QuoteOut)
+async def get_quote(request: Request, id: int = Path(...)):
+    viewer = viewer_of(request)
+    sql = _QUOTE_SELECT + " WHERE vq.id = :id"
+    if not viewer.sees_money:
+        sql += " AND vq.status = 'active'"
+    rows = execute_sql(sql, params={"id": id}, fetch_results=True) or []
     if not rows:
         raise HTTPException(status_code=404, detail="Quote not found")
-    return _quote_out(rows[0])
+    return redact(QuoteOut(**_quote_out(rows[0])), viewer).model_dump()
 
 
 @router.put("/quotes/{id}")

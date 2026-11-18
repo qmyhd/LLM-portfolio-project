@@ -75,7 +75,14 @@ PRIVATE: dict[str, frozenset[str]] = {
     # GET /stocks/{t}/activities
     "StockActivity": _fs("units", "amount", "fee", "description"),
     # GET /ideas, /ideas/timeline, /ideas/{id}/context: the Discord author id of the note
-    "IdeaOut": _fs("authorId"),
+    # Also the owner's review and curation notes, thread/message ids and import metadata
+    # (rows from iMessage/X imports are removed in SQL; these cover what is left).
+    "IdeaOut": _fs("authorId", "reviewNotes", "threadKey", "platformMessageId", "sourceMetadata"),
+    # GET /ideas/discord-parsed: the owner's review notes
+    "ParsedIdeaReviewItem": _fs("reviewNotes"),
+    # GET /quotes, /quotes/{id}: the owner's person link and private notes (personName stays:
+    # the speaker of a public video is shown on the quote card)
+    "QuoteOut": _fs("personId", "notes", "thesisNote"),
     # GET /stocks/{t}/trades, /trades/recent
     "EnrichedTrade": _fs(
         "units",
@@ -94,6 +101,7 @@ PUBLIC: dict[str, frozenset[str]] = {
     "ActivitiesResponse": _fs("total"),
     "Activity": _fs("price", "fxRate", "tradePct"),
     "IdeaOut": _fs("attributedPersonId"),
+    "QuoteOut": _fs("id", "startSeconds", "endSeconds", "stockThesisProfileId"),
     "IdeasListResponse": _fs("total"),
     "ParsedIdeaReviewItem": _fs("confidence", "attributedPersonId"),
     "ParsedIdeasListResponse": _fs("total"),
@@ -218,7 +226,7 @@ PUBLIC: dict[str, frozenset[str]] = {
 # see inside them, so each is reviewed by hand. A new untyped field fails the test until
 # it is added here with a decision.
 OPAQUE_REVIEWED: dict[str, frozenset[str]] = {
-    # no keys in live data (inventory 2c); passed through
+    # also PRIVATE: import metadata is nulled for non-owners
     "IdeaOut": _fs("sourceMetadata"),
     "ThesisProfile": _fs(
         "catalysts",  # free-text catalyst entries, no numeric sizes; passed through
@@ -309,7 +317,11 @@ def opaque_id(value: str | None) -> str | None:
     """A stable, non-reversible stand-in for a broker id."""
     if value is None:
         return None
-    key = os.getenv("API_SECRET_KEY", "").encode() or b"no-key"
+    raw_key = os.getenv("API_SECRET_KEY", "")
+    if not raw_key and os.getenv("ENVIRONMENT", "").strip().lower() == "production":
+        # An unkeyed hash of a broker id is guessable offline; never serve one in production.
+        raise RuntimeError("API_SECRET_KEY must be set in production to derive opaque ids")
+    key = raw_key.encode() or b"no-key"
     return "x" + hmac.new(key, value.encode(), hashlib.sha256).hexdigest()[:16]
 
 

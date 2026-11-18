@@ -1110,9 +1110,14 @@ GUEST_IDS = {
 }
 
 
+# `endDate` defaults to "today", which moves (and differs between UTC and local), so it is
+# not part of the recorded comparison; it is checked as a date below.
+_VOLATILE = {"tradePct", "endDate"}
+
+
 def _strip_trade_pct(obj):
     if isinstance(obj, dict):
-        return {k: _strip_trade_pct(v) for k, v in obj.items() if k != "tradePct"}
+        return {k: _strip_trade_pct(v) for k, v in obj.items() if k not in _VOLATILE}
     if isinstance(obj, list):
         return [_strip_trade_pct(v) for v in obj]
     return obj
@@ -1151,7 +1156,9 @@ def _call_with(url, viewer, **patches):
 @pytest.mark.parametrize("url", ALL_URLS)
 def test_owner_response_unchanged_plus_trade_pct(get_as, url):
     data = get_as("owner", url).json()
-    assert _strip_trade_pct(data) == OWNER_BEFORE[url]
+    assert _strip_trade_pct(data) == _strip_trade_pct(OWNER_BEFORE[url])
+    if "endDate" in data:
+        assert len(data["endDate"]) == 10 and data["endDate"][4] == "-"
     for item in _items(url, data):
         assert "tradePct" in item
 

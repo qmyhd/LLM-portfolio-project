@@ -16,12 +16,14 @@ from datetime import date, datetime, timedelta
 from typing import Any, Optional
 
 from fastapi import APIRouter, HTTPException, Path, Query, Request
+from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 
 from app.portfolio_total import (
     equity_by_symbol,
     fetch_price_inputs,
+    needs_total,
     positions_total_value,
     positions_where,
 )
@@ -74,7 +76,7 @@ def _safe_float_optional(value: Any) -> float | None:
 # ---------------------------------------------------------------------------
 # Ticker validation helper
 # ---------------------------------------------------------------------------
-_TICKER_RE = re.compile(r"^[A-Z]{1,6}(\.[A-Z]+)?$")
+_TICKER_RE = re.compile(r"^[A-Z0-9]{1,10}([.\-][A-Z0-9]{1,5})?$")
 
 
 def _validate_ticker(raw: str) -> str:
@@ -520,7 +522,7 @@ async def get_stock_profile(
         except Exception as exc:
             logger.debug("yfinance enrichment skipped for %s: %s", symbol, exc)
 
-        held, position_weight_pct = _position_weight(symbol)
+        held, position_weight_pct = await run_in_threadpool(_position_weight, symbol)
 
         profile = StockProfileCurrent(
             ticker=symbol,
@@ -962,10 +964,11 @@ async def get_stock_ohlcv(
         )
 
         # JSONResponse bypasses response_model, so redact here: marker sizes are private.
-        # The body depends on who asks, so no shared cache may keep it.
+        # The body depends on who asks: the owner's copy may sit in the browser cache for
+        # five minutes, a non-owner's is never stored.
         return JSONResponse(
             content=redact(payload, viewer).model_dump(),
-            headers={"Cache-Control": "private, no-store"},
+            headers={"Cache-Control": "private, max-age=300" if viewer.sees_money else "no-store"},
         )
 
     except HTTPException:
@@ -1034,11 +1037,17 @@ async def get_stock_activities(
             fetch_results=True,
         ) or []
 
-        try:
-            total_value = positions_total_value(bucket)
-        except Exception:
-            logger.warning("Could not compute the positions total for tradePct", exc_info=True)
-            total_value = 0.0
+        total_value = 0.0
+        if needs_total(
+            [
+                (_safe_float_optional((d := dict(r._mapping) if hasattr(r, "_mapping") else dict(r)).get("amount")), d.get("activity_type"))
+                for r in rows
+            ]
+        ):
+            try:
+                total_value = await run_in_threadpool(positions_total_value, bucket)
+            except Exception:
+                logger.warning("Could not compute the positions total for tradePct", exc_info=True)
 
         activities = []
         for r in rows:

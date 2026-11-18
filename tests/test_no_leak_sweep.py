@@ -59,6 +59,13 @@ SENTINELS = (
     "123456789012345678",
     "Secret Person",
     "units @",
+    "SECRET-QUOTE-NOTE",
+    "SECRET-THESIS-NOTE",
+    "SECRET-REVIEW-NOTE",
+    "SECRET-THREAD-KEY",
+    "SECRET-PLATFORM-MSG",
+    "SECRET-META-HANDLE",
+    "SECRET-IMESSAGE-TEXT",
 )
 
 NOW = datetime(2026, 11, 10, 15, 30, tzinfo=UTC)
@@ -249,6 +256,28 @@ def _value(name: str, expr: str, ctx: dict[str, Any]) -> Any:
         return 2
     if n in ACCOUNT_ID_NAMES:
         return f"ACC-SECRET-{row_no}"
+    low_sql = ctx["sql"].lower()
+    if "video_quotes" in low_sql:
+        # The owner's private notes on a saved quote; the speaker's name is public (shown on the card).
+        quote_values = {"notes": "SECRET-QUOTE-NOTE", "thesis_note": "SECRET-THESIS-NOTE",
+                        "person_name": "Video Speaker", "status": "active",
+                        "category_label": "A category"}
+        if n in quote_values:
+            return quote_values[n]
+    if "user_ideas" in low_sql:
+        idea_values = {"review_notes": "SECRET-REVIEW-NOTE", "thread_key": "SECRET-THREAD-KEY",
+                       "platform_message_id": "SECRET-PLATFORM-MSG",
+                       "source_metadata": {"handle": "SECRET-META-HANDLE"}}
+        if n in idea_values:
+            return idea_values[n]
+        # Row 2 is an imported iMessage unless the query restricts to the guest-visible sources
+        # (the fake does not run WHERE, so it honours that one condition itself).
+        guest_sources = "source in ('manual', 'discord')" in low_sql
+        imported = ctx["row_no"] == 2 and not guest_sources
+        if n == "source" and imported:
+            return "imessage"
+        if n == "content" and imported:
+            return "SECRET-IMESSAGE-TEXT"
     if n == "role":
         return ctx["role"]
     if n == "id" and ctx["account_id_alias"] and re.search(rf"\b{ctx['account_id_alias']}\.id\b", e):
@@ -664,8 +693,6 @@ NOT_EXERCISED: dict[str, str] = {
     "GET /portfolio/return-series": "percent return series only; weights are computed inside and never returned",
     "GET /portfolio/sparklines": "per-share closes and dates; public market data",
     "GET /profiles": "which (symbol, bucket) pairs have a profile or are held; no sizes",
-    "GET /quotes": "video quotes with free-text notes; no portfolio data",
-    "GET /quotes/{id}": "one video quote; no portfolio data",
     "GET /search": "symbol search over public tickers and company names",
     "GET /sentiment/status": "pipeline counts only",
     "GET /sentiment/summary": "mention counts and sentiment percentages for a ticker",

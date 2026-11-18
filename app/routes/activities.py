@@ -11,9 +11,10 @@ from datetime import UTC, datetime, timedelta, timezone
 from typing import Any, Optional
 
 from fastapi import APIRouter, Query, Request
+from fastapi.concurrency import run_in_threadpool
 from pydantic import BaseModel
 
-from app.portfolio_total import positions_total_value
+from app.portfolio_total import needs_total, positions_total_value
 from app.privacy import guest_activity_filter, guest_option_desc_filter, opaque_ids, redact, trade_pct, viewer_of
 from src.bucket import BucketQuery, validate_bucket
 from src.db import execute_sql
@@ -190,11 +191,12 @@ async def get_activities(
         """
         rows = execute_sql(query, params=params, fetch_results=True) or []
 
-        try:
-            total_value = positions_total_value(bucket)
-        except Exception:
-            logger.warning("Could not compute the positions total for tradePct", exc_info=True)
-            total_value = 0.0
+        total_value = 0.0
+        if needs_total([(safe_float_optional(r.get("amount")), r.get("activity_type")) for r in map(dict, rows)]):
+            try:
+                total_value = await run_in_threadpool(positions_total_value, bucket)
+            except Exception:
+                logger.warning("Could not compute the positions total for tradePct", exc_info=True)
 
         activities = []
         for row in rows:

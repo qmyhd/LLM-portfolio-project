@@ -26,7 +26,7 @@ from openai import OpenAI
 from pydantic import BaseModel
 from sqlalchemy import text
 
-from app.privacy import _clean_sources, guest_human_message_clause, viewer_of
+from app.privacy import _clean_sources, guest_activity_clause, guest_human_message_clause, viewer_of
 from app.track_record import compute_stock_track_record, guest_track_record
 from src.analysis.orchestrator import get_stock_analysis
 from src.bucket import BucketQuery, validate_bucket
@@ -259,6 +259,7 @@ PROFILE_STALE_DAYS = int(os.getenv("PROFILE_STALE_DAYS", "90"))
 
 @router.get("/profiles")
 async def list_profiles(
+    request: Request,
     bucket: str | None = BucketQuery,
     queue: int = Query(0, description="1 = return the prioritized review queue"),
 ):
@@ -285,6 +286,12 @@ async def list_profiles(
         return {"profiles": profiles}
 
     # Queue: held (symbol, bucket) pairs LEFT JOIN profiles, prioritized.
+    # For non-owners `changed` only counts activity types they may see, so a hidden
+    # type (deposit, fee, option trade) cannot flip it.
+    if viewer_of(request).sees_money:
+        act_clause, act_params = "", {}
+    else:
+        act_clause, act_params = guest_activity_clause("a")
     rows = execute_sql(
         f"""
         WITH held AS (
@@ -307,13 +314,14 @@ async def list_profiles(
                    WHERE UPPER(a.symbol) = h.symbol
                      AND COALESCE(acc2.bucket, 'other') = h.bucket
                      AND (tp.reviewed_at IS NULL OR a.trade_date > tp.reviewed_at)
+                     {act_clause}
                ) AS changed
         FROM held h
         LEFT JOIN stock_thesis_profiles tp
           ON UPPER(tp.symbol) = h.symbol AND tp.bucket = h.bucket
           AND tp.status != 'archived'
         """,
-        params={"stale_days": PROFILE_STALE_DAYS, **bparams},
+        params={"stale_days": PROFILE_STALE_DAYS, **bparams, **act_params},
         fetch_results=True,
     ) or []
 
