@@ -38,6 +38,24 @@ logger = logging.getLogger(__name__)
 router = APIRouter()
 
 
+def _canonical_row_order(rows: list[dict]) -> list[dict]:
+    """Order-independent row order for non-owner merges: symbol (in first-seen order), then the larger holding
+    first, then account id. The merge takes per-row fields (previous close, day change)
+    from the first row of a ticker, so /portfolio and /portfolio/movers both sort with
+    this and agree whatever order the database returned the rows in."""
+    rank: dict[str, int] = {}
+    for r in rows:
+        rank.setdefault(str(r.get("symbol") or ""), len(rank))
+    return sorted(
+        rows,
+        key=lambda r: (
+            rank[str(r.get("symbol") or "")],
+            -float(r.get("quantity") or 0),
+            str(r.get("account_id") or ""),
+        ),
+    )
+
+
 def _resolve_tv_symbol(symbol: str, exchange_code: str | None = None) -> str:
     """Resolve a TradingView-compatible symbol string."""
     # Crypto: use canonical tv_symbol from identity dict
@@ -311,6 +329,9 @@ async def get_portfolio(
         # Recon tracking
         recon_positions: list[ReconPositionMeta] = []
         source_counts: dict[str, int] = defaultdict(int)
+
+        if not viewer.sees_money:
+            position_rows = _canonical_row_order(position_rows)
 
         for row_dict in position_rows:
             symbol = row_dict["symbol"]
@@ -767,7 +788,7 @@ async def get_movers(
         positions_data = execute_sql(
             f"""
             SELECT p.symbol, p.quantity, p.average_buy_price as average_cost,
-                   p.price as snaptrade_price
+                   p.price as snaptrade_price, p.account_id
             FROM positions p
             WHERE {movers_where}
             ORDER BY p.symbol
@@ -786,6 +807,9 @@ async def get_movers(
             rd: dict = dict(row._mapping) if hasattr(row, "_mapping") else dict(row)
             position_rows.append(rd)
             symbols.append(rd["symbol"])
+
+        if not viewer.sees_money:
+            position_rows = _canonical_row_order(position_rows)
 
         # Crypto-safe price routing (same as GET /portfolio)
         prices_map, prev_closes_map, yf_quotes = fetch_price_inputs(

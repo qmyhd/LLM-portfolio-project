@@ -63,7 +63,7 @@ def _model(prompts, content="ok"):
 
 # ---------------------------------------------------------------- chat
 
-def _chat_sql(held=True, seen=None):
+def _chat_sql(held=True, seen=None, avg=100.0):
     ideas = [
         {"direction": "bullish", "labels": [], "idea_text": HUMAN_IDEA, "author": "me", "is_bot": False},
         {"direction": "bullish", "labels": [], "idea_text": BOT_IDEA, "author": "QBOT", "is_bot": True},
@@ -79,16 +79,16 @@ def _chat_sql(held=True, seen=None):
             return [row(i) for i in rows]
         if "SUM(p.quantity) AS quantity" in q:
             qty = float(QTY) if held else None
-            return [row({"quantity": qty, "average_buy_price": 100.0 if held else None})]
+            return [row({"quantity": qty, "average_buy_price": avg if held else None})]
         return []
 
     return fake
 
 
-def _chat(client, prompts, held=True, weight=(True, 24.74), body=None, seen=None):
+def _chat(client, prompts, held=True, weight=(True, 24.74), body=None, seen=None, avg=100.0):
     body = body or {"message": "how is it?", "context": CONTEXT}
     with ExitStack() as stack:
-        stack.enter_context(patch("app.routes.chat.execute_sql", side_effect=_chat_sql(held, seen)))
+        stack.enter_context(patch("app.routes.chat.execute_sql", side_effect=_chat_sql(held, seen, avg)))
         stack.enter_context(patch("app.routes.chat.get_latest_close", return_value=1587.32))
         stack.enter_context(patch("app.routes.chat._position_weight", return_value=weight))
         stack.enter_context(patch("app.routes.chat.OpenAI", return_value=_model(prompts, "No sizes here.")))
@@ -261,3 +261,18 @@ def test_autofill_response_is_unchanged_for_the_owner_and_makes_no_model_call(as
     assert r.status_code == 200
     assert r.json()["trackRecord"]["currentQty"] == float(QTY)
     openai_cls.assert_not_called()
+
+
+@pytest.mark.parametrize("avg", [None, 0, 0.0])
+@pytest.mark.parametrize("role", ["owner", "guest", "family"])
+def test_chat_never_states_a_missing_average_cost(as_role, role, avg):
+    prompts = []
+    r = _chat(as_role(role), prompts, avg=avg)
+    assert r.status_code == 200
+    prompt = prompts[0]
+    assert "$0.00" not in prompt
+    assert "avg cost $" not in prompt and "average cost $" not in prompt
+    if role == "owner":
+        assert f"You own {float(QTY)} shares of NVDA" in prompt
+    else:
+        assert WEIGHT_SENTENCE.split(",")[0] in prompt

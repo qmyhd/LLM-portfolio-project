@@ -7,7 +7,7 @@ Endpoints:
 
 import logging
 import os
-from typing import Optional
+from typing import NamedTuple, Optional
 
 from fastapi import APIRouter, HTTPException, Path, Request
 from openai import OpenAI
@@ -21,6 +21,25 @@ from src.price_service import get_latest_close
 
 logger = logging.getLogger(__name__)
 router = APIRouter()
+
+
+class _AvgCostPhrase(NamedTuple):
+    owner: str  # appended after "You own N shares of SYM"
+    guest: str  # completes the "about X% of the portfolio, " sentence
+
+
+def _avg_cost_phrase(raw) -> _AvgCostPhrase:
+    """Average-cost wording for the prompt. A missing, null, zero or invalid cost is
+    left out entirely: the bot must never state a number that is not real."""
+    try:
+        cost = float(raw) if raw is not None else 0.0
+    except (TypeError, ValueError):
+        cost = 0.0
+    if not cost > 0:  # also rejects NaN and negatives
+        return _AvgCostPhrase(owner="", guest="average cost unknown.")
+    return _AvgCostPhrase(
+        owner=f" at avg cost ${cost:.2f}", guest=f"average cost ${cost:.2f} per share."
+    )
 
 
 # Caps keep a single request from sending a huge prompt to OpenAI. `context`
@@ -155,10 +174,10 @@ def chat_about_stock(
                 else dict(position_data[0])
             )
             qty = pos.get("quantity") or 0
-            avg_cost = pos.get("average_buy_price") or 0
+            avg_cost_text = _avg_cost_phrase(pos.get("average_buy_price"))
             if sees_money:
                 context_parts.append(
-                    f"\nYou own {qty} shares of {symbol} at avg cost ${avg_cost:.2f}"
+                    f"\nYou own {qty} shares of {symbol}{avg_cost_text.owner}"
                 )
                 sources.append("Portfolio positions")
             elif qty > 0:
@@ -166,7 +185,7 @@ def chat_about_stock(
                 if weight is not None:
                     context_parts.append(
                         f"\nThe portfolio holds {symbol}: about {weight:.1f}% of the portfolio, "
-                        f"average cost ${avg_cost:.2f} per share."
+                        f"{avg_cost_text.guest}"
                     )
                     sources.append("Portfolio positions")
 

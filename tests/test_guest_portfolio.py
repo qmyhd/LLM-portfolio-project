@@ -512,8 +512,26 @@ def test_non_owner_movers_match_portfolio_merge_rules(get_as, role, reverse):
         assert m["currentPrice"] == portfolio[sym]["currentPrice"], sym
     # one account with cost 0 and one with a real cost: pnl over the summed cost
     assert movers["TWOA"]["openPnlPct"] == portfolio["TWOA"]["openPnlPercent"] != 0
-    # a row whose day change is null (cap) decides the merged value exactly as /portfolio does
-    if reverse:
-        assert portfolio["CAPD"]["dayChangePercent"] is None and "CAPD" not in movers
-    else:
-        assert movers["CAPD"]["dayChangePct"] == portfolio["CAPD"]["dayChangePercent"] == 100.0
+    # the larger holding (then account id) decides the per-row fields, whatever the row
+    # order: CAPD's 10-share row (+100%) wins, so the capped 5-share row no longer nulls it
+    assert movers["CAPD"]["dayChangePct"] == portfolio["CAPD"]["dayChangePercent"] == 100.0
+
+
+@pytest.mark.parametrize("role", ["guest", "family"])
+def test_non_owner_merge_is_order_independent_across_endpoints(get_as, role):
+    out = {}
+    for reverse in (False, True):
+        rows = [*POSITIONS]
+        for group in (_TWOA, _CAPD):
+            rows += list(reversed(group)) if reverse else group
+        seed = {"positions": rows, "prev": _PREV_TWO}
+        pf = get_as(role, "/portfolio", **seed).json()["positions"]
+        mv = get_as(role, "/portfolio/movers?limit=20", **seed).json()
+        out[reverse] = (pf, mv)
+    assert out[False] == out[True]
+
+
+def test_owner_per_account_view_keeps_query_order(get_as):
+    rows = [*POSITIONS, *reversed(_TWOA)]
+    accts = [p["accountId"] for p in get_as("owner", "/portfolio", positions=rows, prev=_PREV_TWO).json()["positions"] if p["symbol"] == "TWOA"]
+    assert accts == ["ACC-SECRET-2,ACC-SECRET-1"]
