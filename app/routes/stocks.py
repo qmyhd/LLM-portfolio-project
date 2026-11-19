@@ -16,7 +16,6 @@ from datetime import date, datetime, timedelta
 from typing import Any, Optional
 
 from fastapi import APIRouter, HTTPException, Path, Query, Request
-from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 
@@ -309,7 +308,7 @@ def _position_weight(symbol: str) -> tuple[bool, float | None]:
 
 
 @router.get("/{ticker}", response_model=StockProfileCurrent)
-async def get_stock_profile(
+def get_stock_profile(
     request: Request,
     ticker: str = Path(..., description="Stock ticker symbol"),
     bucket: str | None = BucketQuery,
@@ -522,7 +521,7 @@ async def get_stock_profile(
         except Exception as exc:
             logger.debug("yfinance enrichment skipped for %s: %s", symbol, exc)
 
-        held, position_weight_pct = await run_in_threadpool(_position_weight, symbol)
+        held, position_weight_pct = _position_weight(symbol)
 
         profile = StockProfileCurrent(
             ticker=symbol,
@@ -605,7 +604,7 @@ async def get_stock_profile(
 
 
 @router.get("/{ticker}/ideas", response_model=IdeasResponse)
-async def get_stock_ideas(
+def get_stock_ideas(
     request: Request,
     ticker: str = Path(..., description="Stock ticker symbol"),
     direction: str | None = Query(
@@ -739,7 +738,7 @@ async def get_stock_ideas(
 
 
 @router.get("/{ticker}/ideas/{message_id}/context", response_model=StockIdeaContextResponse)
-async def get_stock_idea_context(
+def get_stock_idea_context(
     request: Request,
     ticker: str = Path(..., description="Stock ticker symbol"),
     message_id: str = Path(..., description="Discord message snowflake ID"),
@@ -841,7 +840,7 @@ async def get_stock_idea_context(
 
 
 @router.get("/{ticker}/ohlcv", response_model=OHLCVSeries)
-async def get_stock_ohlcv(
+def get_stock_ohlcv(
     request: Request,
     ticker: str = Path(..., description="Stock ticker symbol"),
     period: str = Query(
@@ -981,7 +980,7 @@ async def get_stock_ohlcv(
 
 
 @router.get("/{ticker}/activities", response_model=StockActivitiesResponse)
-async def get_stock_activities(
+def get_stock_activities(
     request: Request,
     ticker: str = Path(..., description="Stock ticker symbol"),
     limit: int = Query(50, ge=1, le=200, description="Number of activities"),
@@ -1045,7 +1044,7 @@ async def get_stock_activities(
             ]
         ):
             try:
-                total_value = await run_in_threadpool(positions_total_value, bucket)
+                total_value = positions_total_value(bucket)
             except Exception:
                 logger.warning("Could not compute the positions total for tradePct", exc_info=True)
 

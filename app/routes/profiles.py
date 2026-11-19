@@ -121,7 +121,7 @@ def _fetch_profile_row(symbol: str, bucket: str) -> dict | None:
 
 
 @router.get("/stocks/{ticker}/profile", response_model=ThesisProfile)
-async def get_profile(
+def get_profile(
     request: Request,
     ticker: str = Path(...),
     bucket: str | None = BucketQuery,
@@ -137,7 +137,7 @@ async def get_profile(
 
 
 @router.put("/stocks/{ticker}/profile", response_model=ThesisProfile)
-async def put_profile(
+def put_profile(
     ticker: str = Path(...),
     body: ProfileBody = ...,  # noqa: B008
     bucket: str | None = BucketQuery,
@@ -204,7 +204,7 @@ async def put_profile(
 
 
 @router.delete("/stocks/{ticker}/profile")
-async def delete_profile(
+def delete_profile(
     ticker: str = Path(...),
     bucket: str | None = BucketQuery,
 ):
@@ -218,7 +218,7 @@ async def delete_profile(
 
 
 @router.get("/stocks/{ticker}/profile/revisions")
-async def get_revisions(
+def get_revisions(
     request: Request,
     ticker: str = Path(...),
     bucket: str | None = BucketQuery,
@@ -258,7 +258,7 @@ PROFILE_STALE_DAYS = int(os.getenv("PROFILE_STALE_DAYS", "90"))
 
 
 @router.get("/profiles")
-async def list_profiles(
+def list_profiles(
     request: Request,
     bucket: str | None = BucketQuery,
     queue: int = Query(0, description="1 = return the prioritized review queue"),

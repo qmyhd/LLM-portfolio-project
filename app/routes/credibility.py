@@ -54,7 +54,7 @@ class TierMultipliersBody(BaseModel):
 
 
 @router.get("/credibility/categories")
-async def get_categories():
+def get_categories():
     rows = execute_sql(
         """
         SELECT slug, label, description, sort_order
@@ -76,7 +76,7 @@ async def get_categories():
 
 
 @router.put("/credibility/categories")
-async def put_categories(body: CategoriesBody):
+def put_categories(body: CategoriesBody):
     with transaction() as conn:
         for c in body.categories:
             conn.execute(
@@ -109,7 +109,7 @@ async def put_categories(body: CategoriesBody):
 
 
 @router.get("/credibility/tier-multipliers")
-async def get_tier_multipliers():
+def get_tier_multipliers():
     rows = execute_sql(
         "SELECT tier, multiplier FROM tier_multipliers",
         fetch_results=True,
@@ -122,7 +122,7 @@ async def get_tier_multipliers():
 
 
 @router.put("/credibility/tier-multipliers")
-async def put_tier_multipliers(body: TierMultipliersBody):
+def put_tier_multipliers(body: TierMultipliersBody):
     for tier in body.multipliers:
         if tier not in _VALID_TIERS:
             raise HTTPException(status_code=400, detail=f"invalid tier '{tier}'")

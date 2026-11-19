@@ -30,7 +30,7 @@ from src.analysis.models import (
     PositionData,
 )
 from src.analysis.risk import compute_portfolio_risk
-from app.privacy import guest_human_message_clause
+from src.sql_clauses import guest_human_message_clause
 from src.db import execute_sql
 
 logger = logging.getLogger(__name__)
@@ -449,12 +449,13 @@ async def get_stock_analysis(
     """
     analysis_type = "full" if not agents else ",".join(sorted(agents))
 
+    # _check_cache is a blocking SQL read: keep it off the event loop.
     if not allow_compute:
-        cached = _check_cache(ticker, analysis_type, bucket=bucket)
+        cached = await asyncio.to_thread(_check_cache, ticker, analysis_type, bucket=bucket)
         return cached["result"] if cached else None
 
     if not refresh:
-        cached = _check_cache(ticker, analysis_type, bucket=bucket)
+        cached = await asyncio.to_thread(_check_cache, ticker, analysis_type, bucket=bucket)
         if cached:
             if cached["is_fresh"]:
                 return cached["result"]
@@ -488,7 +489,7 @@ async def _compute_analysis(
 ) -> dict:
     """Run the full analysis pipeline."""
     # Assemble input (position/portfolio_value scoped to bucket if provided)
-    input_data, data_sources = _assemble_input(ticker, bucket=bucket)
+    input_data, data_sources = await asyncio.to_thread(_assemble_input, ticker, bucket=bucket)
 
     # Run agents
     signals = await _run_agents(input_data, agents)
@@ -498,7 +499,8 @@ async def _compute_analysis(
 
     # Cache (keyed by ticker + analysis_type + bucket)
     agent_signal_dicts = [s.model_dump(mode="json") for s in signals]
-    _cache_result(
+    await asyncio.to_thread(
+        _cache_result,
         ticker=ticker,
         analysis_type=analysis_type,
         result=result,
@@ -512,6 +514,15 @@ async def _compute_analysis(
 
 
 async def get_portfolio_risk(
+    refresh: bool = False,
+    bucket: str | None = None,
+    allow_compute: bool = True,
+) -> dict | None:
+    """Async entry point: runs the blocking `_get_portfolio_risk_sync` off the event loop."""
+    return await asyncio.to_thread(_get_portfolio_risk_sync, refresh, bucket, allow_compute)
+
+
+def _get_portfolio_risk_sync(
     refresh: bool = False,
     bucket: str | None = None,
     allow_compute: bool = True,

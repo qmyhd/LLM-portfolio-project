@@ -26,6 +26,7 @@ from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timezone
 
 from fastapi import Depends, FastAPI, Request
+from fastapi.concurrency import run_in_threadpool
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
@@ -319,7 +320,7 @@ async def health_check():
     try:
         from src.db import healthcheck
 
-        db_healthy = healthcheck()
+        db_healthy = await run_in_threadpool(healthcheck)
     except Exception as e:
         logger.warning(f"Health check database error: {e}")
 

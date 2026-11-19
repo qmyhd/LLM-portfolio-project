@@ -137,7 +137,7 @@ def _log(request: Request, target: str, action: str) -> None:
 
 
 @router.get("")
-async def list_users(request: Request):
+def list_users(request: Request):
     rows = execute_sql(
         f"""
         SELECT {_COLUMNS}
@@ -190,7 +190,7 @@ def create_user(request: Request, body: CreateUserBody):
 
 
 @router.patch("/{user_id}")
-async def change_role(request: Request, user_id: str, body: RoleBody):
+def change_role(request: Request, user_id: str, body: RoleBody):
     uid = _parse_id(user_id)
     _refuse_self(request, uid)
     current = _fetch(uid)
@@ -233,7 +233,7 @@ async def change_role(request: Request, user_id: str, body: RoleBody):
 
 
 @router.delete("/{user_id}", status_code=204)
-async def delete_user(request: Request, user_id: str):
+def delete_user(request: Request, user_id: str):
     uid = _parse_id(user_id)
     _refuse_self(request, uid)
     current = _fetch(uid)

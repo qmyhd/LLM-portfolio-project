@@ -572,9 +572,13 @@ def test_global_cap_window_slides(client):
 
 def test_password_verification_runs_off_the_event_loop(client):
     threads = {}
+    real_cap = auth._check_password_global_cap
+
+    def on_loop():
+        threads["loop"] = threading.get_ident()  # first step of the handler: on the loop
+        real_cap()
 
     def lookup(*args, **kwargs):
-        threads["handler"] = threading.get_ident()  # execute_sql runs on the loop
         return []
 
     def verify(password, stored_hash):
@@ -583,9 +587,9 @@ def test_password_verification_runs_off_the_event_loop(client):
 
     with patch("app.auth.execute_sql", side_effect=lookup), patch(
         "app.auth.verify_password", side_effect=verify
-    ):
+    ), patch("app.auth._check_password_global_cap", side_effect=on_loop):
         assert _login(client, "ghostuser", "x").status_code == 401
-    assert threads["verify"] != threads["handler"]
+    assert threads["verify"] != threads["loop"]
 
 
 def test_at_most_two_verifications_run_at_once():

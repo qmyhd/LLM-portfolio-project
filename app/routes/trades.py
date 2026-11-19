@@ -17,7 +17,6 @@ from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from fastapi import APIRouter, Path, Query, Request
-from fastapi.concurrency import run_in_threadpool
 from pydantic import BaseModel, Field
 
 from app.portfolio_total import needs_total, positions_total_value
@@ -255,11 +254,11 @@ def _safe_positions_total(bucket: str | None) -> float:
         return 0.0
 
 
-async def _page_total(bucket: str | None, page: list[dict]) -> float:
-    """The positions total, fetched off the event loop and only when a row on the page needs it."""
+def _page_total(bucket: str | None, page: list[dict]) -> float:
+    """The positions total, fetched only when a row on the page needs it."""
     if not needs_total([(_safe_float_optional(t.get("amount")), t.get("side")) for t in page]):
         return 0.0
-    return await run_in_threadpool(_safe_positions_total, bucket)
+    return _safe_positions_total(bucket)
 
 
 def _compute_historical_basis(trades: list[dict]) -> None:
@@ -481,7 +480,7 @@ def _merge_and_dedup(
 # ---------------------------------------------------------------------------
 
 @router.get("/stocks/{ticker}/trades", response_model=TradesResponse)
-async def get_stock_trades(
+def get_stock_trades(
     request: Request,
     ticker: str = Path(..., description="Stock ticker symbol"),
     limit: int = Query(50, ge=1, le=200, description="Number of trades to return"),
@@ -636,7 +635,7 @@ async def get_stock_trades(
         total_portfolio_value = _compute_total_portfolio_value(all_position_map)
 
         # 6. Enrich trades
-        trade_total = await _page_total(bucket, page)
+        trade_total = _page_total(bucket, page)
         enriched = [
             _enrich_trade(t, position_map, total_portfolio_value, trade_total)
             for t in page
@@ -655,7 +654,7 @@ async def get_stock_trades(
 
 
 @router.get("/trades/recent", response_model=RecentTradesResponse)
-async def get_recent_trades(
+def get_recent_trades(
     request: Request,
     limit: int = Query(20, ge=1, le=100, description="Number of recent trades"),
     days: int = Query(30, ge=1, le=365, description="Lookback window in days"),
@@ -888,7 +887,7 @@ async def get_recent_trades(
         total_portfolio_value = _compute_total_portfolio_value(position_map)
 
         # 6. Enrich trades
-        trade_total = await _page_total(bucket, page)
+        trade_total = _page_total(bucket, page)
         enriched = [
             _enrich_trade(t, position_map, total_portfolio_value, trade_total)
             for t in page

@@ -58,7 +58,7 @@ class ValidationResponse(BaseModel):
 
 
 @router.get("", response_model=WatchlistResponse)
-async def get_watchlist_prices(
+def get_watchlist_prices(
     tickers: str = Query("", description="Comma-separated list of ticker symbols"),
 ):
     """
@@ -167,7 +167,7 @@ def _batch_fetch_volume_and_date(symbols: list[str]) -> dict[str, dict]:
 
 
 @router.post("/validate", response_model=ValidationResponse)
-async def validate_ticker(request: ValidationRequest):
+def validate_ticker(request: ValidationRequest):
     """
     Validate a ticker symbol exists in the database.
 

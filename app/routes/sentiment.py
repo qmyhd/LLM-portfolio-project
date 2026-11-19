@@ -107,7 +107,7 @@ class FeedResponse(BaseModel):
 
 
 @router.get("/summary", response_model=SentimentSummary)
-async def get_sentiment_summary(
+def get_sentiment_summary(
     request: Request,
     ticker: str = Query(..., description="Stock ticker symbol"),
     window: str = Query("30d", description="Time window: 7d, 30d, 90d, 1y"),
@@ -184,7 +184,7 @@ async def get_sentiment_summary(
 
 
 @router.get("/messages", response_model=MessagesResponse)
-async def get_sentiment_messages(
+def get_sentiment_messages(
     request: Request,
     ticker: str = Query(..., description="Stock ticker symbol"),
     limit: int = Query(20, ge=1, le=100, description="Max messages to return"),
@@ -329,7 +329,7 @@ def _parse_tickers_field(raw: Any) -> list[str]:
 
 
 @router.get("/feed", response_model=FeedResponse)
-async def get_sentiment_feed(
+def get_sentiment_feed(
     request: Request,
     limit: int = Query(40, ge=1, le=200, description="Max items to return"),
     days: int = Query(30, ge=1, le=365, description="Lookback window in days"),
@@ -594,7 +594,7 @@ class ReparseResponse(BaseModel):
 
 
 @router.get("/status", response_model=PipelineStatus)
-async def get_sentiment_status():
+def get_sentiment_status():
     """Pipeline status snapshot — backlog counts and last-activity times.
 
     Useful for the admin UI / health checks: confirms the NLP batch is
@@ -659,7 +659,7 @@ _RESETTABLE_STATUSES = frozenset({"ok", "error", "skipped", "noise", "pending"})
 
 
 @router.post("/reparse", response_model=ReparseResponse)
-async def reparse_messages(req: ReparseRequest):
+def reparse_messages(req: ReparseRequest):
     """Flag messages back to ``parse_status='pending'`` so the next NLP
     batch re-processes them. This endpoint does NOT run the parser
     in-band — it just resets state. The nightly batch (or

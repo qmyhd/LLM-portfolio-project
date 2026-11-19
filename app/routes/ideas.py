@@ -314,7 +314,7 @@ def _idea_select_columns() -> str:
 # ---------------------------------------------------------------------------
 
 @router.get("", response_model=IdeasListResponse)
-async def list_ideas(
+def list_ideas(
     request: Request,
     symbol: str | None = Query(None, description="Filter by primary symbol"),
     tag: str | None = Query(None, description="Filter by tag"),
@@ -404,7 +404,7 @@ async def list_ideas(
 
 
 @router.get("/timeline", response_model=TimelineResponse)
-async def ideas_timeline(
+def ideas_timeline(
     request: Request,
     source: str | None = Query(None),
     thread_key: str | None = Query(None),
@@ -451,7 +451,7 @@ async def ideas_timeline(
 
 
 @router.post("/import/messages", response_model=ImportMessagesResponse, status_code=201)
-async def import_messages(body: ImportMessagesRequest):
+def import_messages(body: ImportMessagesRequest):
     """Import iMessage/X-style timeline messages into the unified ideas store."""
     if body.source not in {"imessage", "twitter", "x"}:
         raise HTTPException(status_code=400, detail="Import source must be imessage, twitter, or x")
@@ -517,7 +517,7 @@ async def import_messages(body: ImportMessagesRequest):
 
 
 @router.get("/discord-parsed", response_model=ParsedIdeasListResponse)
-async def list_discord_parsed_ideas(
+def list_discord_parsed_ideas(
     request: Request,
     review_status: str | None = Query(None, description="Filter by review status"),
     symbol: str | None = Query(None, description="Filter by primary or secondary symbol"),
@@ -619,7 +619,7 @@ async def list_discord_parsed_ideas(
 
 
 @router.put("/discord-parsed/{parsed_id}/curation", response_model=ParsedIdeaCurationResponse)
-async def curate_discord_parsed_idea(
+def curate_discord_parsed_idea(
     parsed_id: UUID = Path(...),
     body: ParsedIdeaCurationRequest = ...,
 ):
@@ -679,7 +679,7 @@ async def curate_discord_parsed_idea(
 
 
 @router.post("", response_model=IdeaOut, status_code=201)
-async def create_idea(request: CreateIdeaRequest):
+def create_idea(request: CreateIdeaRequest):
     """Create a new idea."""
     if not request.content.strip():
         raise HTTPException(status_code=400, detail="Content cannot be empty")
@@ -752,7 +752,7 @@ async def create_idea(request: CreateIdeaRequest):
 
 
 @router.put("/{idea_id}", response_model=IdeaOut)
-async def update_idea(
+def update_idea(
     idea_id: UUID = Path(...),
     request: UpdateIdeaRequest = ...,
 ):
@@ -841,7 +841,7 @@ async def update_idea(
 
 
 @router.delete("/{idea_id}", status_code=204)
-async def delete_idea(idea_id: UUID = Path(...)):
+def delete_idea(idea_id: UUID = Path(...)):
     """Delete an idea."""
     try:
         # Check existence first
@@ -1114,7 +1114,7 @@ def refine_idea(
 
 
 @router.get("/{idea_id}/context", response_model=IdeaContextResponse)
-async def get_idea_context(
+def get_idea_context(
     request: Request,
     idea_id: str = Path(..., description="Idea UUID"),
     context_window: int = Query(5, ge=1, le=20, description="Messages before/after parent"),

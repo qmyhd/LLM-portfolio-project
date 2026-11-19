@@ -11,7 +11,6 @@ from datetime import UTC, datetime, timedelta, timezone
 from typing import Any, Optional
 
 from fastapi import APIRouter, Query, Request
-from fastapi.concurrency import run_in_threadpool
 from pydantic import BaseModel
 
 from app.portfolio_total import needs_total, positions_total_value
@@ -76,7 +75,7 @@ class ActivitiesResponse(BaseModel):
 
 
 @router.get("", response_model=ActivitiesResponse)
-async def get_activities(
+def get_activities(
     request: Request,
     limit: int = Query(50, ge=1, le=500, description="Number of activities to return"),
     offset: int = Query(0, ge=0, description="Offset for pagination"),
@@ -194,7 +193,7 @@ async def get_activities(
         total_value = 0.0
         if needs_total([(safe_float_optional(r.get("amount")), r.get("activity_type")) for r in map(dict, rows)]):
             try:
-                total_value = await run_in_threadpool(positions_total_value, bucket)
+                total_value = positions_total_value(bucket)
             except Exception:
                 logger.warning("Could not compute the positions total for tradePct", exc_info=True)
 

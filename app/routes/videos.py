@@ -24,7 +24,7 @@ class ResolveBody(BaseModel):
 
 
 @router.post("/videos/resolve")
-async def resolve_video(body: ResolveBody):
+def resolve_video(body: ResolveBody):
     vid = parse_video_id(body.url)
     if not vid:
         raise HTTPException(status_code=400, detail="Unparseable YouTube URL")
@@ -173,7 +173,7 @@ def _quote_params(body: QuoteBody) -> dict:
 
 
 @router.post("/quotes")
-async def create_quote(body: QuoteBody):
+def create_quote(body: QuoteBody):
     params = _quote_params(body)
     with transaction() as conn:
         row = conn.execute(
@@ -207,7 +207,7 @@ async def create_quote(body: QuoteBody):
 
 
 @router.get("/quotes", response_model=QuotesResponse)
-async def list_quotes(
+def list_quotes(
     request: Request,
     q: str | None = Query(None),
     person_id: int | None = Query(None),
@@ -245,7 +245,7 @@ async def list_quotes(
 
 
 @router.get("/quotes/{id}", response_model=QuoteOut)
-async def get_quote(request: Request, id: int = Path(...)):
+def get_quote(request: Request, id: int = Path(...)):
     viewer = viewer_of(request)
     sql = _QUOTE_SELECT + " WHERE vq.id = :id"
     if not viewer.sees_money:
@@ -257,7 +257,7 @@ async def get_quote(request: Request, id: int = Path(...)):
 
 
 @router.put("/quotes/{id}")
-async def update_quote(id: int = Path(...), body: QuoteBody = ...):  # noqa: B008
+def update_quote(id: int = Path(...), body: QuoteBody = ...):  # noqa: B008
     params = {**_quote_params(body), "id": id}
     with transaction() as conn:
         row = conn.execute(
@@ -291,7 +291,7 @@ async def update_quote(id: int = Path(...), body: QuoteBody = ...):  # noqa: B00
 
 
 @router.delete("/quotes/{id}")
-async def delete_quote(id: int = Path(...)):
+def delete_quote(id: int = Path(...)):
     rows = execute_sql(
         "UPDATE video_quotes SET status='archived', updated_at=NOW() WHERE id = :id RETURNING id",
         params={"id": id},

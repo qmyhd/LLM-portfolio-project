@@ -188,7 +188,7 @@ class PortfolioResponse(BaseModel):
 
 
 @router.get("", response_model=PortfolioResponse)
-async def get_portfolio(
+def get_portfolio(
     request: Request,
     recon: bool = Query(False, description="Include debug metadata for reconciliation"),
     asset_class: str | None = Query(
@@ -677,7 +677,7 @@ class SyncResult(BaseModel):
 
 
 @router.post("/sync", response_model=SyncResult)
-async def sync_portfolio():
+def sync_portfolio():
     """
     Trigger a SnapTrade sync to refresh portfolio data.
 
@@ -769,7 +769,7 @@ class MoversResponse(BaseModel):
 
 
 @router.get("/movers", response_model=MoversResponse)
-async def get_movers(
+def get_movers(
     request: Request,
     limit: int = Query(10, ge=1, le=50),
     bucket: str | None = BucketQuery,
@@ -989,7 +989,7 @@ class SparklineResponse(BaseModel):
 
 
 @router.get("/sparklines", response_model=SparklineResponse)
-async def get_sparklines(
+def get_sparklines(
     period: str = Query("1M", description="Period: 1W, 1M, or 3M"),
     bucket: str | None = BucketQuery,
 ):
@@ -1115,7 +1115,7 @@ class ReturnSeriesResponse(BaseModel):
 
 
 @router.get("/return-series", response_model=ReturnSeriesResponse)
-async def get_return_series(
+def get_return_series(
     period: str = Query("1M", description="One of: 1W, 1M, 3M, YTD, 1Y, ALL"),
     bucket: str | None = BucketQuery,
 ):
@@ -1178,7 +1178,7 @@ async def get_return_series(
 
 
 @router.get("/equity-curve", response_model=EquityCurveResponse)
-async def get_equity_curve(
+def get_equity_curve(
     days: int = Query(90, ge=7, le=730, description="Lookback window in days"),
     bucket: str | None = BucketQuery,
 ):

@@ -12,7 +12,6 @@ from datetime import datetime
 from typing import Any, Optional
 
 from fastapi import APIRouter, Query, Request
-from fastapi.concurrency import run_in_threadpool
 from pydantic import BaseModel
 
 from app.portfolio_total import needs_total, positions_total_value
@@ -79,7 +78,7 @@ class OrdersResponse(BaseModel):
 
 
 @router.get("", response_model=OrdersResponse)
-async def get_orders(
+def get_orders(
     request: Request,
     limit: int = Query(50, ge=1, le=200, description="Number of orders to return"),
     offset: int = Query(0, ge=0, description="Offset for pagination"),
@@ -179,7 +178,7 @@ async def get_orders(
         total_value = 0.0
         if needs_total([(_order_size(r), dict(r._mapping if hasattr(r, "_mapping") else r).get("side")) for r in orders_list]):
             try:
-                total_value = await run_in_threadpool(positions_total_value, bucket)
+                total_value = positions_total_value(bucket)
             except Exception:
                 logger.warning("Could not compute the positions total for tradePct", exc_info=True)
 
@@ -255,7 +254,7 @@ async def get_orders(
 
 
 @router.post("/{order_id}/notify")
-async def mark_order_notified(order_id: str):
+def mark_order_notified(order_id: str):
     """
     Mark an order as notified (Discord notification sent).
 

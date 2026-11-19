@@ -3,7 +3,6 @@
 Verifies that sentiment summary returns different results for different tickers.
 """
 
-import asyncio
 from unittest.mock import patch, MagicMock
 from types import SimpleNamespace
 
@@ -40,8 +39,8 @@ def test_sentiment_summary_per_ticker_isolation():
         return [_make_summary_row(0, 0, 0, 0)]
 
     with patch("app.routes.sentiment.execute_sql", side_effect=mock_execute_sql):
-        nvda = asyncio.run(get_sentiment_summary(_OWNER_REQUEST, ticker="NVDA", window="30d"))
-        msft = asyncio.run(get_sentiment_summary(_OWNER_REQUEST, ticker="MSFT", window="30d"))
+        nvda = get_sentiment_summary(_OWNER_REQUEST, ticker="NVDA", window="30d")
+        msft = get_sentiment_summary(_OWNER_REQUEST, ticker="MSFT", window="30d")
 
     # Different tickers
     assert nvda.ticker == "NVDA"
@@ -72,7 +71,7 @@ def test_sentiment_summary_empty_ticker():
         return [_make_summary_row(0, 0, 0, 0)]
 
     with patch("app.routes.sentiment.execute_sql", side_effect=mock_execute_sql):
-        result = asyncio.run(get_sentiment_summary(_OWNER_REQUEST, ticker="ZZZZ", window="30d"))
+        result = get_sentiment_summary(_OWNER_REQUEST, ticker="ZZZZ", window="30d")
 
     assert result.ticker == "ZZZZ"
     assert result.totalMentions == 0

@@ -171,7 +171,7 @@ def _append_revision(conn, pid: int, body: PersonBody) -> None:
 
 
 @router.post("/people")
-async def create_person(body: PersonBody):
+def create_person(body: PersonBody):
     with transaction() as conn:
         row = conn.execute(
             text(
@@ -192,7 +192,7 @@ async def create_person(body: PersonBody):
 
 
 @router.get("/people")
-async def list_people(
+def list_people(
     status: str | None = Query(None),
     category: str | None = Query(None),
     tier: str | None = Query(None),
@@ -245,12 +245,12 @@ async def list_people(
 
 
 @router.get("/people/{id}")
-async def get_person(id: int = Path(...)):
+def get_person(id: int = Path(...)):
     return _person_detail(id)
 
 
 @router.put("/people/{id}")
-async def update_person(id: int = Path(...), body: PersonBody = ...):  # noqa: B008
+def update_person(id: int = Path(...), body: PersonBody = ...):  # noqa: B008
     lock = _lock_key(str(id))
     with transaction() as conn:
         conn.execute(text("SELECT pg_advisory_xact_lock(:k)"), {"k": lock})
@@ -281,7 +281,7 @@ async def update_person(id: int = Path(...), body: PersonBody = ...):  # noqa: B
 
 
 @router.delete("/people/{id}")
-async def delete_person(id: int = Path(...)):
+def delete_person(id: int = Path(...)):
     execute_sql(
         "UPDATE people SET status='archived', updated_at=NOW() WHERE id = :id",
         params={"id": id},
@@ -290,7 +290,7 @@ async def delete_person(id: int = Path(...)):
 
 
 @router.get("/people/{id}/revisions")
-async def get_person_revisions(id: int = Path(...)):
+def get_person_revisions(id: int = Path(...)):
     rows = execute_sql(
         """
         SELECT snapshot_json, created_at
@@ -324,7 +324,7 @@ class IdentityBody(BaseModel):
 
 
 @router.post("/people/{id}/identities")
-async def link_identity(id: int = Path(...), body: IdentityBody = ...):  # noqa: B008
+def link_identity(id: int = Path(...), body: IdentityBody = ...):  # noqa: B008
     lock = _lock_key(f"{body.platform}:{body.platformUserId}")
     with transaction() as conn:
         conn.execute(text("SELECT pg_advisory_xact_lock(:k)"), {"k": lock})
@@ -397,7 +397,7 @@ async def link_identity(id: int = Path(...), body: IdentityBody = ...):  # noqa:
 
 
 @router.delete("/people/{id}/identities/{sid}")
-async def unlink_identity(id: int = Path(...), sid: int = Path(...)):
+def unlink_identity(id: int = Path(...), sid: int = Path(...)):
     execute_sql(
         "DELETE FROM source_identities WHERE id = :sid AND person_id = :id",
         params={"sid": sid, "id": id},
@@ -406,7 +406,7 @@ async def unlink_identity(id: int = Path(...), sid: int = Path(...)):
 
 
 @router.get("/identities/unmatched")
-async def list_unmatched_identities():
+def list_unmatched_identities():
     out: list[dict] = []
 
     flagged = execute_sql(

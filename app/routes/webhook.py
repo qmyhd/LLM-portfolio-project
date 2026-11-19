@@ -31,6 +31,7 @@ from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from fastapi import APIRouter, BackgroundTasks, HTTPException, Request
+from fastapi.concurrency import run_in_threadpool
 from pydantic import BaseModel
 
 from src.config import settings
@@ -256,7 +257,7 @@ async def handle_snaptrade_webhook(
             )
 
         # --- Deduplication ---
-        if is_duplicate_webhook(webhook_id):
+        if await run_in_threadpool(is_duplicate_webhook, webhook_id):
             logger.info("Ignoring duplicate webhook: %s for %s", webhook_id, event_type)
             return WebhookResponse(
                 status="duplicate",
@@ -271,7 +272,9 @@ async def handle_snaptrade_webhook(
         )
 
         # --- Log receipt + schedule background processing ---
-        _write_processing_status(f"webhook_{event_type.lower()}", "received")
+        await run_in_threadpool(
+            _write_processing_status, f"webhook_{event_type.lower()}", "received"
+        )
         background_tasks.add_task(
             _process_event_background, event_type, account_id, payload
         )
