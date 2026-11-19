@@ -21,6 +21,7 @@ from fastapi import Request
 from pydantic import BaseModel
 
 from app.identity import PENDING_VIEWER, Viewer
+from src.sql_clauses import guest_human_message_clause  # noqa: F401  (re-export)
 
 # Non-owners only ever see these activity types (everything else is owner-only).
 GUEST_ACTIVITY_TYPES = frozenset({"BUY", "SELL", "DIVIDEND", "REI"})
@@ -275,16 +276,6 @@ def guest_activity_clause(alias: str = "a") -> tuple[str, dict[str, str]]:
     """
     desc, params = guest_option_desc_filter(alias)
     return f"AND {guest_activity_filter(alias)} AND {desc}", params
-
-
-def guest_human_message_clause(dm_alias: str = "dm") -> str:
-    """SQL condition (no leading AND) a non-owner's Discord-derived rows must carry.
-
-    A row is shown only when its `discord_messages` row exists and is human-written, so a
-    bot post (fill notices, order notes), a missing message and an unknown `is_bot` are all
-    hidden. With a LEFT JOIN from `discord_parsed_ideas` it behaves as an inner join.
-    """
-    return f"({dm_alias}.message_id IS NOT NULL AND {dm_alias}.is_bot = false)"
 
 
 def trade_pct(size: float | None, total: float | None, activity_type: str | None = None) -> float | None:

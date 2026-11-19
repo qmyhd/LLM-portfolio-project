@@ -137,6 +137,8 @@ TOTAL_CACHE_TTL = 30.0  # seconds
 _TOTAL_CACHE_MAX = 16  # one entry per bucket; the cap only guards against odd keys
 _total_cache: dict[str | None, tuple[float, float]] = {}
 _total_lock = threading.Lock()
+_FLIGHT_LOCKS_MAX = 64  # one lock per bucket; pruned (idle ones only) past this
+_flight_locks: dict[str | None, threading.Lock] = {}
 
 
 def clear_total_cache() -> None:
@@ -145,23 +147,46 @@ def clear_total_cache() -> None:
         _total_cache.clear()
 
 
+def _fresh_total(key: str | None) -> float | None:
+    """The cached total for `key` when still within the TTL, else None."""
+    with _total_lock:
+        hit = _total_cache.get(key)
+        if hit and time.monotonic() - hit[0] < TOTAL_CACHE_TTL:
+            return hit[1]
+    return None
+
+
+def _flight_lock(key: str | None) -> threading.Lock:
+    """The lock that serialises cold computations for `key` (one per bucket)."""
+    with _total_lock:
+        if len(_flight_locks) >= _FLIGHT_LOCKS_MAX:
+            for k in [k for k, lk in _flight_locks.items() if not lk.locked()]:
+                del _flight_locks[k]
+        return _flight_locks.setdefault(key, threading.Lock())
+
+
 def positions_total_value(bucket: str | None) -> float:
     """Total equity (positions only, no cash) exactly as `GET /portfolio` reports it.
 
-    Cached in-process for `TOTAL_CACHE_TTL` seconds per bucket. The work is blocking
-    (SQL and price fetches), so async routes call it with `run_in_threadpool`.
+    Cached in-process for `TOTAL_CACHE_TTL` seconds per bucket, and single-flight: concurrent
+    cold callers for one bucket wait on a per-bucket lock for the first caller's result
+    instead of each running the SQL and price fetches. A failure is not cached; the waiters
+    then compute for themselves, one at a time. The work is blocking, so async routes call it
+    with `run_in_threadpool`.
     """
     key = bucket or None
-    now = time.monotonic()
-    with _total_lock:
-        hit = _total_cache.get(key)
-        if hit and now - hit[0] < TOTAL_CACHE_TTL:
-            return hit[1]
-    value = _compute_positions_total(bucket)
-    with _total_lock:
-        if len(_total_cache) >= _TOTAL_CACHE_MAX:
-            _total_cache.pop(min(_total_cache, key=lambda k: _total_cache[k][0]), None)
-        _total_cache[key] = (time.monotonic(), value)
+    value = _fresh_total(key)
+    if value is not None:
+        return value
+    with _flight_lock(key):
+        value = _fresh_total(key)  # another caller may have filled it while we waited
+        if value is not None:
+            return value
+        value = _compute_positions_total(bucket)
+        with _total_lock:
+            if len(_total_cache) >= _TOTAL_CACHE_MAX:
+                _total_cache.pop(min(_total_cache, key=lambda k: _total_cache[k][0]), None)
+            _total_cache[key] = (time.monotonic(), value)
     return value
 
 
