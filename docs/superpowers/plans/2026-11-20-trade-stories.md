@@ -39,6 +39,7 @@
 - **Qais's own messages:**
   - `author_id = '419660638881579028'`, or `author = 'qmy.y'` when `author_id` is null.
   - Exclude `is_bot` and `is_command` rows.
+  - Exclude the `market-sims` channel: `channel NOT ILIKE '%market-sims%'`. It holds paper-trade bot commands, and Qais said 11/20 to ignore it.
   - Put both values in `src/config.py` as `OWNER_DISCORD_AUTHOR_ID` and `OWNER_DISCORD_AUTHOR`, overridable by env.
 - **Prices.**
   - Databento is canonical for any date it has. Yahoo only inserts dates with no row (`ON CONFLICT DO NOTHING`).
@@ -272,6 +273,7 @@ def sync_parser_calls(symbol: str | None = None, *, apply: bool = False) -> dict
   - `quote` is the message content. `symbol` is `primary_symbol`, or each of `symbols` for an idea with several.
 
 - [ ] **Step 1: Write the failing tests.**
+  - `test_owner_message_sql_excludes_market_sims`. The SQL string contains the `market-sims` exclusion.
   - `test_mockup_notes_map_exactly`. Use idea rows shaped like RKLB n1, n2, n3 and n6 (direction, action and levels as in the mockup comments).
     - n1 (watch, bullish, no levels) → `[direction +1]`.
     - n2 (trim, target 35) → `[direction −1, target 35]`.
@@ -640,6 +642,10 @@ export function refPhrase(isOwner: boolean): string        // "the last close be
 
 The live-database steps are in order and each one writes. Every script runs `--dry-run` first, and the counts are shown before `--apply`.
 
+0. **Deploy the backend code and apply 081 in the same window, before the next 01:00 nightly.**
+   - Otherwise the old collector writes shifted rows on top of the corrected ones.
+   - Order: disable `nightly-pipeline.timer`, deploy the backend, apply 081 and 082, run steps 2–5, then re-enable the timer.
+   - The frontend can deploy any time after this.
 1. Apply migrations 081 and 082 with `python scripts/deploy_database.py`. **Check afterwards:** `SELECT extract(isodow FROM date), count(*) FROM ohlcv_daily GROUP BY 1` shows only 1–5. A single RKLB fill check: `2025-08-20` close sits inside that day's high–low.
 2. Run `backfill_yahoo_ohlcv.py --all-traded --start 2020-12-01`: dry run, then `--apply`.
 3. Run `check_price_health.py --days 2000`. Review the missing days and unexplained moves together before going on.
