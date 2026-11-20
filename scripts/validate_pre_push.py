@@ -63,6 +63,12 @@ def main():
         "ohlcv_daily",
         "discord_parsed_ideas",
         "schema_migrations",
+        "stock_splits",
+        "order_price_recovery",
+        "trade_calls",
+        "call_scores",
+        "trade_reviews",
+        "owner_settings",
     ]
     print("\n  Key tables:")
     for table in key_tables:

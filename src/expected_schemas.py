@@ -536,6 +536,81 @@ EXPECTED_SCHEMAS: Dict[str, Dict[str, Any]] = {
         "primary_keys": ["id"],
         "description": "Video research saved quote excerpts from YouTube (migration 074)",
     },
+    "stock_splits": {
+        "required_fields": {
+            "symbol": "text",
+            "ex_date": "date",
+            "ratio": "numeric",
+            "source": "text",
+            "created_at": "timestamptz",
+        },
+        "primary_keys": ["symbol", "ex_date"],
+        "description": "Split events; ratio is new shares per old share (migration 082)",
+    },
+    "order_price_recovery": {
+        "required_fields": {
+            "brokerage_order_id": "text",
+            "price": "numeric",
+            "activity_id": "text",
+            "created_at": "timestamptz",
+        },
+        "primary_keys": ["brokerage_order_id"],
+        "description": "Fill prices recovered for orders with NaN execution_price (migration 082)",
+    },
+    "trade_calls": {
+        "required_fields": {
+            "id": "bigint",
+            "message_id": "text",
+            "symbol": "text",
+            "kind": "text",
+            "dir": "smallint",
+            "low": "numeric",
+            "high": "numeric",
+            "value": "numeric",
+            "horizon": "text",
+            "label": "text",
+            "quote": "text",
+            "source": "text",
+            "confidence": "numeric",
+            "idea_id": "uuid",
+            "created_at": "timestamptz",
+            "updated_at": "timestamptz",
+        },
+        "primary_keys": ["id"],
+        "description": "Calls extracted from notes (migration 082)",
+    },
+    "call_scores": {
+        "required_fields": {
+            "call_id": "bigint",
+            "ref_date": "date",
+            "ref_close": "numeric",
+            "verdict": "text",
+            "result": "jsonb",
+            "prices_version": "text",
+            "computed_at": "timestamptz",
+        },
+        "primary_keys": ["call_id"],
+        "description": "Scored outcome per call (migration 082)",
+    },
+    "trade_reviews": {
+        "required_fields": {
+            "brokerage_order_id": "text",
+            "tags": "text[]",
+            "notes": "text",
+            "updated_at": "timestamptz",
+        },
+        "primary_keys": ["brokerage_order_id"],
+        "description": "Owner review tags and notes per order (migration 082)",
+    },
+    "owner_settings": {
+        "required_fields": {
+            "key": "text",
+            "value": "jsonb",
+            "updated_at": "timestamptz",
+        },
+        "primary_keys": ["key"],
+        "description": "Owner key/value settings (migration 082)",
+    },
 }
 
 # Schema metadata for reference
