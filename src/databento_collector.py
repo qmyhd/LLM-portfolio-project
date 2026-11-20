@@ -360,11 +360,9 @@ class DatabentoCollector:
             if col in df.columns:
                 df[col] = df[col].astype(float)
 
-        # Extract date from timestamp (convert to Eastern Time)
         if "ts_event" in df.columns:
-            # Databento timestamps are in nanoseconds UTC
-            df["date"] = pd.to_datetime(df["ts_event"], unit="ns", utc=True)
-            df["date"] = df["date"].dt.tz_convert("America/New_York").dt.date  # type: ignore[union-attr]
+            # ohlcv-1d ts_event is the session date at 00:00 UTC; take the UTC date.
+            df["date"] = pd.to_datetime(df["ts_event"], unit="ns", utc=True).dt.date
 
         # Get symbol from raw_symbol or symbol column
         if "raw_symbol" in df.columns:
