@@ -1,0 +1,115 @@
+"""Split-adjusted daily bars and trading-day helpers for trade stories.
+
+Bars are stored raw; splits (new shares per old share) are applied here.
+"""
+
+from __future__ import annotations
+
+from bisect import bisect_left, bisect_right
+from dataclasses import dataclass
+from datetime import date, datetime
+from zoneinfo import ZoneInfo
+
+from src.db import execute_sql
+from src.yahoo_history import Split
+
+ET = ZoneInfo("America/New_York")
+MARKET_CLOSE_HOUR = 16
+MAX_REF_GAP_DAYS = 6
+
+
+@dataclass(frozen=True)
+class Bar:
+    d: date
+    c: float
+    h: float
+    l: float
+
+
+@dataclass(frozen=True)
+class Forward:
+    ret: float | None
+    why: str | None
+    j: int | None
+
+
+def adjust_factor(splits: list[Split], on: date) -> float:
+    """1 / product(ratio for splits with ex_date > on)."""
+    prod = 1.0
+    for s in splits:
+        if s.ex_date > on:
+            prod *= s.ratio
+    return 1.0 / prod
+
+
+def adjust_price(price: float, on: date, splits: list[Split]) -> float:
+    return price * adjust_factor(splits, on)
+
+
+def adjust_quantity(qty: float, on: date, splits: list[Split]) -> float:
+    return qty / adjust_factor(splits, on)
+
+
+def load_bars(symbol: str) -> list[Bar]:
+    rows = execute_sql(
+        "SELECT date, high, low, close FROM ohlcv_daily "
+        "WHERE symbol = :symbol AND close IS NOT NULL ORDER BY date ASC",
+        {"symbol": symbol},
+        fetch_results=True,
+    )
+    split_rows = execute_sql(
+        "SELECT ex_date, ratio FROM stock_splits WHERE symbol = :symbol ORDER BY ex_date",
+        {"symbol": symbol},
+        fetch_results=True,
+    )
+    splits = [Split(r._mapping["ex_date"], float(r._mapping["ratio"])) for r in split_rows]
+    bars = []
+    for r in rows:
+        m = r._mapping
+        f = adjust_factor(splits, m["date"])
+        bars.append(Bar(m["date"], float(m["close"]) * f, float(m["high"]) * f, float(m["low"]) * f))
+    return bars
+
+
+def et_parts(ts: datetime) -> tuple[date, int]:
+    local = ts.astimezone(ET)
+    return local.date(), local.hour
+
+
+def ref_index(bars: list[Bar], posted_at: datetime) -> int | None:
+    """Last close printed before the post. Before 4 PM ET that excludes the
+    post's own date; from 4 PM on it includes it. None if before the first
+    bar or the bar is more than 6 calendar days before the post (a gap)."""
+    d, hour = et_parts(posted_at)
+    dates = [b.d for b in bars]
+    pos = bisect_right(dates, d) if hour >= MARKET_CLOSE_HOUR else bisect_left(dates, d)
+    if pos == 0:
+        return None
+    i = pos - 1
+    if (d - bars[i].d).days > MAX_REF_GAP_DAYS:
+        return None
+    return i
+
+
+def fill_index(bars: list[Bar], executed_at: datetime) -> int | None:
+    """Last bar on or before the fill's ET date."""
+    d, _ = et_parts(executed_at)
+    pos = bisect_right([b.d for b in bars], d)
+    return pos - 1 if pos else None
+
+
+def forward(bars: list[Bar], i: int, n: int, base: float) -> Forward:
+    j = i + n
+    if j >= len(bars):
+        return Forward(None, "not yet", None)
+    if (bars[j].d - bars[i].d).days > n * 1.6 + 6:
+        return Forward(None, "price gap", None)
+    return Forward(bars[j].c / base - 1, None, j)
+
+
+def gaps(bars: list[Bar]) -> list[tuple[date, date]]:
+    return [
+        (a.d, b.d)
+        for a, b in zip(bars, bars[1:])
+        if (b.d - a.d).days > MAX_REF_GAP_DAYS
+    ]
