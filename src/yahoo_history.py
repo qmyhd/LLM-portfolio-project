@@ -7,7 +7,8 @@ adjustment for scoring happens later, at compute time, from ``stock_splits``.
 
 from __future__ import annotations
 
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta
+from zoneinfo import ZoneInfo
 from typing import NamedTuple
 
 import pandas as pd
@@ -68,8 +69,26 @@ def unadjust(df: pd.DataFrame, splits: list[Split]) -> pd.DataFrame:
     return out
 
 
-def fetch_raw_daily_bars(symbol: str, start: date, end: date) -> pd.DataFrame:
-    """Un-adjusted daily bars for [start, end] inclusive."""
+_ET = ZoneInfo("America/New_York")
+
+
+def last_completed_session_date(now: datetime | None = None) -> date:
+    """ET date of the newest session that can have closed: today after 16:00
+    ET, otherwise yesterday. Never store a bar later than this (an intraday
+    bar would stick, since inserts are DO NOTHING)."""
+    now_et = (now or datetime.now(_ET)).astimezone(_ET)
+    today = now_et.date()
+    return today if now_et.hour >= 16 else today - timedelta(days=1)
+
+
+def fetch_raw_daily_bars(
+    symbol: str, start: date, end: date, now: datetime | None = None
+) -> pd.DataFrame:
+    """Un-adjusted daily bars for [start, end] inclusive, capped at the last
+    completed ET session (``end`` is clamped, and later bars are dropped)."""
+    end = min(end, last_completed_session_date(now))
+    if end < start:
+        return pd.DataFrame(columns=COLUMNS)
     ticker = yf.Ticker(_yf_symbol(symbol))
     hist = ticker.history(
         start=start.isoformat(),
@@ -93,5 +112,5 @@ def fetch_raw_daily_bars(symbol: str, start: date, end: date) -> pd.DataFrame:
             "volume": hist["Volume"].to_numpy(),
         }
     )[COLUMNS]
-    df = df.dropna(subset=["close"]).reset_index(drop=True)
+    df = df[df["date"] <= end].dropna(subset=["close"]).reset_index(drop=True)
     return unadjust(df, splits)
