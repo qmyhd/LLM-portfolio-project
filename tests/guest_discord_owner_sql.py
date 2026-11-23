@@ -15,7 +15,7 @@ OWNER_SQL = {'ideas_context': ['SELECT message_id, content, author, timestamp, c
                   'dpi.review_notes, dpi.attribution_kind, dpi.attributed_person_id, '
                   'dpi.thesis_bucket, dpi.filing_type, dpi.filing_period, dpi.institution_name, '
                   'dm.content AS message_content, dm.author AS message_author, dm.channel AS '
-                  'message_channel, dm.created_at AS message_created_at FROM discord_parsed_ideas '
+                  'message_channel, dm."timestamp"::timestamptz AS message_created_at FROM discord_parsed_ideas '
                   'dpi LEFT JOIN discord_messages dm ON dm.message_id = dpi.message_id WHERE '
                   'COALESCE(dpi.is_noise, false) = false ORDER BY dpi.parsed_at DESC NULLS LAST, '
                   'dpi.id LIMIT :limit OFFSET :offset'],

@@ -231,13 +231,13 @@ def get_nearest_idea(
             SELECT
                 di.idea_text,
                 di.confidence,
-                dm.created_at,
-                EXTRACT(EPOCH FROM (dm.created_at - :order_ts)) as time_diff_seconds
+                dm."timestamp"::timestamptz,
+                EXTRACT(EPOCH FROM (dm."timestamp"::timestamptz - :order_ts)) as time_diff_seconds
             FROM discord_parsed_ideas di
             JOIN discord_messages dm ON dm.message_id = di.message_id
             WHERE di.primary_symbol = :symbol
-                AND dm.created_at BETWEEN :start_ts AND :end_ts
-            ORDER BY ABS(EXTRACT(EPOCH FROM (dm.created_at - :order_ts))) ASC,
+                AND dm."timestamp"::timestamptz BETWEEN :start_ts AND :end_ts
+            ORDER BY ABS(EXTRACT(EPOCH FROM (dm."timestamp"::timestamptz - :order_ts))) ASC,
                      di.confidence DESC
             LIMIT 1
             """,

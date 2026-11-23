@@ -568,7 +568,7 @@ def list_discord_parsed_ideas(
                    dpi.attributed_person_id, dpi.thesis_bucket, dpi.filing_type,
                    dpi.filing_period, dpi.institution_name,
                    dm.content AS message_content, dm.author AS message_author,
-                   dm.channel AS message_channel, dm.created_at AS message_created_at
+                   dm.channel AS message_channel, dm."timestamp"::timestamptz AS message_created_at
             FROM discord_parsed_ideas dpi
             LEFT JOIN discord_messages dm ON dm.message_id = dpi.message_id
             {where_clause}

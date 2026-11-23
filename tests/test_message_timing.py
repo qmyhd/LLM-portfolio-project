@@ -44,6 +44,14 @@ def _orchestrator():
             pass
 
 
+def _orders_view():
+    from datetime import datetime, timezone
+
+    from src.bot.formatting.orders_view import get_nearest_idea
+
+    get_nearest_idea("NVDA", datetime(2026, 11, 10, tzinfo=timezone.utc))
+
+
 def _profiles_digest():
     from app.routes.profiles import _ideas_digest
 
@@ -61,6 +69,8 @@ CASES = [
     ("src.analysis.orchestrator", "orchestrator", _orchestrator),
     ("app.routes.people", "unmatched", _client_call("get", "/identities/unmatched")),
     ("app.routes.profiles", "digest", _profiles_digest),
+    ("app.routes.ideas", "discord-parsed", _client_call("get", "/ideas/discord-parsed")),
+    ("src.db", "orders_view", _orders_view),
     ("app.routes.chat", "chat", _client_call("post", "/stocks/NVDA/chat", json={"message": "hi"})),
 ]
 
@@ -71,7 +81,7 @@ def test_no_window_uses_import_time(module, label, call):
 
     def fake(query, params=None, fetch_results=False, **kw):
         seen.append(" ".join(str(query).split()))
-        return [(1,)] if "FROM symbols" in str(query) else []
+        return [(1,)] if ("FROM symbols" in str(query) or "COUNT(*) FROM discord_parsed_ideas" in str(query)) else []
 
     saved = dict(app.dependency_overrides)
     app.dependency_overrides[resolve_viewer] = lambda: OWNER_VIEWER
