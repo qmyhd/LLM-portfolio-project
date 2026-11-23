@@ -452,16 +452,16 @@ def get_stock_profile(
             f"""
             SELECT
                 COUNT(*)                                                  AS total_mentions,
-                COUNT(*) FILTER (WHERE dm.created_at >= NOW() - INTERVAL '30 days') AS m30d,
-                COUNT(*) FILTER (WHERE dm.created_at >= NOW() - INTERVAL '7 days')  AS m7d,
+                COUNT(*) FILTER (WHERE dm."timestamp"::timestamptz >= NOW() - INTERVAL '30 days') AS m30d,
+                COUNT(*) FILTER (WHERE dm."timestamp"::timestamptz >= NOW() - INTERVAL '7 days')  AS m7d,
                 COUNT(*) FILTER (WHERE dpi.direction = 'bullish')         AS bull,
                 COUNT(*) FILTER (WHERE dpi.direction = 'bearish')         AS bear,
                 COUNT(*) FILTER (WHERE dpi.direction = 'neutral')         AS neut,
                 AVG(dm.sentiment_score)                                   AS sent_all,
-                AVG(dm.sentiment_score) FILTER (WHERE dm.created_at >= NOW() - INTERVAL '30 days') AS sent_30d,
-                AVG(dm.sentiment_score) FILTER (WHERE dm.created_at >= NOW() - INTERVAL '7 days')  AS sent_7d,
-                MIN(dm.created_at) AS first_at,
-                MAX(dm.created_at) AS last_at
+                AVG(dm.sentiment_score) FILTER (WHERE dm."timestamp"::timestamptz >= NOW() - INTERVAL '30 days') AS sent_30d,
+                AVG(dm.sentiment_score) FILTER (WHERE dm."timestamp"::timestamptz >= NOW() - INTERVAL '7 days')  AS sent_7d,
+                MIN(dm."timestamp"::timestamptz) AS first_at,
+                MAX(dm."timestamp"::timestamptz) AS last_at
             FROM discord_parsed_ideas dpi
             LEFT JOIN discord_messages dm ON dpi.message_id::text = dm.message_id
             WHERE UPPER(dpi.primary_symbol) = :s{sent_guest}
@@ -647,12 +647,12 @@ def get_stock_ideas(
                 dpi.idea_summary,
                 dpi.parsed_at,
                 dm.author,
-                dm.created_at,
+                dm."timestamp"::timestamptz AS created_at,
                 dm.channel
             FROM discord_parsed_ideas dpi
             LEFT JOIN discord_messages dm ON dpi.message_id::text = dm.message_id
             WHERE {where_clause}
-            ORDER BY dm.created_at DESC NULLS LAST
+            ORDER BY dm."timestamp"::timestamptz DESC NULLS LAST
             LIMIT :limit
         """
 

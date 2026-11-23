@@ -436,7 +436,7 @@ def list_unmatched_identities():
         FROM discord_parsed_ideas dpi
         JOIN discord_messages dm ON dpi.message_id::text = dm.message_id
         WHERE dm.author_id IS NOT NULL
-          AND dm.created_at > NOW() - INTERVAL '30 days'
+          AND dm."timestamp"::timestamptz > NOW() - INTERVAL '30 days'
           AND NOT EXISTS (
             SELECT 1 FROM source_identities si
             WHERE si.platform = 'discord'

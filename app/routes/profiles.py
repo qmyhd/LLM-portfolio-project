@@ -348,12 +348,12 @@ def _ideas_digest(symbol: str) -> list[dict]:
     # Bot-written messages (fill notices) never feed a profile prompt, for any role.
     rows = execute_sql(
         f"""
-        SELECT dpi.direction, dpi.labels, dpi.idea_text, dm.created_at, dm.author
+        SELECT dpi.direction, dpi.labels, dpi.idea_text, dm."timestamp"::timestamptz AS created_at, dm.author
         FROM discord_parsed_ideas dpi
         LEFT JOIN discord_messages dm ON dpi.message_id::text = dm.message_id
         WHERE UPPER(dpi.primary_symbol) = :symbol
           AND {guest_human_message_clause("dm")}
-        ORDER BY dm.created_at DESC NULLS LAST
+        ORDER BY dm."timestamp"::timestamptz DESC NULLS LAST
         LIMIT 10
         """,
         params={"symbol": symbol.upper()},

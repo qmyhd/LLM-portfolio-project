@@ -141,14 +141,14 @@ def get_sentiment_summary(
                 COUNT(*) FILTER (WHERE dpi.direction = 'bullish')     AS bull,
                 COUNT(*) FILTER (WHERE dpi.direction = 'bearish')     AS bear,
                 COUNT(*) FILTER (WHERE dpi.direction = 'neutral')     AS neut,
-                MIN(dm.created_at)                                    AS first_at,
-                MAX(dm.created_at)                                    AS last_at
+                MIN(dm."timestamp"::timestamptz)                                    AS first_at,
+                MAX(dm."timestamp"::timestamptz)                                    AS last_at
             FROM discord_parsed_ideas dpi
             LEFT JOIN discord_messages dm ON dpi.message_id::text = dm.message_id
             WHERE UPPER(dpi.primary_symbol) = :symbol{guest}
               AND (
-                  dm.created_at IS NULL
-                  OR dm.created_at >= NOW() - (:days || ' days')::interval
+                  dm."timestamp"::timestamptz IS NULL
+                  OR dm."timestamp"::timestamptz >= NOW() - (:days || ' days')::interval
               )
             """,
             params={"symbol": symbol, "days": days},
@@ -212,11 +212,11 @@ def get_sentiment_messages(
                 dpi.labels,
                 dm.author,
                 dm.channel,
-                dm.created_at
+                dm."timestamp"::timestamptz AS created_at
             FROM discord_parsed_ideas dpi
             LEFT JOIN discord_messages dm ON dpi.message_id::text = dm.message_id
             WHERE UPPER(dpi.primary_symbol) = :symbol{guest}
-            ORDER BY dm.created_at DESC NULLS LAST
+            ORDER BY dm."timestamp"::timestamptz DESC NULLS LAST
             LIMIT :limit OFFSET :offset
             """,
             params={"symbol": symbol, "limit": limit, "offset": cursor},
@@ -369,7 +369,7 @@ def get_sentiment_feed(
         src = None
 
     where_clauses = [
-        "dm.created_at > NOW() - (:days || ' days')::INTERVAL",
+        "dm.\"timestamp\"::timestamptz > NOW() - (:days || ' days')::INTERVAL",
         "dm.content IS NOT NULL",
         "dm.content != ''",
         # Drop bot announcements and slash commands — they're never useful here
@@ -406,7 +406,7 @@ def get_sentiment_feed(
                 dm.content,
                 dm.tickers_detected,
                 dm.sentiment_score,
-                dm.created_at,
+                dm."timestamp"::timestamptz AS created_at,
                 dpi.id              AS parsed_id,
                 dpi.primary_symbol  AS parsed_primary_symbol,
                 dpi.symbols         AS parsed_symbols,
@@ -422,7 +422,7 @@ def get_sentiment_feed(
               ON dpi.message_id::text = dm.message_id
              AND dpi.is_noise IS NOT TRUE
             WHERE {where_sql}
-            ORDER BY dm.created_at DESC NULLS LAST
+            ORDER BY dm."timestamp"::timestamptz DESC NULLS LAST
             LIMIT :limit
             """,
             params=params,
@@ -744,7 +744,7 @@ def reparse_messages(req: ReparseRequest):
     params: dict[str, Any] = {"statuses": statuses}
     where_extra = ""
     if req.sinceDays is not None and req.sinceDays > 0:
-        where_extra = " AND created_at > NOW() - (:days || ' days')::INTERVAL"
+        where_extra = " AND \"timestamp\"::timestamptz > NOW() - (:days || ' days')::INTERVAL"
         params["days"] = str(req.sinceDays)
 
     # Human curation wins: exclude messages that have any reviewed idea row.

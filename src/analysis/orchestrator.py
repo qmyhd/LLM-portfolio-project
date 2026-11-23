@@ -213,13 +213,13 @@ def _assemble_input(
         idea_rows = execute_sql(
             f"""
             SELECT dpi.direction, dpi.confidence, dpi.labels, dpi.idea_text,
-                   dm.created_at, dm.author, dm.author_id
+                   dm."timestamp"::timestamptz AS created_at, dm.author, dm.author_id
             FROM discord_parsed_ideas dpi
             LEFT JOIN discord_messages dm ON dpi.message_id::text = dm.message_id
             WHERE UPPER(dpi.primary_symbol) = :ticker
-              AND dm.created_at > NOW() - INTERVAL '30 days'
+              AND dm."timestamp"::timestamptz > NOW() - INTERVAL '30 days'
               AND {guest_human_message_clause("dm")}
-            ORDER BY dm.created_at DESC
+            ORDER BY dm."timestamp"::timestamptz DESC
             LIMIT 50
             """,
             params={"ticker": ticker_upper},
