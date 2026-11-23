@@ -66,7 +66,7 @@ LEFT JOIN order_price_recovery opr ON opr.brokerage_order_id = o.brokerage_order
 WHERE o.symbol = :symbol
   AND o.option_ticker IS NULL
   AND o.action IN ('BUY', 'SELL')
-  AND o.status IN ('EXECUTED', 'FILLED', 'PARTIAL')
+  AND UPPER(o.status) IN ('EXECUTED', 'FILLED', 'PARTIAL', 'PARTIALLY_FILLED')
   AND o.filled_quantity > 0
   AND o.time_executed IS NOT NULL
   {bucket}

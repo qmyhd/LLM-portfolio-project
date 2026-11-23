@@ -183,3 +183,11 @@ def test_outcome_lot_return_is_cost_weighted():
     o = _o("s", "A", 6, "SELL", 2, 30.0)
     lot = LotMatch([LotUse("b1", date(2025, 1, 2), 10.0, 1.0), LotUse("b2", date(2025, 1, 3), 20.0, 1.0)], False)
     assert trade_outcome(o, bars, [], lot)["lotReturn"] == pytest.approx(1.0)  # 30/15 - 1, not 1.25
+
+
+def test_load_orders_status_includes_partially_filled_case_insensitive():
+    with patch.object(trades, "execute_sql", return_value=[]) as ex:
+        load_orders("RKLB", None)
+    sql = ex.call_args.args[0]
+    assert "UPPER(o.status)" in sql and "'PARTIALLY_FILLED'" in sql
+    assert "o.filled_quantity > 0" in sql
