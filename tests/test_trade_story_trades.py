@@ -132,7 +132,7 @@ def test_outcome_sell_lot_return_and_range_position():
     lot = LotMatch([LotUse("b1", date(2025, 1, 2), 10.0, 1.0), LotUse("b2", date(2025, 1, 3), 12.0, 1.0)], False)
     out = trade_outcome(o, bars, [], lot)
     assert "today" not in out
-    assert out["lotReturn"] == pytest.approx((0.5 + 0.25) / 2)
+    assert out["lotReturn"] == pytest.approx(15.0 / 11.0 - 1)
     lo, hi = 9.0, 23.0
     assert out["rangePosition"] == pytest.approx((15 - lo) / (hi - lo))
     assert trade_outcome(o, bars, [], LotMatch([], True)).get("lotReturn") is None
@@ -176,3 +176,10 @@ def test_default_note_latest_scored_within_120_days():
     edge = n("edge", o.executed_at - timedelta(days=120))
     assert default_note_id(o, [edge]) == "edge"
     assert default_note_id(o, [n("late", o.executed_at - timedelta(days=120, seconds=1))]) is None
+
+
+def test_outcome_lot_return_is_cost_weighted():
+    bars = _series(date(2025, 1, 6), [30, 30, 30])
+    o = _o("s", "A", 6, "SELL", 2, 30.0)
+    lot = LotMatch([LotUse("b1", date(2025, 1, 2), 10.0, 1.0), LotUse("b2", date(2025, 1, 3), 20.0, 1.0)], False)
+    assert trade_outcome(o, bars, [], lot)["lotReturn"] == pytest.approx(1.0)  # 30/15 - 1, not 1.25

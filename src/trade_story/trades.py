@@ -212,7 +212,8 @@ def trade_outcome(
 
     if o.action == "SELL" and px is not None and lot is not None and not lot.unknown and lot.lots:
         total = sum(u.quantity for u in lot.lots)
-        out["lotReturn"] = sum(u.quantity * (px / u.buy_price - 1) for u in lot.lots) / total
+        basis = sum(u.quantity * u.buy_price for u in lot.lots) / total
+        out["lotReturn"] = px / basis - 1
 
     rp = None
     if fi is not None:
