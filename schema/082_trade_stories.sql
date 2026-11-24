@@ -73,6 +73,17 @@ CREATE TABLE IF NOT EXISTS public.trade_reviews (
 );
 ALTER TABLE public.trade_reviews ENABLE ROW LEVEL SECURITY;
 
+-- One row per (note, symbol) the owner has edited, even when the edit left zero
+-- claims. sync_parser_calls skips marked pairs, so an owner-saved empty claim
+-- list is not refilled from the parser.
+CREATE TABLE IF NOT EXISTS public.trade_call_overrides (
+    message_id  text NOT NULL,
+    symbol      text NOT NULL,
+    created_at  timestamptz DEFAULT now(),
+    PRIMARY KEY (message_id, symbol)
+);
+ALTER TABLE public.trade_call_overrides ENABLE ROW LEVEL SECURITY;
+
 CREATE TABLE IF NOT EXISTS public.owner_settings (
     key         text PRIMARY KEY,
     value       jsonb NOT NULL,
@@ -86,7 +97,7 @@ ON CONFLICT (key) DO NOTHING;
 
 INSERT INTO public.schema_migrations (version, description)
 VALUES ('082_trade_stories',
-        'trade-story tables: stock_splits, order_price_recovery, trade_calls, call_scores, trade_reviews, owner_settings')
+        'trade-story tables: stock_splits, order_price_recovery, trade_calls, call_scores, trade_reviews, trade_call_overrides, owner_settings')
 ON CONFLICT (version) DO NOTHING;
 
 COMMIT;

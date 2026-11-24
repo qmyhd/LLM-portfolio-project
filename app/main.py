@@ -48,6 +48,7 @@ from app.routes import (
     search,
     sentiment,
     stocks,
+    trade_review,
     trade_story,
     trades,
     users,
@@ -187,6 +188,11 @@ app.include_router(
     trade_story.router,
     prefix="/stocks",
     tags=["Trade Story"],
+    dependencies=[Depends(require_api_key), Depends(enforce_access)],
+)
+app.include_router(
+    trade_review.router,
+    tags=["Trade Review"],
     dependencies=[Depends(require_api_key), Depends(enforce_access)],
 )
 # trade_story is mounted before stocks so /stocks/{ticker}/story is matched first

@@ -354,3 +354,13 @@ def test_route_is_a_plain_def():
     import inspect
 
     assert not inspect.iscoroutinefunction(ts.get_trade_story)
+
+
+def test_marked_note_with_no_owner_rows_shows_no_claims(db, client_as):
+    """An owner edit that left zero claims is a marker with no owner rows: the parser rows hide."""
+    for c in db.calls:
+        if c["message_id"] == "n1":
+            c["overridden"] = True
+    notes = {n["id"]: n for n in _story(client_as)["notes"]}
+    assert notes["n1"]["claims"] == []
+    assert sorted(c["id"] for c in notes["n3"]["claims"]) == [5]  # the other notes are untouched

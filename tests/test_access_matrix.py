@@ -111,6 +111,12 @@ def _stub_handler(monkeypatch, app_obj, method, path, result):
         ("POST", "/portfolio/sync", {}, "owner"),
         ("PUT", "/stocks/{ticker}/profile", {}, "owner"),
         ("DELETE", "/ideas/{idea_id}", {}, "owner"),
+        ("GET", "/trade-reviews", {}, "owner"),
+        ("PUT", "/trade-reviews/{order_id}", {}, "owner"),
+        ("PUT", "/trade-calls/{message_id}/{symbol}", {}, "owner"),
+        ("DELETE", "/trade-calls/{message_id}/{symbol}", {}, "owner"),
+        ("GET", "/owner-settings/trade-story-min-usd", {}, "owner"),
+        ("PUT", "/owner-settings/trade-story-min-usd", {}, "owner"),
     ],
 )
 def test_required_role(method, path, query, expected):

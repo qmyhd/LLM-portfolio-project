@@ -246,13 +246,25 @@ WHERE (CAST(:symbol AS text) IS NULL OR tc.symbol = CAST(:symbol AS text))
 ORDER BY tc.symbol, tc.id
 """
 
-_UPSERT = """
+UPSERT_SQL = """
 INSERT INTO call_scores (call_id, ref_date, ref_close, verdict, result, prices_version, computed_at)
 VALUES (:call_id, :ref_date, :ref_close, :verdict, CAST(:result AS jsonb), :prices_version, now())
 ON CONFLICT (call_id) DO UPDATE SET
   ref_date = EXCLUDED.ref_date, ref_close = EXCLUDED.ref_close, verdict = EXCLUDED.verdict,
   result = EXCLUDED.result, prices_version = EXCLUDED.prices_version, computed_at = now()
 """
+
+
+def score_record(call_id: int, score: CallScore, version: str) -> dict:
+    """The bind parameters `UPSERT_SQL` takes for one scored call."""
+    return {
+        "call_id": call_id,
+        "ref_date": score.ref_date,
+        "ref_close": score.ref_close,
+        "verdict": score.verdict,
+        "result": json.dumps(score.result),
+        "prices_version": version,
+    }
 
 
 def _num(v) -> float | None:
@@ -286,19 +298,10 @@ def refresh_scores(symbol: str | None = None, *, apply: bool = False) -> dict:
         )
         s = score_call(call, bars_by_symbol[sym], r["posted_at"])
         verdicts[s.verdict] += 1
-        records.append(
-            {
-                "call_id": r["id"],
-                "ref_date": s.ref_date,
-                "ref_close": s.ref_close,
-                "verdict": s.verdict,
-                "result": json.dumps(s.result),
-                "prices_version": versions[sym],
-            }
-        )
+        records.append(score_record(r["id"], s, versions[sym]))
     if apply and records:
         with transaction() as conn:
-            conn.execute(text(_UPSERT), records)
+            conn.execute(text(UPSERT_SQL), records)
     return {
         "calls": len(rows),
         "stale": len(records),

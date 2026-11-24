@@ -132,9 +132,13 @@ CROSS JOIN LATERAL unnest(
 WHERE {owner_message_sql("dm")}
   AND s.sym IS NOT NULL
   AND (CAST(:symbol AS text) IS NULL OR s.sym = CAST(:symbol AS text))
+  AND (CAST(:message_id AS text) IS NULL OR i.message_id = CAST(:message_id AS text))
   AND NOT EXISTS (
       SELECT 1 FROM trade_calls oc
       WHERE oc.source = 'owner' AND oc.message_id = i.message_id AND oc.symbol = s.sym)
+  AND NOT EXISTS (
+      SELECT 1 FROM trade_call_overrides ov
+      WHERE ov.message_id = i.message_id AND ov.symbol = s.sym)
 ORDER BY i.message_id, i.id
 """
 
@@ -143,9 +147,13 @@ DELETE FROM trade_calls tc USING discord_messages dm
 WHERE tc.source = 'parser_v1' AND tc.message_id = dm.message_id
   AND {owner_message_sql("dm")}
   AND (CAST(:symbol AS text) IS NULL OR tc.symbol = CAST(:symbol AS text))
+  AND (CAST(:message_id AS text) IS NULL OR tc.message_id = CAST(:message_id AS text))
   AND NOT EXISTS (
       SELECT 1 FROM trade_calls oc
       WHERE oc.source = 'owner' AND oc.message_id = tc.message_id AND oc.symbol = tc.symbol)
+  AND NOT EXISTS (
+      SELECT 1 FROM trade_call_overrides ov
+      WHERE ov.message_id = tc.message_id AND ov.symbol = tc.symbol)
 """
 
 _INSERT = """
@@ -158,10 +166,15 @@ VALUES
 """
 
 
-def sync_parser_calls(symbol: str | None = None, *, apply: bool = False) -> dict:
-    """Rebuild parser_v1 calls for the owner's messages. Dry-run unless apply=True."""
+def sync_parser_calls(
+    symbol: str | None = None, *, apply: bool = False, message_id: str | None = None
+) -> dict:
+    """Rebuild parser_v1 calls for the owner's messages. Dry-run unless apply=True.
+
+    A (message, symbol) pair with an owner row or an override marker is left alone;
+    `message_id` narrows the rebuild to one note."""
     owner = {"owner_author_id": OWNER_DISCORD_AUTHOR_ID, "owner_author": OWNER_DISCORD_AUTHOR}
-    rows = execute_sql(_SELECT, {**owner, "symbol": symbol}, fetch_results=True)
+    rows = execute_sql(_SELECT, {**owner, "symbol": symbol, "message_id": message_id}, fetch_results=True)
     rows = [r if isinstance(r, Mapping) else r._mapping for r in rows]
 
     groups: dict[tuple[str, str], list[Mapping]] = defaultdict(list)
@@ -199,7 +212,7 @@ def sync_parser_calls(symbol: str | None = None, *, apply: bool = False) -> dict
 
     if apply:
         with transaction() as conn:
-            conn.execute(text(_DELETE), {**owner, "symbol": symbol})
+            conn.execute(text(_DELETE), {**owner, "symbol": symbol, "message_id": message_id})
             if records:
                 conn.execute(text(_INSERT), records)
     return {

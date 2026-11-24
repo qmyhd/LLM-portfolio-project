@@ -182,7 +182,9 @@ ORDER BY posted_at, dm.message_id
 _CLAIMS_SQL = f"""
 SELECT tc.id, tc.message_id, tc.kind, tc.dir, tc.low, tc.high, tc.value, tc.horizon,
        tc.label, tc.source, tc.confidence, tc.idea_id,
-       dm."timestamp"::timestamptz AS posted_at
+       dm."timestamp"::timestamptz AS posted_at,
+       EXISTS (SELECT 1 FROM trade_call_overrides ov
+               WHERE ov.message_id = tc.message_id AND ov.symbol = tc.symbol) AS overridden
 FROM trade_calls tc
 JOIN discord_messages dm ON dm.message_id = tc.message_id
 WHERE tc.symbol = :symbol
@@ -246,9 +248,12 @@ def _claims_by_message(symbol: str, bars: list[Bar]) -> dict[str, list[StoryClai
         by_msg[str(r["message_id"])].append(r)
     out: dict[str, list[StoryClaim]] = {}
     for mid, calls in by_msg.items():
-        # an owner edit replaces the parser's claims for that note
+        # an owner edit replaces the parser's claims for that note; an edit that left
+        # no claims (a marker, no owner rows) means the note has none
         if any(c["source"] == _PARSER_SOURCES_REPLACED_BY_OWNER for c in calls):
             calls = [c for c in calls if c["source"] == _PARSER_SOURCES_REPLACED_BY_OWNER]
+        elif any(c.get("overridden") for c in calls):
+            calls = []
         claims = [c for c in (_score_claim(c, bars) for c in calls) if c is not None]
         out[mid] = claims
     return out
@@ -389,6 +394,13 @@ _FLIGHT_LOCKS_MAX = 256
 def clear_story_cache() -> None:
     with _cache_lock:
         _cache.clear()
+
+
+def drop_symbol_cache(symbol: str) -> None:
+    """Forget every cached payload for one symbol (all buckets and viewer classes)."""
+    with _cache_lock:
+        for k in [k for k in _cache if k[0] == symbol]:
+            del _cache[k]
 
 
 def _fresh(key: _CacheKey) -> TradeStory | None:

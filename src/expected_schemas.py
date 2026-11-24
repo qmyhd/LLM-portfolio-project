@@ -602,6 +602,15 @@ EXPECTED_SCHEMAS: Dict[str, Dict[str, Any]] = {
         "primary_keys": ["brokerage_order_id"],
         "description": "Owner review tags and notes per order (migration 082)",
     },
+    "trade_call_overrides": {
+        "required_fields": {
+            "message_id": "text",
+            "symbol": "text",
+            "created_at": "timestamptz",
+        },
+        "primary_keys": ["message_id", "symbol"],
+        "description": "Notes whose claims the owner edited, even to none; the parser sync skips them (migration 082)",
+    },
     "owner_settings": {
         "required_fields": {
             "key": "text",

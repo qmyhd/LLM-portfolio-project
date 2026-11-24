@@ -1,4 +1,4 @@
-"""Migration 082: the six trade-story tables parse with exactly the planned columns."""
+"""Migration 082: the seven trade-story tables parse with exactly the planned columns."""
 
 from __future__ import annotations
 
@@ -16,6 +16,7 @@ EXPECTED_COLUMNS = {
         "call_id", "ref_date", "ref_close", "verdict", "result", "prices_version", "computed_at",
     },
     "trade_reviews": {"brokerage_order_id", "tags", "notes", "updated_at"},
+    "trade_call_overrides": {"message_id", "symbol", "created_at"},
     "owner_settings": {"key", "value", "updated_at"},
 }
 
