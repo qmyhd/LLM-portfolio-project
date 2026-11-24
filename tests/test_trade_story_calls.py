@@ -133,3 +133,38 @@ def test_sync_apply_rewrites_in_one_transaction():
     assert "INSERT INTO trade_calls" in stmts[1]
     inserted = conn.execute.call_args_list[1].args[1]
     assert inserted[0]["quote"] == "$RKLB aiming for 26" and inserted[0]["label"] == "$26 target"
+
+
+def _two_message_rows():
+    def row(mid, target):
+        return {
+            **_idea(action="buy", direction="bullish", levels=[{"kind": "target", "value": target}]),
+            "message_id": mid,
+            "sym": "RKLB",
+            "content": f"note {mid}",
+        }
+
+    return [row("m1", 26), row("m2", 30)]
+
+
+def _run_apply(message_id):
+    conn = MagicMock()
+    tx = MagicMock()
+    tx.return_value.__enter__.return_value = conn
+    with patch.object(calls, "execute_sql", return_value=_two_message_rows()), patch.object(
+        calls, "transaction", tx
+    ):
+        calls.sync_parser_calls("RKLB", apply=True, message_id=message_id)
+    delete, insert = conn.execute.call_args_list
+    return delete.args[1], insert.args[1]
+
+
+def test_full_sync_delete_is_not_narrowed_to_the_last_message():
+    delete_params, inserted = _run_apply(None)
+    assert delete_params["message_id"] is None
+    assert [r["message_id"] for r in inserted] == ["m1", "m2"]
+
+
+def test_single_message_sync_passes_its_filter_to_the_delete():
+    delete_params, _ = _run_apply("m1")
+    assert delete_params["message_id"] == "m1"

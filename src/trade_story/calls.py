@@ -182,7 +182,7 @@ def sync_parser_calls(
         groups[(r["message_id"], r["sym"])].append(r)
 
     records, relayed = [], 0
-    for (message_id, sym), ideas in groups.items():
+    for (group_message_id, sym), ideas in groups.items():
         if is_relayed(ideas):
             relayed += 1
             continue
@@ -195,7 +195,7 @@ def sync_parser_calls(
                 seen.add(key)
                 records.append(
                     {
-                        "message_id": message_id,
+                        "message_id": group_message_id,
                         "symbol": sym,
                         "kind": c.kind,
                         "dir": c.dir,
