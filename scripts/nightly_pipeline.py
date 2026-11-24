@@ -21,6 +21,7 @@ This is the CANONICAL pipeline.
 Use: sudo systemctl start nightly-pipeline.service
 """
 
+import json
 import logging
 import os
 import subprocess
@@ -63,6 +64,7 @@ def run_snaptrade_sync(timeout: int = 600) -> bool:
 
     Args:
         timeout: Maximum execution time in seconds
+        output: Optional list; if given, the script's full stdout is appended to it
 
     Returns:
         True if sync succeeded, False otherwise
@@ -155,7 +157,12 @@ def snapshot_positions() -> bool:
         return False
 
 
-def run_script(script_path: str, args: list[str] = None, timeout: int = 600) -> bool:
+def run_script(
+    script_path: str,
+    args: list[str] = None,
+    timeout: int = 600,
+    output: list[str] | None = None,
+) -> bool:
     """Run a Python script with optional arguments.
 
     Args:
@@ -185,6 +192,9 @@ def run_script(script_path: str, args: list[str] = None, timeout: int = 600) -> 
             timeout=timeout,
         )
 
+        if output is not None:
+            output.append(result.stdout or "")
+
         if result.returncode == 0:
             logger.info(f"✅ {script_path} completed successfully")
             if result.stdout:
@@ -202,6 +212,23 @@ def run_script(script_path: str, args: list[str] = None, timeout: int = 600) -> 
     except Exception as e:
         logger.error(f"💥 Error running {script_path}: {e}")
         return False
+
+
+def _price_health_problems(raw: str) -> bool:
+    """Log price_health's JSON; True (and a WARNING) if it reports any problem."""
+    raw = raw.strip()
+    if not raw:
+        return False
+    logger.info("Price health report: %s", raw)
+    try:
+        report = json.loads(raw)
+    except ValueError:
+        logger.warning("⚠️ Price health output was not valid JSON")
+        return False
+    problems = {k: v for k, v in report.items() if v} if isinstance(report, dict) else {}
+    if problems:
+        logger.warning("⚠️ Price health found problems: %s", json.dumps(problems))
+    return bool(problems)
 
 
 def main():
@@ -245,6 +272,45 @@ def main():
         logger.warning(f"New symbol backfill exception (non-critical): {e}")
         results["new_symbols"] = False
 
+    # Step 1b-2: Yahoo gap-fill (non-critical; Databento stays canonical)
+    logger.info("\n📊 Step 1b-2: Yahoo Gap-Fill")
+    try:
+        results["yahoo_gapfill"] = run_script(
+            "scripts/backfill_yahoo_ohlcv.py",
+            args=["--all-traded", "--only-missing-since", "10", "--apply"],
+            timeout=300,
+        )
+    except Exception as e:
+        logger.warning(f"Yahoo gap-fill exception (non-critical): {e}")
+        results["yahoo_gapfill"] = False
+
+    # Step 1b-3: Price health report (non-critical; logs findings)
+    logger.info("\n🩺 Step 1b-3: Price Health")
+    try:
+        health_output: list[str] = []
+        results["price_health"] = run_script(
+            "scripts/check_price_health.py",
+            args=["--days", "10"],
+            timeout=120,
+            output=health_output,
+        )
+        _price_health_problems("".join(health_output))
+    except Exception as e:
+        logger.warning(f"Price health exception (non-critical): {e}")
+        results["price_health"] = False
+
+    # Step 1b-4: Recover prices for NaN-priced orders (non-critical)
+    logger.info("\n🧾 Step 1b-4: Order Price Recovery")
+    try:
+        results["recover_prices"] = run_script(
+            "scripts/recover_order_prices.py",
+            args=["--apply"],
+            timeout=120,
+        )
+    except Exception as e:
+        logger.warning(f"Order price recovery exception (non-critical): {e}")
+        results["recover_prices"] = False
+
     # Step 1c: Discord Incremental Ingestion (catch up on missed messages)
     logger.info("\n💬 Step 1c: Discord Incremental Ingestion")
     try:
@@ -264,6 +330,17 @@ def main():
         args=["--limit", "500"],
         timeout=1200,  # 20 min
     )
+
+    # Step 2b: Trade stories (after NLP so new ideas are included; non-critical)
+    logger.info("\n📖 Step 2b: Trade Story Refresh")
+    try:
+        results["trade_stories"] = run_script(
+            "scripts/refresh_trade_stories.py",
+            timeout=300,
+        )
+    except Exception as e:
+        logger.warning(f"Trade story refresh exception (non-critical): {e}")
+        results["trade_stories"] = False
 
     # Step 3: Stock Profile Refresh (if script exists)
     logger.info("\n📈 Step 3: Stock Profile Refresh")
@@ -354,6 +431,11 @@ def main():
     # New symbol backfill failure is non-critical
     if results.get("new_symbols") is False:
         logger.warning("⚠️ New symbol OHLCV backfill failed (non-critical)")
+
+    # Price repair and trade-story steps are non-critical
+    for _step in ("yahoo_gapfill", "price_health", "recover_prices", "trade_stories"):
+        if results.get(_step) is False:
+            logger.warning("⚠️ %s failed (non-critical)", _step)
 
     # Position snapshot failure is non-critical
     if results.get("position_snapshots") is False:
