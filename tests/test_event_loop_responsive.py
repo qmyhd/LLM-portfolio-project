@@ -41,16 +41,21 @@ async def _timed(
     return resp.status_code, time.perf_counter() - start
 
 
-@pytest.mark.parametrize("slow_path", ["/portfolio", "/orders", "/activities", "/trades/recent"])
+@pytest.mark.parametrize("slow_path", ["/portfolio", "/orders", "/activities", "/trades/recent", "/stocks/RKLB/story"])
 async def test_cheap_routes_answer_while_a_heavy_route_blocks(slow_path):
     from app.main import app
+    from app.routes.trade_story import clear_story_cache
 
+    clear_story_cache()
     transport = httpx.ASGITransport(app=app, raise_app_exceptions=False)
     with (
         patch("app.routes.portfolio.execute_sql", side_effect=_slow_sql),
         patch("app.routes.orders.execute_sql", side_effect=_slow_sql),
         patch("app.routes.activities.execute_sql", side_effect=_slow_sql),
         patch("app.routes.trades.execute_sql", side_effect=_slow_sql),
+        patch("app.routes.trade_story.execute_sql", side_effect=_slow_sql),
+        patch("src.trade_story.prices.execute_sql", side_effect=_slow_sql),
+        patch("src.trade_story.trades.execute_sql", side_effect=_slow_sql),
         patch("app.auth.execute_sql", side_effect=_me_row),
         patch("src.db.healthcheck", return_value=True),
     ):

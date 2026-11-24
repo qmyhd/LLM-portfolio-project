@@ -50,6 +50,15 @@ def adjust_quantity(qty: float, on: date, splits: list[Split]) -> float:
     return qty / adjust_factor(splits, on)
 
 
+def load_splits(symbol: str) -> list[Split]:
+    rows = execute_sql(
+        "SELECT ex_date, ratio FROM stock_splits WHERE symbol = :symbol ORDER BY ex_date",
+        {"symbol": symbol},
+        fetch_results=True,
+    )
+    return [Split(r._mapping["ex_date"], float(r._mapping["ratio"])) for r in rows]
+
+
 def load_bars(symbol: str) -> list[Bar]:
     rows = execute_sql(
         "SELECT date, high, low, close FROM ohlcv_daily "
@@ -57,12 +66,7 @@ def load_bars(symbol: str) -> list[Bar]:
         {"symbol": symbol},
         fetch_results=True,
     )
-    split_rows = execute_sql(
-        "SELECT ex_date, ratio FROM stock_splits WHERE symbol = :symbol ORDER BY ex_date",
-        {"symbol": symbol},
-        fetch_results=True,
-    )
-    splits = [Split(r._mapping["ex_date"], float(r._mapping["ratio"])) for r in split_rows]
+    splits = load_splits(symbol)
     bars = []
     for r in rows:
         m = r._mapping

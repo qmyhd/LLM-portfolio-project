@@ -17,7 +17,7 @@ import re
 import sys
 import uuid
 from pathlib import Path
-from datetime import UTC, date, datetime
+from datetime import UTC, date, datetime, timedelta
 from typing import Any
 from unittest.mock import MagicMock
 
@@ -264,6 +264,17 @@ def _value(name: str, expr: str, ctx: dict[str, Any]) -> Any:
                         "category_label": "A category"}
         if n in quote_values:
             return quote_values[n]
+    if "ohlcv_daily" in low_sql and n == "date":
+        return TODAY - timedelta(days=3 - row_no)  # distinct, ordered session dates
+    if "stock_splits" in low_sql and n == "ex_date":
+        return TODAY - timedelta(days=400)  # long before the bars: no adjustment
+    if "trade_calls" in low_sql:
+        # A call's levels are per-share prices (public); `value` would otherwise read as dollars.
+        call_values = {"kind": "target", "dir": 1, "low": 140.5, "high": 160.5, "value": 150.25,
+                       "source": "parser_v1", "label": "$150.25 target", "horizon": None,
+                       "idea_id": None, "confidence": None}
+        if n in call_values:
+            return call_values[n]
     if "user_ideas" in low_sql:
         idea_values = {"review_notes": "SECRET-REVIEW-NOTE", "thread_key": "SECRET-THREAD-KEY",
                        "platform_message_id": "SECRET-PLATFORM-MSG",
@@ -718,6 +729,7 @@ INVENTORY_PRIVATE = {
     "GET /stocks/{ticker}/profile/revisions", "GET /ideas/discord-parsed", "GET /ideas/{idea_id}/context",
     "GET /stocks/{ticker}/ideas", "GET /stocks/{ticker}/ideas/{message_id}/context",
     "GET /sentiment/messages", "GET /sentiment/feed", "GET /ideas", "GET /ideas/timeline",
+    "GET /stocks/{ticker}/story",
 }
 
 
@@ -902,6 +914,7 @@ PRIVATE_NAMES = frozenset().union(*PRIVATE.values())
 # (route, JSON path of the object, key) where a private name holds public content; each needs a reason.
 PUBLIC_NAME_CLASH: dict[tuple[str, str, str], str] = {
     ("GET /credibility/categories", "$.categories[]", "description"): "a category's own description text, not a broker description",
+    ("GET /stocks/{ticker}/story", "$", "notes"): "the owner's own human Discord notes about the symbol, shown to everyone by design (the private `notes` fields elsewhere are review text)",
     ("GET /portfolio", "$.summary.assetBreakdownPct", "equity"): "an asset-type key of the percentage map (summary.assetBreakdown.equity is the dollar one and stays private)",
 }
 
@@ -915,6 +928,7 @@ NUMERIC_OK: dict[str, str] = {
             "limitPrice", "stopPrice", "previousClose", "previousClosePrice", "latestClosePrice",
             "yearHigh", "yearLow", "open", "high", "low", "close", "closes", "fxRate", "marketCap",
             "peRatio", "pay", "yearBorn", "volume", "avgVolume30d",
+            "c", "h", "l", "value", "buyPrice", "refClose",
         ),
         "a per-share or market price level, or public market data",
     ),
@@ -923,7 +937,8 @@ NUMERIC_OK: dict[str, str] = {
             "tradePct", "portfolioPct", "portfolioDiversity", "positionWeightPct", "weightPct",
             "currentWeightPct", "cashWeightPct", "dayChangePercent", "dayChangePct", "dailyChangePct",
             "openPnlPercent", "openPnlPct", "unrealizedPLPercent", "unrealizedPnlPct", "realizedPnlPct",
-            "returnPct", "periodReturnPct", "bullishPct", "bearishPct", "neutralPct",
+            "returnPct", "periodReturnPct",
+            "ret", "lotReturn", "rangePosition", "bullishPct", "bearishPct", "neutralPct",
             "bullishMentionPct", "bearishMentionPct", "neutralMentionPct", "winRate", "best", "worst",
             "var_95_1d_pct", "var_95_5d_pct", "weight_pct", "contribution_pct",
         ),
@@ -937,6 +952,7 @@ NUMERIC_OK: dict[str, str] = {
             "labelCatalystNewsCount", "positionsCount", "tradeCount", "idea_count", "parsedCount",
             "rawCount", "parsedIdeas", "pending", "ok", "error", "skipped", "noise", "backlogDays",
             "appUsersCount", "ownerEmailsCount", "avgHoldDays",
+            "unpricedCount", "dir",
         ),
         "a count or a duration",
     ),

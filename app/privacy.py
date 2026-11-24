@@ -84,6 +84,10 @@ PRIVATE: dict[str, frozenset[str]] = {
     # GET /quotes, /quotes/{id}: the owner's person link and private notes (personName stays:
     # the speaker of a public video is shown on the quote card)
     "QuoteOut": _fs("personId", "notes", "thesisNote"),
+    # GET /stocks/{t}/story: dollar sizes, share counts and the owner's minimum-trade setting
+    "StoryTrade": _fs("usd", "quantity"),
+    "StoryLot": _fs("quantity"),
+    "TradeStory": _fs("minUsd"),
     # GET /stocks/{t}/trades, /trades/recent
     "EnrichedTrade": _fs(
         "units",
@@ -217,6 +221,14 @@ PUBLIC: dict[str, frozenset[str]] = {
         "unrealizedPnlPct",
         "tradePct",
     ),
+    # GET /stocks/{t}/story: split-adjusted per-share prices, returns, dates-as-strings, counts
+    "StoryBar": _fs("c", "h", "l"),
+    "StoryCheckpoint": _fs("ret", "close"),
+    "StoryClaim": _fs("id", "dir", "low", "high", "value"),
+    "StoryNote": _fs("refClose"),
+    "StoryLot": _fs("buyPrice"),
+    "StoryTrade": _fs("price", "lotReturn", "rangePosition"),
+    "TradeStory": _fs("unpricedCount"),
     "RecentTradesResponse": _fs("total"),
     "TradesResponse": _fs("total"),
     "WatchlistItem": _fs("price", "change", "changePercent", "volume"),
