@@ -264,7 +264,7 @@ def _value(name: str, expr: str, ctx: dict[str, Any]) -> Any:
                         "category_label": "A category"}
         if n in quote_values:
             return quote_values[n]
-    if "ohlcv_daily" in low_sql and n == "date":
+    if "from ohlcv_daily" in low_sql and n == "date":
         return TODAY - timedelta(days=3 - row_no)  # distinct, ordered session dates
     if "stock_splits" in low_sql and n == "ex_date":
         return TODAY - timedelta(days=400)  # long before the bars: no adjustment
@@ -928,7 +928,6 @@ NUMERIC_OK: dict[str, str] = {
             "limitPrice", "stopPrice", "previousClose", "previousClosePrice", "latestClosePrice",
             "yearHigh", "yearLow", "open", "high", "low", "close", "closes", "fxRate", "marketCap",
             "peRatio", "pay", "yearBorn", "volume", "avgVolume30d",
-            "c", "h", "l", "value", "buyPrice", "refClose",
         ),
         "a per-share or market price level, or public market data",
     ),
@@ -938,7 +937,7 @@ NUMERIC_OK: dict[str, str] = {
             "currentWeightPct", "cashWeightPct", "dayChangePercent", "dayChangePct", "dailyChangePct",
             "openPnlPercent", "openPnlPct", "unrealizedPLPercent", "unrealizedPnlPct", "realizedPnlPct",
             "returnPct", "periodReturnPct",
-            "ret", "lotReturn", "rangePosition", "bullishPct", "bearishPct", "neutralPct",
+            "bullishPct", "bearishPct", "neutralPct",
             "bullishMentionPct", "bearishMentionPct", "neutralMentionPct", "winRate", "best", "worst",
             "var_95_1d_pct", "var_95_5d_pct", "weight_pct", "contribution_pct",
         ),
@@ -952,7 +951,6 @@ NUMERIC_OK: dict[str, str] = {
             "labelCatalystNewsCount", "positionsCount", "tradeCount", "idea_count", "parsedCount",
             "rawCount", "parsedIdeas", "pending", "ok", "error", "skipped", "noise", "backlogDays",
             "appUsersCount", "ownerEmailsCount", "avgHoldDays",
-            "unpricedCount", "dir",
         ),
         "a count or a duration",
     ),
@@ -970,6 +968,14 @@ NUMERIC_OK: dict[str, str] = {
         "an id or a video timestamp",
     ),
 }
+# Numeric keys that only the trade-story payload carries, allowed on that route alone: a `value`, `c`, `h`, `l`
+# or `dir` on any other guest route must still be flagged.
+ROUTE_NUMERIC_OK: dict[str, frozenset[str]] = {
+    "GET /stocks/{ticker}/story": frozenset(
+        {"c", "h", "l", "value", "dir", "buyPrice", "refClose", "ret", "lotReturn", "rangePosition", "unpricedCount"}
+    ),
+}
+
 # Keys whose children are dynamic names (tickers, asset types, sectors, tiers) holding public numbers.
 NUMERIC_MAPS: dict[str, str] = {
     "assetBreakdownPct": "asset type -> percentage of the positions total",
@@ -1015,7 +1021,7 @@ def structural_problems(route: str, payload: Any) -> list[str]:
             if obj.get(name) is not None and (base, path, name) not in PUBLIC_NAME_CLASH:
                 problems.append(f"{route} {path}: private field {name} is not null")
     for path, key, chain, value in walk_numbers(payload):
-        if key in NUMERIC_OK or any(k in NUMERIC_MAPS for k in chain):
+        if key in NUMERIC_OK or key in ROUTE_NUMERIC_OK.get(base, ()) or any(k in NUMERIC_MAPS for k in chain):
             continue
         problems.append(f"{route} {path}: number {value!r} under {key!r}, which is not on the public numeric allowlist")
     return problems
@@ -1104,3 +1110,10 @@ def test_no_sentinel_reaches_a_non_owner(fake_world, app_obj, role):
         problems.extend(structural_problems(key, data))
     assert not problems, "\n".join(problems)
     assert not UNKNOWN_SQL, f"SQL the fake did not understand: {UNKNOWN_SQL}"
+
+
+def test_route_scoped_numeric_exemptions_do_not_leak_to_other_routes():
+    payload = {"value": 12345.67, "c": 1.0, "dir": 1}
+    other = structural_problems("GET /stocks/{ticker}/other", payload)
+    assert len(other) == 3, other
+    assert not structural_problems("GET /stocks/{ticker}/story", payload)
