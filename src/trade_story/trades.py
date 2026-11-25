@@ -79,15 +79,17 @@ def _row(r) -> Mapping:
 
 
 def _price(v) -> float | None:
+    """A usable fill price, or None: NaN and non-positive prices ($0 reward stock, a
+    transfer booked as an order) are unpriced."""
     if v is None:
         return None
     f = float(v)
-    return None if math.isnan(f) else f
+    return None if math.isnan(f) or f <= 0 else f
 
 
 def load_orders(symbol: str, bucket: str | None) -> list[StoryOrder]:
     """All BUY/SELL stock fills for the symbol, recovered prices applied,
-    NaN prices as None. Unpriced buys are kept (they are still lots); callers
+    NaN and non-positive prices as None. Unpriced buys are kept (they are still lots); callers
     drop unpriced orders from the story with `in_scope`."""
     clause, bp = bucket_filter_sql(bucket, alias="acc")
     rows = execute_sql(
@@ -132,7 +134,7 @@ def match_lots_fifo(orders: list[StoryOrder], splits: list[Split]) -> dict[str, 
             while need > _EPS and queue:
                 buy, buy_day, left = queue[0]
                 take = min(need, left)
-                if buy.price is None:
+                if buy.price is None or buy.price <= 0:
                     unknown = True
                     price = float("nan")
                 else:

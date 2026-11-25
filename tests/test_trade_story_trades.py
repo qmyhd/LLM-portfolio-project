@@ -191,3 +191,51 @@ def test_load_orders_status_includes_partially_filled_case_insensitive():
     sql = ex.call_args.args[0]
     assert "UPPER(o.status)" in sql and "'PARTIALLY_FILLED'" in sql
     assert "o.filled_quantity > 0" in sql
+
+
+def test_zero_priced_buy_lot_is_unknown_not_a_crash():
+    """F6: a $0 BUY (reward stock, a transfer booked as an order) is a lot with no usable price."""
+    orders = [_o("free", "A", 2, "BUY", 1, 0.0), _o("s", "A", 6, "SELL", 1, 15.0)]
+    m = match_lots_fifo(orders, [])
+    assert m["s"].unknown is True
+    out = trade_outcome(orders[1], _series(date(2025, 1, 2), [10] * 10), [], m["s"])
+    assert "lotReturn" not in out
+
+
+def test_zero_priced_buy_in_story_route_is_200():
+    from types import SimpleNamespace
+
+    from fastapi.testclient import TestClient
+
+    from app.auth import require_api_key
+    from app.identity import OWNER_VIEWER, resolve_viewer
+    from app.main import app
+    from app.routes import trade_story as ts
+
+    def fake(sql, params=None, fetch_results=False, **_):
+        s = " ".join(str(sql).split())
+        rows = []
+        if "FROM orders o" in s:
+            rows = [
+                {"id": "free", "account_id": "A", "executed_at": _t(2), "action": "BUY", "quantity": 1.0, "price": 0.0},
+                {"id": "s", "account_id": "A", "executed_at": _t(6), "action": "SELL", "quantity": 1.0, "price": 15.0},
+            ]
+        elif "FROM owner_settings" in s:
+            rows = [{"value": "0"}]
+        return [SimpleNamespace(_mapping=m) for m in rows]
+
+    saved = dict(app.dependency_overrides)
+    app.dependency_overrides[resolve_viewer] = lambda: OWNER_VIEWER
+    app.dependency_overrides[require_api_key] = lambda: None
+    ts.clear_story_cache()
+    try:
+        with patch.object(ts, "execute_sql", fake), patch("src.trade_story.prices.execute_sql", fake), \
+             patch.object(trades, "execute_sql", fake):
+            r = TestClient(app).get("/stocks/ZZZ/story")
+    finally:
+        app.dependency_overrides.clear()
+        app.dependency_overrides.update(saved)
+        ts.clear_story_cache()
+    assert r.status_code == 200, r.text
+    sell = next(t for t in r.json()["trades"] if t["id"] == "s")
+    assert sell["lotUnknown"] is True and sell["lotReturn"] is None and sell["lots"] == []
