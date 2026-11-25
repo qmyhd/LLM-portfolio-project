@@ -38,7 +38,7 @@ from src.trade_story.prices import (
     load_splits,
     ref_index,
 )
-from src.trade_story.scoring import score_call
+from src.trade_story.scoring import adjust_levels, level_factor, score_call
 from src.trade_story.trades import (
     default_note_id,
     in_scope,
@@ -47,6 +47,7 @@ from src.trade_story.trades import (
     min_usd,
     trade_outcome,
 )
+from src.yahoo_history import Split
 
 from app.routes.stocks import _validate_ticker
 
@@ -101,6 +102,9 @@ class StoryNote(BaseModel):
     self: bool
     refDate: str | None = None
     refClose: float | None = None
+    # claim levels are sent on the bars' split-adjusted basis; level / splitFactor is
+    # the price as written in the note (1.0 when no split came after it)
+    splitFactor: float = 1.0
     claims: list[StoryClaim] = Field(default_factory=list)
 
 
@@ -193,9 +197,10 @@ ORDER BY tc.message_id, tc.id
 """
 
 
-def _score_claim(row: Mapping, bars: list[Bar]) -> StoryClaim | None:
+def _score_claim(row: Mapping, bars: list[Bar], splits: list[Split]) -> StoryClaim | None:
     """Score one stored call in-process (read only). The `line` text is not stored in
-    `call_scores`, so scoring here is what supplies it; the maths is the stored one."""
+    `call_scores`, so scoring here is what supplies it; the maths is the stored one.
+    Levels are stored as written and returned split-adjusted, like the bars."""
     call = CallDraft(
         row["kind"],
         None if row["dir"] is None else int(row["dir"]),
@@ -208,11 +213,12 @@ def _score_claim(row: Mapping, bars: list[Bar]) -> StoryClaim | None:
         None if row["idea_id"] is None else str(row["idea_id"]),
     )
     try:
-        s = score_call(call, bars, row["posted_at"])
+        s = score_call(call, bars, row["posted_at"], splits)
     except ValueError:  # a kind the scorer does not know
         logger.warning("trade_calls %s has unknown kind %r", row["id"], row["kind"])
         return None
     res = s.result or {}
+    adjusted = adjust_levels(call, level_factor(splits, row["posted_at"]))
     checkpoints = [
         StoryCheckpoint(
             label=c["label"],
@@ -227,9 +233,9 @@ def _score_claim(row: Mapping, bars: list[Bar]) -> StoryClaim | None:
         id=int(row["id"]),
         kind=call.kind,
         dir=call.dir,
-        low=call.low,
-        high=call.high,
-        value=call.value,
+        low=adjusted.low,
+        high=adjusted.high,
+        value=adjusted.value,
         label=call.label,
         source=row["source"],
         verdict=s.verdict,
@@ -241,7 +247,7 @@ def _score_claim(row: Mapping, bars: list[Bar]) -> StoryClaim | None:
     )
 
 
-def _claims_by_message(symbol: str, bars: list[Bar]) -> dict[str, list[StoryClaim]]:
+def _claims_by_message(symbol: str, bars: list[Bar], splits: list[Split]) -> dict[str, list[StoryClaim]]:
     rows = [_row(r) for r in execute_sql(_CLAIMS_SQL, {"symbol": symbol, **_owner_params()}, fetch_results=True) or []]
     by_msg: dict[str, list[Mapping]] = defaultdict(list)
     for r in rows:
@@ -254,7 +260,7 @@ def _claims_by_message(symbol: str, bars: list[Bar]) -> dict[str, list[StoryClai
             calls = [c for c in calls if c["source"] == _PARSER_SOURCES_REPLACED_BY_OWNER]
         elif any(c.get("overridden") for c in calls):
             calls = []
-        claims = [c for c in (_score_claim(c, bars) for c in calls) if c is not None]
+        claims = [c for c in (_score_claim(c, bars, splits) for c in calls) if c is not None]
         out[mid] = claims
     return out
 
@@ -263,7 +269,7 @@ def _owner_params() -> dict[str, str]:
     return {"owner_author_id": OWNER_DISCORD_AUTHOR_ID, "owner_author": OWNER_DISCORD_AUTHOR}
 
 
-def _build_notes(symbol: str, bars: list[Bar]) -> tuple[list[StoryNote], list[dict]]:
+def _build_notes(symbol: str, bars: list[Bar], splits: list[Split]) -> tuple[list[StoryNote], list[dict]]:
     """The owner's notes for the symbol, and the dicts `default_note_id` reads."""
     rows = [_row(r) for r in execute_sql(_NOTES_SQL, {"symbol": symbol, **_owner_params()}, fetch_results=True) or []]
     ideas: dict[str, list[Mapping]] = defaultdict(list)
@@ -272,7 +278,7 @@ def _build_notes(symbol: str, bars: list[Bar]) -> tuple[list[StoryNote], list[di
         mid = str(r["message_id"])
         ideas[mid].append({"attribution_kind": r["attribution_kind"]})
         first.setdefault(mid, r)
-    claims = _claims_by_message(symbol, bars) if first else {}
+    claims = _claims_by_message(symbol, bars, splits) if first else {}
 
     notes: list[StoryNote] = []
     keyed: list[dict] = []
@@ -290,6 +296,7 @@ def _build_notes(symbol: str, bars: list[Bar]) -> tuple[list[StoryNote], list[di
                 self=not relayed,
                 refDate=bars[i].d.isoformat() if i is not None else None,
                 refClose=bars[i].c if i is not None else None,
+                splitFactor=level_factor(splits, posted_at),
                 claims=note_claims,
             )
         )
@@ -314,8 +321,9 @@ def _checkpoint(c: Mapping, label: str | None = None) -> StoryCheckpoint:
     )
 
 
-def _build_trades(symbol: str, bucket: str | None, bars: list[Bar], note_keys: list[dict]):
-    splits = load_splits(symbol)
+def _build_trades(
+    symbol: str, bucket: str | None, bars: list[Bar], splits: list[Split], note_keys: list[dict]
+):
     orders = load_orders(symbol, bucket)
     lots = match_lots_fifo(orders, splits)
     threshold = min_usd()
@@ -366,8 +374,9 @@ def _build_trades(symbol: str, bucket: str | None, bars: list[Bar], note_keys: l
 def build_story(symbol: str, bucket: str | None, viewer: Viewer) -> TradeStory:
     """Assemble the whole payload, then remove what `viewer` may not see."""
     bars = load_bars(symbol)
-    notes, note_keys = _build_notes(symbol, bars)
-    trades, unpriced, threshold = _build_trades(symbol, bucket, bars, note_keys)
+    splits = load_splits(symbol)
+    notes, note_keys = _build_notes(symbol, bars, splits)
+    trades, unpriced, threshold = _build_trades(symbol, bucket, bars, splits, note_keys)
     story = TradeStory(
         symbol=symbol,
         asOf=bars[-1].d.isoformat() if bars else None,

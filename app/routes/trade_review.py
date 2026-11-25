@@ -21,7 +21,7 @@ from app.routes.trade_story import clear_story_cache, drop_symbol_cache
 from src.config import OWNER_DISCORD_AUTHOR, OWNER_DISCORD_AUTHOR_ID
 from src.db import execute_sql, transaction
 from src.trade_story.calls import CallDraft, owner_message_sql, sync_parser_calls
-from src.trade_story.prices import load_bars
+from src.trade_story.prices import load_bars, load_splits
 from src.trade_story.scoring import (
     UPSERT_SQL,
     prices_version,
@@ -212,17 +212,20 @@ def put_trade_claims(
     """Replace every claim on one note for one symbol with the owner's list.
 
     The rewrite, the override marker and the re-score of just these calls share one
-    transaction. An empty list is valid: the marker keeps the parser from refilling it."""
+    transaction. An empty list is valid: the marker keeps the parser from refilling it.
+    Levels arrive as written in the note and are stored that way (like parser rows);
+    scoring moves them to the bars' split-adjusted basis."""
     sym = _validate_ticker(symbol.strip().lstrip("$"))
     posted_at = _owner_posted_at(message_id)
     bars = load_bars(sym)
+    splits = load_splits(sym)
     version = prices_version(sym)
     key = {"message_id": message_id, "symbol": sym}
 
     drafts = [
         CallDraft(c.kind, c.dir, c.low, c.high, c.value, None, c.label, None, None) for c in body.claims
     ]
-    scores = [score_call(d, bars, posted_at) for d in drafts]
+    scores = [score_call(d, bars, posted_at, splits) for d in drafts]
 
     with transaction() as conn:
         conn.execute(text("DELETE FROM trade_calls WHERE message_id = :message_id AND symbol = :symbol"), key)

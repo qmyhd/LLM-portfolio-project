@@ -9,6 +9,7 @@ from src.trade_story import scoring
 from src.trade_story.calls import CallDraft
 from src.trade_story.prices import Bar
 from src.trade_story.scoring import refresh_scores, score_call
+from src.yahoo_history import Split
 
 FIX = Path(__file__).parent / "fixtures" / "trade_story"
 BARS = [Bar(date.fromisoformat(b["d"]), b["c"], b["h"], b["l"]) for b in json.loads((FIX / "rklb_bars.json").read_text())]
@@ -173,7 +174,58 @@ def test_refresh_scores_dry_run_skips_current_and_writes_nothing():
     with patch.object(scoring, "execute_sql", return_value=rows), \
          patch.object(scoring, "prices_version", return_value="v1"), \
          patch.object(scoring, "load_bars", return_value=_series(date(2025, 1, 6), [100, 101])), \
+         patch.object(scoring, "load_splits", return_value=[]), \
          patch.object(scoring, "transaction", tx):
         out = refresh_scores("RKLB")
     assert out["stale"] == 2 and out["applied"] is False
     tx.assert_not_called()
+
+
+# --- split-adjusted levels (final review F1) -----------------------------------------
+REVERSE_SPLIT = [Split(date(2025, 2, 3), 0.1)]  # 1-for-10, after POST
+
+
+def test_target_posted_before_reverse_split_scores_on_adjusted_basis():
+    # raw $3 when posted, "target $5" as written; the bars are already x10 (adjusted)
+    bars = _series(date(2025, 1, 6), [30, 35, 45, 52, 48])
+    s = score_call(_call("target", value=5.0), bars, POST, REVERSE_SPLIT)
+    assert s.verdict == "right"
+    assert s.result["hitDate"] == "2025-01-09"
+    assert s.line.startswith("Reached $50.00 on Jan 9, 2025")
+
+
+def test_zone_and_support_before_split_use_adjusted_levels():
+    bars = _series(date(2025, 1, 6), [30] + [31] * 70)
+    support = score_call(_call("support", low=2.9), bars, POST, REVERSE_SPLIT)
+    assert support.verdict == "right"  # $29 adjusted held; raw $2.90 would also hold, so check the line
+    assert "$29.00" in support.line
+    zone = score_call(_call("zone", low=2.0, high=2.5), bars, POST, REVERSE_SPLIT)
+    assert zone.verdict == "wrong" and "$25.00" in zone.line
+
+
+def test_split_before_post_leaves_levels_as_written():
+    bars = _series(date(2025, 1, 6), [30, 35, 45, 52, 48])
+    early = [Split(date(2024, 6, 3), 0.1)]
+    s = score_call(_call("target", value=50.0), bars, POST, early)
+    assert s.verdict == "right" and s.line.startswith("Reached $50.00")
+
+
+def test_level_factor_is_one_without_splits():
+    assert scoring.level_factor([], POST) == 1.0
+    assert scoring.level_factor(REVERSE_SPLIT, POST) == pytest.approx(10.0)
+
+
+def test_refresh_scores_passes_splits():
+    row = MagicMock(_mapping={
+        "id": 1, "symbol": "GDXD", "kind": "target", "dir": None, "low": None, "high": None,
+        "value": 5.0, "horizon": None, "label": "t", "confidence": None, "idea_id": None,
+        "posted_at": POST, "scored_version": None,
+    })
+    tx = MagicMock()
+    with patch.object(scoring, "execute_sql", return_value=[row]), \
+         patch.object(scoring, "prices_version", return_value="v1"), \
+         patch.object(scoring, "load_bars", return_value=_series(date(2025, 1, 6), [30, 35, 45, 52])), \
+         patch.object(scoring, "load_splits", return_value=REVERSE_SPLIT), \
+         patch.object(scoring, "transaction", tx):
+        out = refresh_scores("GDXD")
+    assert out["verdicts"] == {"right": 1}

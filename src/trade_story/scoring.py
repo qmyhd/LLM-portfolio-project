@@ -1,5 +1,8 @@
 """Score a call against split-adjusted bars, from the last close before it was posted.
 
+A call's levels are stored as written in the note (the share basis on the day it was
+posted); they are moved to the bars' adjusted basis with `level_factor` before scoring.
+
 Verdicts: right / wrong / neutral (nothing to judge, or informational) /
 unscoreable (no reference bar) / pending (the window has not played out yet).
 Window lengths are bars in the symbol's own bar list.
@@ -10,14 +13,23 @@ from __future__ import annotations
 import json
 from collections import Counter
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import date, datetime
 
 from sqlalchemy import text
 
 from src.db import execute_sql, transaction
 from src.trade_story.calls import CallDraft
-from src.trade_story.prices import Bar, et_parts, forward, load_bars, ref_index
+from src.trade_story.prices import (
+    Bar,
+    adjust_factor,
+    et_parts,
+    forward,
+    load_bars,
+    load_splits,
+    ref_index,
+)
+from src.yahoo_history import Split
 
 CHECKPOINTS = (("1 day", 1), ("1 week", 5), ("1 month", 21), ("3 months", 63))
 TARGET_BARS = 126
@@ -207,10 +219,30 @@ _RULES = {
 }
 
 
-def score_call(call: CallDraft, bars: list[Bar], posted_at: datetime) -> CallScore:
+def level_factor(splits: list[Split], posted_at: datetime) -> float:
+    """Multiplier from a note's prices as written to the bars' split-adjusted basis."""
+    return adjust_factor(splits, et_parts(posted_at)[0])
+
+
+def adjust_levels(call: CallDraft, factor: float) -> CallDraft:
+    """The call with low/high/value moved to the adjusted basis."""
+    if factor == 1.0:
+        return call
+
+    def scale(v: float | None) -> float | None:
+        return None if v is None else v * factor
+
+    return replace(call, low=scale(call.low), high=scale(call.high), value=scale(call.value))
+
+
+def score_call(
+    call: CallDraft, bars: list[Bar], posted_at: datetime, splits: list[Split] | tuple = ()
+) -> CallScore:
+    """`call` carries levels as written in the note; `splits` moves them onto `bars`' basis."""
     rule = _RULES.get(call.kind)
     if rule is None:
         raise ValueError(f"unknown call kind: {call.kind}")
+    call = adjust_levels(call, level_factor(list(splits), posted_at))
     i = ref_index(bars, posted_at)
     if i is None:
         return CallScore("unscoreable", "No close before this was posted to score it from", None, None, {})
@@ -276,6 +308,7 @@ def refresh_scores(symbol: str | None = None, *, apply: bool = False) -> dict:
     rows = [_row(r) for r in execute_sql(_CALLS, {"symbol": symbol}, fetch_results=True)]
     versions: dict[str, str] = {}
     bars_by_symbol: dict[str, list[Bar]] = {}
+    splits_by_symbol: dict[str, list[Split]] = {}
     records, verdicts = [], Counter()
     for r in rows:
         sym = r["symbol"]
@@ -285,6 +318,7 @@ def refresh_scores(symbol: str | None = None, *, apply: bool = False) -> dict:
             continue
         if sym not in bars_by_symbol:
             bars_by_symbol[sym] = load_bars(sym)
+            splits_by_symbol[sym] = load_splits(sym)
         call = CallDraft(
             r["kind"],
             r["dir"],
@@ -296,7 +330,7 @@ def refresh_scores(symbol: str | None = None, *, apply: bool = False) -> dict:
             _num(r["confidence"]),
             None if r["idea_id"] is None else str(r["idea_id"]),
         )
-        s = score_call(call, bars_by_symbol[sym], r["posted_at"])
+        s = score_call(call, bars_by_symbol[sym], r["posted_at"], splits_by_symbol[sym])
         verdicts[s.verdict] += 1
         records.append(score_record(r["id"], s, versions[sym]))
     if apply and records:

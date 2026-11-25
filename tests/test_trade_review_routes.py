@@ -68,6 +68,7 @@ class Db:
         self.min_usd = "5"
         self.sync = MagicMock(return_value={})
         self.refresh = MagicMock(return_value={})
+        self.splits: list = []
 
     def execute_sql(self, sql, params=None, fetch_results=False, **_):
         s = " ".join(str(sql).split())
@@ -118,6 +119,7 @@ def db():
         patch("src.trade_story.trades.execute_sql", d.execute_sql),
         patch.object(tr, "transaction", d.tx),
         patch.object(tr, "load_bars", return_value=_bars()),
+        patch.object(tr, "load_splits", lambda _sym: d.splits),
         patch.object(tr, "prices_version", return_value="v1"),
         patch.object(tr, "sync_parser_calls", d.sync),
         patch.object(tr, "refresh_scores", d.refresh),
@@ -342,3 +344,16 @@ def test_threshold_change_clears_every_cached_story(db, client_as):
     ts._cache[("NVDA", None, False)] = (0.0, MagicMock())
     client_as("owner").put("/owner-settings/trade-story-min-usd", json={"value": 50})
     assert ts._cache == {}
+
+
+def test_put_claims_across_a_split_stores_as_written_and_scores_adjusted(db, client_as):
+    """F1: the editor sends prices as written in the note; they are stored raw and scored adjusted."""
+    from src.yahoo_history import Split
+
+    db.splits = [Split(date(2026, 2, 20), 0.1)]  # 1-for-10 after the note: x10 on the bars' basis
+    r = client_as("owner").put("/trade-calls/m1/RKLB", json={"claims": [_claim(value=1.2, label="$1.20")]})
+    assert r.status_code == 200
+    insert = next(p for s, p in db.conn.stmts if "INSERT INTO trade_calls" in s)
+    assert insert["value"] == 1.2  # stored as written
+    upsert = next(p for s, p in db.conn.stmts if "INSERT INTO call_scores" in s)
+    assert upsert["verdict"] == "right"  # $12 adjusted is reached; raw $1.20 would read "already above"

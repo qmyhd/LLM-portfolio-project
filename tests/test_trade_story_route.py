@@ -364,3 +364,23 @@ def test_marked_note_with_no_owner_rows_shows_no_claims(db, client_as):
     notes = {n["id"]: n for n in _story(client_as)["notes"]}
     assert notes["n1"]["claims"] == []
     assert sorted(c["id"] for c in notes["n3"]["claims"]) == [5]  # the other notes are untouched
+
+
+def test_pre_split_note_levels_are_sent_adjusted_with_split_factor(db, client_as):
+    """F1: a note posted before a 1-for-10 reverse split reads its levels on the bars' basis."""
+    db.splits = [{"ex_date": date(2026, 2, 20), "ratio": 0.1}]
+    notes = {n["id"]: n for n in _story(client_as)["notes"]}
+    n1, n3 = notes["n1"], notes["n3"]
+    assert n1["splitFactor"] == pytest.approx(10.0)
+    target = next(c for c in n1["claims"] if c["kind"] == "target")
+    assert target["value"] == pytest.approx(120.0)  # $12 as written
+    assert "$120.00" in target["line"]
+    support = next(c for c in n3["claims"] if c["kind"] == "support")
+    assert support["low"] == pytest.approx(105.0)
+    assert n1["refClose"] == pytest.approx(111.0)  # same basis as the levels
+
+
+def test_note_without_split_has_factor_one(db, client_as):
+    n1 = {n["id"]: n for n in _story(client_as)["notes"]}["n1"]
+    assert n1["splitFactor"] == 1.0
+    assert next(c for c in n1["claims"] if c["kind"] == "target")["value"] == 12.0

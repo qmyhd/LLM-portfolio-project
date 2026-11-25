@@ -972,7 +972,10 @@ NUMERIC_OK: dict[str, str] = {
 # or `dir` on any other guest route must still be flagged.
 ROUTE_NUMERIC_OK: dict[str, frozenset[str]] = {
     "GET /stocks/{ticker}/story": frozenset(
-        {"c", "h", "l", "value", "dir", "buyPrice", "refClose", "ret", "lotReturn", "rangePosition", "unpricedCount"}
+        {
+            "c", "h", "l", "value", "dir", "buyPrice", "refClose", "splitFactor", "ret", "lotReturn",
+            "rangePosition", "unpricedCount",
+        }
     ),
 }
 

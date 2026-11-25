@@ -225,7 +225,7 @@ PUBLIC: dict[str, frozenset[str]] = {
     "StoryBar": _fs("c", "h", "l"),
     "StoryCheckpoint": _fs("ret", "close"),
     "StoryClaim": _fs("id", "dir", "low", "high", "value"),
-    "StoryNote": _fs("refClose"),
+    "StoryNote": _fs("refClose", "splitFactor"),
     "StoryLot": _fs("buyPrice"),
     "StoryTrade": _fs("price", "lotReturn", "rangePosition"),
     "TradeStory": _fs("unpricedCount"),
