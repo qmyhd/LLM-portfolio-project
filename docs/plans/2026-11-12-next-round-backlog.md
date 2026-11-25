@@ -16,7 +16,7 @@ building, in review, live.
 | D. Layout and performance | not started | 11/12 | |
 | E. Housekeeping | not started | 11/12 | |
 | F. Research attribution | not started | 11/12 | The parse is done, so this is unblocked |
-| G. Trade story charts | not started | 11/12 | New on 11/12; needs its own design |
+| G. Trade story charts | built, awaiting rollout | 11/25 | Built and final-reviewed on `feat/trade-stories` in both repos (spec `docs/superpowers/specs/2026-11-19-trade-stories-design.md`, plan `docs/superpowers/plans/2026-11-20-trade-stories.md`); awaiting Qais's push, merge and the plan's Rollout steps. Ledger: `.superpowers/sdd/2026-11-20-trade-stories/progress.md` |
 
 Order agreed 11/12: A → B → C → D → G, with E and F slotted in between.
 
@@ -188,6 +188,19 @@ Open points for the design:
 - Which time frames?
 - What the %-only roles see: price levels yes; share counts and $ no.
 - Depends on C1 (ideas linked to tickers correctly) and B1 (correct prices).
+
+**Built 11/20–11/25, awaiting rollout.** Data bugs found and fixed on `feat/trade-stories` along the way:
+- **Databento date shift:** `ohlcv_daily` dates were one day early (migration 081 shifts the stored bars; the
+  collector is fixed).
+- **The 3/27–5/12 price gap:** Databento missed those sessions; Yahoo now gap-fills missing dates (Databento stays
+  canonical, `ON CONFLICT DO NOTHING`), nightly over the last 10 days, plus a price-health check. Crypto symbols are
+  kept out of the Yahoo fill.
+- **Post time vs import time (Task 7):** feed, sentiment and analysis timed messages by `discord_messages.created_at`
+  (the import time); they now read `"timestamp"::timestamptz` (the Discord post time).
+- **PARTIALLY_FILLED orders:** the status filter missed them; stories count `PARTIALLY_FILLED` with
+  `EXECUTED`/`FILLED`/`PARTIAL`, case-insensitively.
+- **Cost-weighted lot return:** a sell's return across several buy lots is weighted by each lot's cost, not a plain
+  average of the lots' returns.
 
 ## Standing rules
 

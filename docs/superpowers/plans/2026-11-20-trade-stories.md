@@ -642,14 +642,44 @@ export function refPhrase(isOwner: boolean): string        // "the last close be
 
 The live-database steps are in order and each one writes. Every script runs `--dry-run` first, and the counts are shown before `--apply`.
 
+**Before the deploy (read-only checks):**
+- Every `discord_messages."timestamp"` must cast to `timestamptz`. Task 7 reads it with `::timestamptz` in the
+  stock profile and ideas, sentiment, chat, people, profiles, the orchestrator, the orders view and the story, so one
+  bad row turns those routes into 500s for everyone. Expected: `0`.
+  ```sql
+  SELECT count(*) FROM discord_messages
+  WHERE "timestamp" IS NOT NULL AND "timestamp" !~ '^\d{4}-\d{2}-\d{2}T';
+  ```
+  If it is not 0, list the rows (`SELECT message_id, "timestamp" ... LIMIT 20`) and fix them before deploying.
+
 0. **Deploy the backend code and apply 081 in the same window, before the next 01:00 nightly.**
    - Otherwise the old collector writes shifted rows on top of the corrected ones.
    - Order: disable `nightly-pipeline.timer`, deploy the backend, apply 081 and 082, run steps 2–5, then re-enable the timer.
    - The frontend can deploy any time after this.
-1. Apply migrations 081 and 082 with `python scripts/deploy_database.py`. **Check afterwards:** `SELECT extract(isodow FROM date), count(*) FROM ohlcv_daily GROUP BY 1` shows only 1–5. A single RKLB fill check: `2025-08-20` close sits inside that day's high–low.
-2. Run `backfill_yahoo_ohlcv.py --all-traded --start 2020-12-01`: dry run, then `--apply`.
+1. Apply migrations 081 and 082 with `python scripts/deploy_database.py`. **Check afterwards:** `SELECT extract(isodow FROM date), count(*) FROM ohlcv_daily GROUP BY 1` shows only 1–5. A single RKLB fill check: `2025-08-20` close sits inside that day's high–low. 082 also created `trade_call_overrides`: `SELECT count(*) FROM trade_call_overrides` returns 0 (`validate_pre_push.py` lists it with the other key tables).
+2. Run `backfill_yahoo_ohlcv.py --all-traded --start 2020-12-01`: dry run, then `--apply`. **Before `--apply`,** read the dry run's symbol list for crypto names (SOL, BTC, ETH, LINK, DOT, DOGE...). The script drops the shared `_CRYPTO_SYMBOLS` set, so none should appear; one that does is a symbol that set is missing, and must not be applied (Yahoo would store an unrelated equity's bars under it). This full-history run is manual; the nightly only runs `--recent-days 10`.
 3. Run `check_price_health.py --days 2000`. Review the missing days and unexplained moves together before going on.
 4. Run `recover_order_prices.py`: dry run, then `--apply`. Report how many of the 266 recovered.
-5. Run `refresh_trade_stories.py`.
+5. Run `refresh_trade_stories.py` as a dry run first (the default: `sync_parser_calls(apply=False)` and `refresh_scores(apply=False)`), check the call and verdict counts, then `refresh_trade_stories.py --apply`. The nightly passes `--apply`.
+   Then a real-database dry run of `refresh_scores` alone (nothing written), which should now find every call scored
+   at the current prices version: `python -c "from src.trade_story.scoring import refresh_scores; print(refresh_scores())"`.
+   Expected: `stale` is 0, `calls` matches the sync count. (Before the first `--apply` the call sync has inserted
+   nothing, so the dry run in this step reports the parser rows to insert, not scores.)
 6. Real-data check: open the RKLB story (the owner's trade 2 of 6) and compare it with the mockup verdicts; then open GDXD and SMST to confirm the split handling.
 7. Deploy the backend and frontend through the usual push and merge, which Qais does.
+8. **Real-page checks the tasks could not do** (tests and the fixture covered the logic, not a live browser):
+   - The story page's TopBar and back link, and Schibsted Grotesk loading (no fallback font flash, no monospace digits).
+   - Live saves as owner: a trade review, a claim edit and revert, and the threshold in Settings (Trade stories section).
+   - The guest view, signed in as `guest`: no `$`, no share counts, no raw order ids in the URL; links from Recent Trades
+     and the orders page open the right trade.
+   - The orders page's story links, the note and trade marker clicks on the story chart, and the stock chart with
+     "Show my levels" on (including the hint when the latest note is outside the chart period).
+9. **Optional, if the timing routes are slow** after the `::timestamptz` switch (feed, sentiment):
+   an expression index on `(("timestamp")::timestamptz)`. Postgres rejects a plain `text::timestamptz` in an index
+   (the cast is not IMMUTABLE: it depends on the session's DateStyle and TimeZone), so wrap it in an IMMUTABLE SQL
+   function for the ISO strings the column holds, and query through the same function:
+   ```sql
+   CREATE FUNCTION discord_ts(t text) RETURNS timestamptz LANGUAGE sql IMMUTABLE AS $$ SELECT t::timestamptz $$;
+   CREATE INDEX CONCURRENTLY idx_discord_messages_ts ON discord_messages (discord_ts("timestamp"));
+   ```
+   Check `EXPLAIN ANALYZE` on the feed query before and after; skip it if the routes are fast enough.
