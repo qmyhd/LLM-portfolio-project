@@ -277,7 +277,7 @@ def main():
     try:
         results["yahoo_gapfill"] = run_script(
             "scripts/backfill_yahoo_ohlcv.py",
-            args=["--all-traded", "--only-missing-since", "10", "--apply"],
+            args=["--all-traded", "--recent-days", "10", "--apply"],
             timeout=300,
         )
     except Exception as e:

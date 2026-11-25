@@ -58,7 +58,7 @@ def test_new_steps_run_in_order_and_are_non_critical(pipeline, monkeypatch):
     )
     by = {c[0].split("/")[-1]: c for c in calls}
     y = by["backfill_yahoo_ohlcv.py"]
-    assert (y[1], y[2]) == (["--all-traded", "--only-missing-since", "10", "--apply"], 300)
+    assert (y[1], y[2]) == (["--all-traded", "--recent-days", "10", "--apply"], 300)
     assert (by["check_price_health.py"][1], by["check_price_health.py"][2]) == (["--days", "10"], 120)
     assert (by["recover_order_prices.py"][1], by["recover_order_prices.py"][2]) == (["--apply"], 120)
     assert by["refresh_trade_stories.py"][2] == 300

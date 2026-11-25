@@ -11,6 +11,7 @@ from datetime import date, datetime
 from zoneinfo import ZoneInfo
 
 from src.db import execute_sql
+from src.market_data_service import _CRYPTO_SYMBOLS
 from src.yahoo_history import Split
 
 ET = ZoneInfo("America/New_York")
@@ -60,6 +61,10 @@ def load_splits(symbol: str) -> list[Split]:
 
 
 def load_bars(symbol: str) -> list[Bar]:
+    """Split-adjusted daily bars. Crypto symbols get none: `ohlcv_daily` holds equity bars,
+    and Yahoo maps SOL, BTC, LINK... to unrelated stocks, so a crypto story shows "no price data"."""
+    if symbol.upper() in _CRYPTO_SYMBOLS:
+        return []
     rows = execute_sql(
         "SELECT date, high, low, close FROM ohlcv_daily "
         "WHERE symbol = :symbol AND close IS NOT NULL ORDER BY date ASC",

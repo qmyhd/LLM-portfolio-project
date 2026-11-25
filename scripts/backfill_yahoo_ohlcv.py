@@ -5,9 +5,16 @@ Databento stays canonical: rows insert with ON CONFLICT (symbol, date) DO
 NOTHING, so Yahoo only fills dates with no row. Splits are upserted into
 stock_splits for every symbol touched.
 
+Crypto symbols are never touched: Yahoo maps SOL, BTC, LINK... to unrelated equities.
+
 Usage:
     python scripts/backfill_yahoo_ohlcv.py --symbols RKLB,SPY            # dry run
-    python scripts/backfill_yahoo_ohlcv.py --all-traded --apply
+    python scripts/backfill_yahoo_ohlcv.py --all-traded --apply          # full history (manual)
+    python scripts/backfill_yahoo_ohlcv.py --all-traded --recent-days 10 --apply   # nightly
+
+--recent-days N fills only the trading days (SPY's calendar) missing in the last N
+days, per symbol, including holes before a recent last bar. A symbol Yahoo returns
+nothing for is logged and skipped; it never fails the run.
 """
 
 import argparse
@@ -23,6 +30,7 @@ import _script_env
 from sqlalchemy import text
 
 from src.db import execute_sql, transaction
+from src.market_data_service import _CRYPTO_SYMBOLS
 from src.yahoo_history import fetch_raw_daily_bars, fetch_splits, last_completed_session_date
 
 log = logging.getLogger("backfill_yahoo_ohlcv")
@@ -34,7 +42,7 @@ def traded_symbols() -> list[str]:
         "AND symbol IS NOT NULL",
         fetch_results=True,
     )
-    syms = {r._mapping["symbol"] for r in rows or []}
+    syms = {r._mapping["symbol"] for r in rows or []} - _CRYPTO_SYMBOLS
     syms.add("SPY")
     return sorted(syms)
 
@@ -113,14 +121,43 @@ def bar_rows(symbol: str, bars) -> list[dict]:
     return rows
 
 
+def trading_calendar(start: date, end: date) -> list[date]:
+    """SPY's sessions in [start, end]: what Yahoo returns now, plus what is stored."""
+    yahoo = fetch_raw_daily_bars("SPY", start, end)
+    days = set(yahoo["date"]) if not yahoo.empty else set()
+    days |= {d for d in existing_dates("SPY", start) if d <= end}
+    return sorted(days)
+
+
+def recent_gaps(symbol: str, calendar: list[date], start: date) -> list[date]:
+    """Calendar days on or after `start` with no stored bar for `symbol`."""
+    have = existing_dates(symbol, start)
+    return [d for d in calendar if d >= start and d not in have]
+
+
+def process_recent(symbol: str, calendar: list[date], start: date, end: date, apply: bool) -> dict:
+    """Nightly mode: fetch only from the first missing day in the window, never full history."""
+    missing = recent_gaps(symbol, calendar, start)
+    if not missing:
+        return {"symbol": symbol, "skipped": "complete", "to_insert": 0}
+    r = process(symbol, missing[0], end, apply, None)
+    if r.get("yahoo_bars") == 0:
+        log.info("%s: Yahoo returned no bars for %s..%s; skipped", symbol, missing[0], end)
+        r["skipped"] = "no yahoo data"
+    r["missing"] = len(missing)
+    return r
+
+
 def process(symbol: str, start: date, end: date, apply: bool, only_missing_since: int | None) -> dict:
     if only_missing_since is not None:
         last = last_bar(symbol)
         if last and last >= date.today() - timedelta(days=only_missing_since):
             return {"symbol": symbol, "skipped": "recent", "to_insert": 0, "splits": []}
     bars = fetch_raw_daily_bars(symbol, start, end)
+    if bars.empty:
+        return {"symbol": symbol, "yahoo_bars": 0, "to_insert": 0, "splits": [], "splits_to_write": 0}
     have = existing_dates(symbol, start)
-    new = bars[~bars["date"].isin(have)] if not bars.empty else bars
+    new = bars[~bars["date"].isin(have)]
     splits = fetch_splits(symbol)
     known = stored_splits(symbol)
     new_splits = [s for s in splits if known is None or s.ex_date not in known]
@@ -153,8 +190,11 @@ def main() -> int:
     g.add_argument("--symbols", help="Comma-separated symbols")
     g.add_argument("--all-traded", action="store_true")
     ap.add_argument("--start", default="2020-12-01")
-    ap.add_argument("--only-missing-since", type=int, metavar="DAYS",
-                    help="Skip symbols whose last bar is within DAYS days")
+    mode = ap.add_mutually_exclusive_group()
+    mode.add_argument("--only-missing-since", type=int, metavar="DAYS",
+                      help="Skip symbols whose last bar is within DAYS days (full-history refetch)")
+    mode.add_argument("--recent-days", type=int, metavar="DAYS",
+                      help="Fill only trading days missing in the last DAYS days (nightly)")
     ap.add_argument("--apply", action="store_true", help="Write (default is dry run)")
     ap.add_argument("--dry-run", action="store_true", help="Default; accepted for clarity")
     args = ap.parse_args()
@@ -170,12 +210,23 @@ def main() -> int:
         if args.symbols
         else traded_symbols()
     )
+    crypto = [s for s in symbols if s in _CRYPTO_SYMBOLS]
+    if crypto:
+        log.warning("skipping crypto symbols (Yahoo maps them to other assets): %s", ", ".join(crypto))
+        symbols = [s for s in symbols if s not in _CRYPTO_SYMBOLS]
+    calendar = None
+    if args.recent_days is not None:
+        start = end - timedelta(days=args.recent_days)
+        calendar = trading_calendar(start, end)
     mode = "APPLY" if args.apply else "DRY RUN"
     print(f"{mode}: {len(symbols)} symbols, {start}..{end}")
     failed = []
     for sym in symbols:
         try:
-            r = process(sym, start, end, args.apply, args.only_missing_since)
+            if calendar is not None:
+                r = process_recent(sym, calendar, start, end, args.apply)
+            else:
+                r = process(sym, start, end, args.apply, args.only_missing_since)
         except Exception as e:  # noqa: BLE001 - keep going per symbol
             log.error("%s failed: %s", sym, e)
             failed.append(sym)

@@ -97,3 +97,14 @@ def test_fill_index_after_hours_same_day():
     ts = datetime(2026, 3, 11, 20, 30, tzinfo=ET).astimezone(ZoneInfo("UTC"))
     assert fill_index(bars, ts) == idx[date(2026, 3, 11)]
     assert fill_index(bars, datetime(2026, 3, 1, 12, 0, tzinfo=ET)) is None
+
+
+def test_load_bars_is_empty_for_crypto():
+    """F3: Yahoo maps crypto tickers to unrelated equities; the story shows "no price data"."""
+    from unittest.mock import patch as _patch
+
+    from src.trade_story import prices as _prices
+
+    with _patch.object(_prices, "execute_sql", side_effect=AssertionError("no SQL for crypto")):
+        assert _prices.load_bars("SOL") == []
+        assert _prices.load_bars("BTC") == []
