@@ -66,6 +66,7 @@ SENTINELS = (
     "SECRET-PLATFORM-MSG",
     "SECRET-META-HANDLE",
     "SECRET-IMESSAGE-TEXT",
+    "SECRET-ORDER",
 )
 
 NOW = datetime(2026, 11, 10, 15, 30, tzinfo=UTC)
@@ -256,6 +257,8 @@ def _value(name: str, expr: str, ctx: dict[str, Any]) -> Any:
         return 2
     if n in ACCOUNT_ID_NAMES:
         return f"ACC-SECRET-{row_no}"
+    if n == "brokerage_order_id" or (n == "id" and "brokerage_order_id" in e):
+        return f"SECRET-ORDER-{row_no}"  # a raw broker id: guests get `opaque_id` instead
     low_sql = ctx["sql"].lower()
     if "video_quotes" in low_sql:
         # The owner's private notes on a saved quote; the speaker's name is public (shown on the card).
@@ -268,6 +271,8 @@ def _value(name: str, expr: str, ctx: dict[str, Any]) -> Any:
         return TODAY - timedelta(days=3 - row_no)  # distinct, ordered session dates
     if "stock_splits" in low_sql and n == "ex_date":
         return TODAY - timedelta(days=400)  # long before the bars: no adjustment
+    if "from owner_settings" in low_sql and n == "value":
+        return 5.0  # the story's $ threshold: low enough that the fake fills reach the story
     if "trade_calls" in low_sql:
         # A call's levels are per-share prices (public); `value` would otherwise read as dollars.
         call_values = {"kind": "target", "dir": 1, "low": 140.5, "high": 160.5, "value": 150.25,

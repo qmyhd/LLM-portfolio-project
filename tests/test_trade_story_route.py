@@ -384,3 +384,22 @@ def test_note_without_split_has_factor_one(db, client_as):
     n1 = {n["id"]: n for n in _story(client_as)["notes"]}["n1"]
     assert n1["splitFactor"] == 1.0
     assert next(c for c in n1["claims"] if c["kind"] == "target")["value"] == 12.0
+
+
+@pytest.mark.parametrize("role", ["guest", "family"])
+def test_non_owner_story_ids_are_opaque_and_match_the_trades_route(db, client_as, role):
+    """F2: guests get the same opaque ids /trades and /orders give them, never broker ids."""
+    from app.privacy import opaque_id
+
+    s = _story(client_as, role)
+    buy, sell = s["trades"]
+    assert (buy["id"], sell["id"]) == (opaque_id("b1"), opaque_id("s1"))
+    assert sell["lots"][0]["buyOrderId"] == opaque_id("b1") == buy["id"]  # lot links still resolve
+    raw = r'"b1"', r'"s1"'
+    assert not any(r in str(s).replace("'", '"') for r in raw)
+
+
+def test_owner_story_ids_are_raw(db, client_as):
+    s = _story(client_as)
+    assert [t["id"] for t in s["trades"]] == ["b1", "s1"]
+    assert s["trades"][1]["lots"][0]["buyOrderId"] == "b1"

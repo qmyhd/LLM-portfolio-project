@@ -5,8 +5,8 @@ Everything the story chart needs for one symbol in one payload: split-adjusted
 daily bars, the owner's trades with FIFO lots and outcome strips, and the
 owner's own Discord notes with scored claims.
 
-Privacy: dollar sizes and share counts are removed with `redact` BEFORE the
-payload is cached. The cache is keyed (symbol, bucket, viewer.sees_money), so a
+Privacy: dollar sizes and share counts are removed with `redact`, and broker order
+ids are swapped for `opaque_id`, BEFORE the payload is cached. The cache is keyed (symbol, bucket, viewer.sees_money), so a
 guest can never be served a payload built for the owner.
 """
 
@@ -23,7 +23,7 @@ from fastapi import APIRouter, Path, Request
 from pydantic import BaseModel, Field
 
 from app.identity import Viewer
-from app.privacy import redact, viewer_of
+from app.privacy import opaque_id, redact, viewer_of
 from src.bucket import BucketQuery, validate_bucket
 from src.config import OWNER_DISCORD_AUTHOR, OWNER_DISCORD_AUTHOR_ID
 from src.db import execute_sql
@@ -387,7 +387,23 @@ def build_story(symbol: str, bucket: str | None, viewer: Viewer) -> TradeStory:
         unpricedCount=unpriced,
         minUsd=threshold,
     )
-    return redact(story, viewer)
+    story = redact(story, viewer)
+    return story if viewer.sees_money else _opaque_order_ids(story)
+
+
+def _opaque_order_ids(story: TradeStory) -> TradeStory:
+    """Broker order ids -> the `opaque_id` every other guest route hands out (/trades,
+    /orders), so a guest's links into the story resolve and no raw id leaves the API."""
+    trades = [
+        t.model_copy(
+            update={
+                "id": opaque_id(t.id),
+                "lots": [u.model_copy(update={"buyOrderId": opaque_id(u.buyOrderId)}) for u in t.lots],
+            }
+        )
+        for t in story.trades
+    ]
+    return story.model_copy(update={"trades": trades})
 
 
 # ---------------------------------------------------------------------------
