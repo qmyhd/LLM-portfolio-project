@@ -66,6 +66,7 @@ def main():
         "stock_splits",
         "order_price_recovery",
         "trade_calls",
+        "trade_call_overrides",
         "call_scores",
         "trade_reviews",
         "owner_settings",

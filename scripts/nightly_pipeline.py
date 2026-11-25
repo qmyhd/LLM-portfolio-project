@@ -336,6 +336,7 @@ def main():
     try:
         results["trade_stories"] = run_script(
             "scripts/refresh_trade_stories.py",
+            args=["--apply"],
             timeout=300,
         )
     except Exception as e:

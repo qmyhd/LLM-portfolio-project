@@ -61,7 +61,7 @@ def test_new_steps_run_in_order_and_are_non_critical(pipeline, monkeypatch):
     assert (y[1], y[2]) == (["--all-traded", "--recent-days", "10", "--apply"], 300)
     assert (by["check_price_health.py"][1], by["check_price_health.py"][2]) == (["--days", "10"], 120)
     assert (by["recover_order_prices.py"][1], by["recover_order_prices.py"][2]) == (["--apply"], 120)
-    assert by["refresh_trade_stories.py"][2] == 300
+    assert (by["refresh_trade_stories.py"][1], by["refresh_trade_stories.py"][2]) == (["--apply"], 300)
     # price_health returned False, yet the run's exit status is unaffected
     assert code == 0
 
@@ -104,12 +104,26 @@ def test_refresh_trade_stories_runs_calls_then_scores(monkeypatch, capsys):
     monkeypatch.setattr(scoring, "refresh_scores", lambda **k: order.append(("scores", k)) or {"m": 2})
     sys.modules.pop("refresh_trade_stories", None)
     mod = importlib.import_module("refresh_trade_stories")
-    assert mod.main() == 0
+    assert mod.main(["--apply"]) == 0
     assert order == [("calls", {"apply": True}), ("scores", {"apply": True})]
-    assert json.loads(capsys.readouterr().out) == {"calls": {"n": 1}, "scores": {"m": 2}}
+    assert json.loads(capsys.readouterr().out) == {"applied": True, "calls": {"n": 1}, "scores": {"m": 2}}
+
+    order.clear()  # the default is a dry run: both run with apply=False
+    assert mod.main([]) == 0
+    assert order == [("calls", {"apply": False}), ("scores", {"apply": False})]
+    assert json.loads(capsys.readouterr().out)["applied"] is False
+    assert mod.main(["--dry-run"]) == 0 and order[-1] == ("scores", {"apply": False})
+    capsys.readouterr()
+    with pytest.raises(SystemExit):
+        mod.main(["--dry-run", "--apply"])
 
     def boom(**k):
         raise RuntimeError("x")
 
     monkeypatch.setattr(scoring, "refresh_scores", boom)
-    assert mod.main() == 1
+    assert mod.main(["--apply"]) == 1
+
+
+def test_validate_pre_push_checks_trade_call_overrides():
+    text = (ROOT / "scripts" / "validate_pre_push.py").read_text(encoding="utf-8")
+    assert '"trade_call_overrides",' in text
