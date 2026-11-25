@@ -5,7 +5,10 @@ posted); they are moved to the bars' adjusted basis with `level_factor` before s
 
 Verdicts: right / wrong / neutral (nothing to judge, or informational) /
 unscoreable (no reference bar) / pending (the window has not played out yet).
-Window lengths are bars in the symbol's own bar list.
+Window lengths are bars in the symbol's own bar list. A window stops at a price gap
+(two bars more than MAX_REF_GAP_DAYS apart, the `gaps()` rule): an outcome found before
+the gap stands; with none, the call is pending ("Price gap after ..."), never judged
+across the hole.
 """
 
 from __future__ import annotations
@@ -21,6 +24,7 @@ from sqlalchemy import text
 from src.db import execute_sql, transaction
 from src.trade_story.calls import CallDraft
 from src.trade_story.prices import (
+    MAX_REF_GAP_DAYS,
     Bar,
     adjust_factor,
     et_parts,
@@ -67,8 +71,27 @@ def _iso(d: date | None) -> str | None:
     return d.isoformat() if d else None
 
 
+def _gap_at(bars: list[Bar], i: int, n: int) -> int | None:
+    """First bar in the n-bar window after i that sits across a price gap from the one before."""
+    for j in range(i + 1, min(i + n, len(bars) - 1) + 1):
+        if (bars[j].d - bars[j - 1].d).days > MAX_REF_GAP_DAYS:
+            return j
+    return None
+
+
 def _window(bars: list[Bar], i: int, n: int) -> range:
-    return range(i + 1, min(i + n, len(bars) - 1) + 1)
+    """The n bars after i, cut short before a price gap."""
+    g = _gap_at(bars, i, n)
+    end = min(i + n, len(bars) - 1) if g is None else g - 1
+    return range(i + 1, end + 1)
+
+
+def _gap_pending(bars: list[Bar], i: int, n: int, result: dict | None = None):
+    """('pending', line, result) when the window hits a price gap, else None."""
+    g = _gap_at(bars, i, n)
+    if g is None:
+        return None
+    return "pending", f"Price gap after {_d(bars[g - 1].d)} before this played out", result or {}
 
 
 def _complete(bars: list[Bar], i: int, n: int) -> bool:
@@ -114,6 +137,8 @@ def _target(call, bars, i, ref, post_day):
             verb = "Fell to" if down else "Reached"
             line = f"{verb} {_money(v)} on {_d(bars[j].d)}, {_days(n)} later ({_pct(v / ref - 1)})"
             return "right", line, {"hitDate": _iso(bars[j].d), "days": n}
+    if gap := _gap_pending(bars, i, TARGET_BARS):
+        return gap
     if not _complete(bars, i, TARGET_BARS):
         return "pending", f"Has not {'fallen to' if down else 'reached'} {_money(v)} yet", {}
     return "wrong", f"Did not {'fall to' if down else 'reach'} {_money(v)} within 6 months", {}
@@ -136,6 +161,8 @@ def _zone(call, bars, i, ref, post_day):
     if touch is None:
         lj = _lowest(bars, i, ZONE_BARS)
         low_info = {} if lj is None else {"lowest": bars[lj].l, "lowestDate": _iso(bars[lj].d)}
+        if gap := _gap_pending(bars, i, ZONE_BARS, low_info):
+            return gap
         if not _complete(bars, i, ZONE_BARS):
             return "pending", f"Has not traded down to {_money(hi)} yet", low_info
         return (
@@ -176,6 +203,8 @@ def _support(call, bars, i, ref, post_day):
     lj = _lowest(bars, i, LEVEL_BARS)
     lowest = bars[lj].l if lj is not None else None
     result = {"lowest": lowest}
+    if gap := _gap_pending(bars, i, LEVEL_BARS, result):
+        return gap
     if not _complete(bars, i, LEVEL_BARS):
         return "pending", f"Holding {_money(lo)} so far", result
     dip = f" (dipped to {_money(lowest)} intraday)" if lowest is not None and lowest < lo else ""
@@ -191,6 +220,8 @@ def _resistance(call, bars, i, ref, post_day):
                 f"Closed above {_money(hi)} on {_d(bars[j].d)} ({_money(bars[j].c)})",
                 {"breakDate": _iso(bars[j].d), "breakClose": bars[j].c},
             )
+    if gap := _gap_pending(bars, i, LEVEL_BARS):
+        return gap
     if not _complete(bars, i, LEVEL_BARS):
         return "pending", f"Staying below {_money(hi)} so far", {}
     return "right", f"Held below {_money(hi)} on every close for 3 months", {}
@@ -206,6 +237,8 @@ def _stop(call, bars, i, ref, post_day):
                 f"A day's low reached the {_money(v)} stop on {_d(bars[j].d)}, {_days(n)} later",
                 {"touchDate": _iso(bars[j].d), "days": n},
             )
+    if gap := _gap_pending(bars, i, LEVEL_BARS):
+        return gap
     return "neutral", f"No day's low reached the {_money(v)} stop within 3 months", {}
 
 

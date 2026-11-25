@@ -229,3 +229,48 @@ def test_refresh_scores_passes_splits():
          patch.object(scoring, "transaction", tx):
         out = refresh_scores("GDXD")
     assert out["verdicts"] == {"right": 1}
+
+
+# --- price gaps inside scoring windows (final review F5) --------------------------------
+def _with_gap(before, after, gap_days=40):
+    """Bars from Jan 6, 2025, then a `gap_days` hole, then more bars."""
+    a = _series(date(2025, 1, 6), before)
+    b = _series(a[-1].d + timedelta(days=gap_days), after)
+    return a + b
+
+
+GAP_LINE_START = "Price gap after "
+
+
+@pytest.mark.parametrize(
+    "call",
+    [
+        _call("target", value=150),
+        _call("zone", low=80, high=85),
+        _call("support", low=90),
+        _call("resistance", high=120),
+        _call("stop", value=50),
+    ],
+    ids=lambda c: c.kind,
+)
+def test_window_crossing_a_gap_before_the_outcome_is_pending(call):
+    bars = _with_gap([100, 101, 102, 101, 100], [100] * 130)
+    s = score_call(call, bars, POST)
+    assert s.verdict == "pending", s.line
+    assert s.line.startswith(GAP_LINE_START) and "Jan 10, 2025" in s.line
+
+
+def test_event_before_the_gap_is_kept():
+    bars = _with_gap([100, 101, 103, 101], [100] * 130)
+    assert score_call(_call("target", value=102.8), bars, POST).verdict == "right"
+    assert score_call(_call("support", low=101.5), bars, POST).verdict == "wrong"
+    assert score_call(_call("resistance", high=102), bars, POST).verdict == "wrong"
+    stop = score_call(_call("stop", value=100.6), bars, POST)
+    assert stop.verdict == "neutral" and stop.result["touchDate"] == "2025-01-07"
+
+
+def test_event_after_the_gap_is_not_counted():
+    # the target is only reached after a six-week hole: not "Reached ... 50 days later"
+    bars = _with_gap([100, 101, 102], [140, 151] + [150] * 130)
+    s = score_call(_call("target", value=150), bars, POST)
+    assert s.verdict == "pending" and s.line.startswith(GAP_LINE_START)
