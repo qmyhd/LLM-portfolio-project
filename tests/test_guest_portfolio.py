@@ -187,7 +187,7 @@ OWNER_PORTFOLIO_BEFORE = {'positions': [{'accountId': 'ACC-SECRET-1,ACC-SECRET-2
                           'symbol': 'BTC',
                           'yfinancePrice': 60000.0}],
            'priceSourceBreakdown': {'databento': 4, 'snaptrade': 1},
-           'totalCostComputed': 38077.72,
+           'totalCostComputed': 38077.77,
            'totalEquityComputed': 45371.22},
  'summary': {'assetBreakdown': {'crypto': 29500.0, 'equity': 15015.67, 'etf': 855.55},
              'buyingPower': 2500.0,
@@ -200,10 +200,10 @@ OWNER_PORTFOLIO_BEFORE = {'positions': [{'accountId': 'ACC-SECRET-1,ACC-SECRET-2
              'lastSync': '2026-03-01T18:00:00+00:00',
              'positionsCount': 4,
              'source': 'snaptrade',
-             'totalCost': 38077.72,
+             'totalCost': 38077.77,
              'totalEquity': 45371.22,
              'totalValue': 47871.22,
-             'unrealizedPL': 7293.5,
+             'unrealizedPL': 7293.45,
              'unrealizedPLPercent': 19.15}}
 
 OWNER_MOVERS_BEFORE = {'source': 'intraday',

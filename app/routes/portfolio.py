@@ -330,6 +330,9 @@ def get_portfolio(
         # Recon tracking
         recon_positions: list[ReconPositionMeta] = []
         source_counts: dict[str, int] = defaultdict(int)
+        # Unrounded cost basis per (symbol, assetType): averageBuyPrice is rounded to cents,
+        # which zeroes a sub-cent cost (SHIB, PEPE) and drifts the totals.
+        raw_cost: dict[tuple[str, str | None], float] = defaultdict(float)
 
         if not viewer.sees_money:
             position_rows = _canonical_row_order(position_rows)
@@ -427,6 +430,7 @@ def get_portfolio(
 
             total_value += market_value
             total_cost += cost_basis
+            raw_cost[(symbol, row_dict.get("asset_type", "equity"))] += cost_basis
             total_day_change += day_change or 0.0
 
             if recon:
@@ -459,7 +463,7 @@ def get_portfolio(
                 total_eq = sum(p.equity for p in group)
                 total_pnl = sum(p.openPnl for p in group)
                 total_dc = sum(p.dayChange or 0 for p in group)
-                total_cost_basis = sum(p.quantity * p.averageBuyPrice for p in group)
+                total_cost_basis = raw_cost[(_sym, _at)]
                 w_avg_cost = (total_cost_basis / total_qty) if total_qty > 0 else 0
                 pnl_pct = (total_pnl / total_cost_basis * 100) if total_cost_basis > 0 else 0
                 first = group[0]
@@ -497,7 +501,7 @@ def get_portfolio(
 
         # Recompute totals from merged positions
         total_value = sum(p.equity for p in positions)
-        total_cost = sum(p.quantity * p.averageBuyPrice for p in positions)
+        total_cost = sum(raw_cost[(p.symbol, p.assetType)] for p in positions)
         total_day_change = sum(p.dayChange or 0 for p in positions)
 
         # total_value here is equity-only (sum of positions market values)
@@ -514,7 +518,7 @@ def get_portfolio(
             if at.lower() in ("crypto", "cryptocurrency"):
                 crypto_value += pos.equity
                 crypto_pnl += pos.openPnl
-                crypto_cost += pos.quantity * pos.averageBuyPrice
+                crypto_cost += raw_cost[(pos.symbol, pos.assetType)]
 
         # Compute portfolio diversity for each position
         if total_equity > 0:
