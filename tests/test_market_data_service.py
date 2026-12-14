@@ -191,6 +191,22 @@ class TestGetReturnMetrics:
             result = get_return_metrics("AAPL")
         assert result is None
 
+    def test_a_miss_is_remembered_so_portfolio_loads_do_not_refetch(self):
+        """GET /portfolio asks for every holding's metrics in turn. A ticker yfinance has no
+        history for (or a fetch that fails after its retries) used to be asked again on every
+        page load, a network call (and up to 3 s of retry sleeps) per such ticker per load."""
+        from src.market_data_service import get_return_metrics
+
+        with patch("src.market_data_service._fetch_return_metrics", return_value=None) as none_fetch:
+            assert get_return_metrics("DELISTED") is None
+            assert get_return_metrics("DELISTED") is None
+        assert none_fetch.call_count == 1
+
+        with patch("src.market_data_service._fetch_return_metrics", side_effect=Exception("err")) as bad:
+            assert get_return_metrics("FLAKY") is None
+            assert get_return_metrics("FLAKY") is None
+        assert bad.call_count == 1
+
 
 # ---------------------------------------------------------------------------
 # search_symbols

@@ -30,8 +30,9 @@ _company_lock = threading.Lock()
 _quote_cache = TTLCache(maxsize=500, ttl=300)  # 5 min
 _quote_lock = threading.Lock()
 
-_returns_cache = TTLCache(maxsize=500, ttl=3_600)  # 1 h
+_returns_cache = TTLCache(maxsize=500, ttl=3_600)  # 1 h (misses too, as _MISS)
 _returns_lock = threading.Lock()
+_MISS = object()  # cached "no metrics for this symbol"
 
 _search_cache = TTLCache(maxsize=200, ttl=3_600)  # 1 h
 _search_lock = threading.Lock()
@@ -169,17 +170,19 @@ def get_return_metrics(symbol: str) -> Optional[dict]:
     with _returns_lock:
         cached = _returns_cache.get(symbol)
         if cached is not None:
-            return cached
+            return None if cached is _MISS else cached
 
+    # A miss (no history, or a failure after the retries) is cached too: GET /portfolio asks
+    # for every holding in turn, and an uncached miss cost a network call (plus retry sleeps)
+    # per such ticker on every page load.
     try:
         result = _fetch_return_metrics(symbol)
-        if result:
-            with _returns_lock:
-                _returns_cache[symbol] = result
-        return result
     except Exception as e:
         logger.warning("yfinance return metrics failed for %s: %s", symbol, e)
-        return None
+        result = None
+    with _returns_lock:
+        _returns_cache[symbol] = result or _MISS
+    return result or None
 
 
 @hardened_retry(max_retries=2, delay=1)
