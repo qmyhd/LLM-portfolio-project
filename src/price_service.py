@@ -220,14 +220,32 @@ def _prior_session_closes(symbols: list[str]) -> dict[str, float]:
     for row in rows or []:
         m = row._mapping if hasattr(row, "_mapping") else row
         bars.setdefault(m["symbol"], []).append((m["date"], m["close"]))
-    result: dict[str, float] = {}
+    found: dict[str, tuple] = {}
     for symbol, pair in bars.items():
         if len(pair) < 2:
             continue
         pair.sort(key=lambda t: t[0], reverse=True)
-        close = pair[1][1]
+        (latest_date, _), (prev_date, close) = pair[0], pair[1]
         if close is not None:
-            result[symbol] = float(close)
+            found[symbol] = (prev_date, latest_date, float(close))
+    if not found:
+        return {}
+
+    # A split between the two bars puts them on different share bases (a 10-for-1 reads
+    # as -90%): bring the previous close onto the latest bar's basis.
+    from src.trade_story.prices import load_splits_by_symbol
+
+    try:
+        splits = load_splits_by_symbol(list(found))
+    except Exception as e:
+        logger.warning(f"Could not load stock splits for previous closes: {e}")
+        splits = {}
+    result: dict[str, float] = {}
+    for symbol, (prev_date, latest_date, close) in found.items():
+        for s in splits.get(symbol, []):
+            if prev_date < s.ex_date <= latest_date:
+                close /= s.ratio
+        result[symbol] = close
     return result
 
 

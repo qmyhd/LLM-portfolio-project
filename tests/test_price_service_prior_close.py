@@ -8,7 +8,16 @@ latest close itself, and every day change priced from Databento read 0.00%.
 from datetime import date
 from unittest.mock import patch
 
+import pytest
+
 from src import price_service
+from src.yahoo_history import Split
+
+
+@pytest.fixture(autouse=True)
+def _no_splits():
+    with patch("src.trade_story.prices.load_splits_by_symbol", return_value={}) as m:
+        yield m
 
 
 def _rows(*triples):
@@ -87,3 +96,19 @@ def test_crypto_never_reaches_the_table():
         assert price_service.get_previous_closes_batch(["BTC"]) == {}
         assert price_service.get_previous_close("ETH") is None
     sql.assert_not_called()
+
+
+def test_previous_close_is_put_on_the_latest_bars_share_basis_across_a_split(_no_splits):
+    rows = _rows(
+        ("NVDA", date(2026, 6, 9), 110.0),  # first bar after a 10-for-1
+        ("NVDA", date(2026, 6, 8), 1000.0),
+        ("AAPL", date(2026, 6, 9), 200.0),
+        ("AAPL", date(2026, 6, 8), 190.0),
+    )
+    _no_splits.return_value = {
+        "NVDA": [Split(date(2024, 6, 10), 10.0), Split(date(2026, 6, 9), 10.0)],
+        "AAPL": [Split(date(2026, 6, 10), 4.0)],  # after the latest bar: not applied yet
+    }
+    with patch.object(price_service, "execute_sql", side_effect=_fake_sql(rows)):
+        prev = price_service.get_previous_closes_batch(["NVDA", "AAPL"])
+    assert prev == {"NVDA": 100.0, "AAPL": 190.0}
