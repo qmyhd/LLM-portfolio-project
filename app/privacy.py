@@ -232,6 +232,21 @@ PUBLIC: dict[str, frozenset[str]] = {
     "RecentTradesResponse": _fs("total"),
     "TradesResponse": _fs("total"),
     "WatchlistItem": _fs("price", "change", "changePercent", "volume"),
+    # GET /stocks/{t}/vitals: ratios, percentages and counts computed from market bars only
+    "Vitals": _fs("bars", "close", "pctFromHigh52w"),
+    "VTrend": _fs("strength", "ageBars"),
+    "VSma": _fs("n", "value", "pctAbove"),
+    "VAtr": _fs("value", "pct"),
+    "VStretch": _fs("atrMultiple"),
+    "VRange": _fs("avgPct", "todayPct", "ratio"),
+    "VVolume": _fs("relative", "today", "avg", "dollarToday", "dollarAvg", "buyPressure"),
+    "VPastYear": _fs("ret", "spyRet", "vsMarket"),
+    "VRs": _fs("rating", "score", "universe"),
+    "VGrade": _fs("count", "winRate"),
+    "VDotToday": _fs("level"),
+    "VPullbacks": _fs("horizonBars", "count", "pending", "winRate"),
+    "VStrike": _fs("barsAgo"),
+    "VEarnings": _fs("days"),
 }
 
 

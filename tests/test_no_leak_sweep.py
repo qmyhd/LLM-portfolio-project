@@ -717,6 +717,7 @@ NOT_EXERCISED: dict[str, str] = {
     "GET /stocks/{ticker}/management": "public executive list",
     "GET /stocks/{ticker}/news": "public company news",
     "GET /stocks/{ticker}/transcript": "public earnings transcripts",
+    "GET /stocks/{ticker}/vitals": "indicators computed from market bars only; no orders, positions or notes are read",
     "GET /watchlist": "market prices and volume for a fixed ticker list",
 }
 
@@ -980,6 +981,15 @@ ROUTE_NUMERIC_OK: dict[str, frozenset[str]] = {
         {
             "c", "h", "l", "value", "dir", "buyPrice", "refClose", "splitFactor", "ret", "lotReturn",
             "rangePosition", "unpricedCount",
+        }
+    ),
+    # indicators computed from market bars only (see app/routes/vitals.py)
+    "GET /stocks/{ticker}/vitals": frozenset(
+        {
+            "bars", "close", "pctFromHigh52w", "strength", "ageBars", "n", "value", "pctAbove", "pct",
+            "atrMultiple", "avgPct", "todayPct", "ratio", "relative", "today", "avg", "dollarToday",
+            "dollarAvg", "buyPressure", "ret", "spyRet", "vsMarket", "rating", "score", "universe",
+            "count", "level", "horizonBars", "pending", "barsAgo", "days",
         }
     ),
 }
