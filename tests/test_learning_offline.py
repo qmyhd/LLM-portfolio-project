@@ -1,0 +1,110 @@
+import csv
+import importlib.util
+import json
+import random
+from pathlib import Path
+
+from src.learning.offline import calls_report, load_sequences, markov_report, read_csv
+
+SCRIPT = Path(__file__).resolve().parents[1] / "scripts" / "learning_report.py"
+
+
+def _load_script():
+    spec = importlib.util.spec_from_file_location("learning_report", SCRIPT)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def _calls_csv(path: Path, n: int = 30):
+    rng = random.Random(3)
+    with open(path, "w", newline="", encoding="utf-8") as f:
+        w = csv.DictWriter(f, ["call_id", "symbol", "kind", "dir", "verdict", "posted_at", "result", "channel"])
+        w.writeheader()
+        for i in range(n):
+            r = rng.uniform(-0.1, 0.12)
+            cps = [{"label": "1 month", "ret": r, "date": "2025-05-01"}]
+            w.writerow(
+                {
+                    "call_id": i,
+                    "symbol": "NVDA",
+                    "kind": "direction",
+                    "dir": 1,
+                    "verdict": "right",
+                    "posted_at": "2025-04-01T14:00:00+00:00",
+                    "result": json.dumps({"checkpoints": cps}),
+                    "channel": "trading-picks" if i % 2 else "market-news",
+                }
+            )
+        w.writerow(
+            {
+                "call_id": 99,
+                "symbol": "NVDA",
+                "kind": "support",
+                "dir": "",
+                "verdict": "pending",
+                "posted_at": "2026-12-01",
+                "result": "{}",
+                "channel": "trading-picks",
+            }
+        )
+
+
+def _seq_csv(path: Path):
+    rng = random.Random(5)
+    states = ["bear", "neutral", "bull"]
+    with open(path, "w", newline="", encoding="utf-8") as f:
+        w = csv.writer(f)
+        w.writerow(["key", "step", "state"])
+        # Asymmetric: neutral rarely stays neutral, bull and bear never flip straight across.
+        P = [[0.7, 0.3, 0.0], [0.1, 0.5, 0.4], [0.0, 0.3, 0.7]]
+        for key in ("market", "NVDA"):
+            s = 1
+            for t in range(400):
+                w.writerow([key, t, states[s]])
+                r, acc = rng.random(), 0.0
+                for j, pj in enumerate(P[s]):
+                    acc += pj
+                    if r < acc:
+                        s = j
+                        break
+
+
+def test_calls_report_from_csv(tmp_path):
+    p = tmp_path / "calls.csv"
+    _calls_csv(p)
+    out = calls_report(read_csv(p), ["kind", "horizon"], min_n=20)
+    assert "direction / 1 month" in out
+    assert "support" in out and "pending 1" in out  # pending calls are listed, never hidden
+    assert "% of 30 (likely" in out
+    by_channel = calls_report(read_csv(p), ["channel"], min_n=20)
+    # 15 calls per channel is under min_n=20: listed, but no badge.
+    assert "market-news" in by_channel and "(too few to show)" in by_channel
+
+
+def test_markov_report_from_csv(tmp_path):
+    p = tmp_path / "seq.csv"
+    _seq_csv(p)
+    seqs = load_sequences(read_csv(p))
+    assert set(seqs) == {"market", "NVDA"} and len(seqs["NVDA"]) == 400
+    out = markov_report(seqs)
+    assert "Transition matrix" in out and "Long-run share" in out
+    assert "beats both baselines" in out
+
+
+def test_load_sequences_sorts_numeric_steps():
+    rows = [{"key": "a", "step": "10", "state": "x"}, {"key": "a", "step": "9", "state": "y"}]
+    assert load_sequences(rows) == {"a": ["y", "x"]}
+
+
+def test_script_cli(tmp_path, capsys):
+    mod = _load_script()
+    assert mod.main(["--print-export-sql"]) == 0
+    assert "SELECT" in capsys.readouterr().out
+    p = tmp_path / "calls.csv"
+    _calls_csv(p)
+    s = tmp_path / "seq.csv"
+    _seq_csv(s)
+    assert mod.main(["--calls", str(p), "--split", "2025-06-01", "--sequences", str(s)]) == 0
+    out = capsys.readouterr().out
+    assert "before 2025-06-01" in out and "Transition matrix" in out
