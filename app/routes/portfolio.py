@@ -881,7 +881,7 @@ def get_movers(
                 "openPnlPct": r2(open_pnl_pct),
                 # raw parts for merging a ticker held in several accounts (non-owners)
                 "_pnl": r2(equity - qty * avg_cost),
-                "_cost": qty * r2(avg_cost),
+                "_cost": qty * avg_cost,  # unrounded, as GET /portfolio merges it
             })
 
         # Weight of each ticker in ALL current positions, merged across accounts: the same
