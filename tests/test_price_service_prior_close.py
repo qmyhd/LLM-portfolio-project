@@ -1,0 +1,89 @@
+"""Previous close = the session before each symbol's latest bar, not "before today".
+
+`ohlcv_daily` only holds finished sessions (the nightly run loads yesterday's bar), so the
+latest bar is always dated before today. "The last close before today" was therefore the
+latest close itself, and every day change priced from Databento read 0.00%.
+"""
+
+from datetime import date
+from unittest.mock import patch
+
+from src import price_service
+
+
+def _rows(*triples):
+    """(symbol, date, close) rows as the two-newest-bars-per-symbol query returns them."""
+    return [{"symbol": s, "date": d, "close": c} for s, d, c in triples]
+
+
+class _Row(dict):
+    @property
+    def _mapping(self):
+        return self
+
+
+def _fake_sql(rows):
+    def _run(query, params=None, fetch_results=False):
+        return [_Row(r) for r in rows]
+
+    return _run
+
+
+def test_batch_previous_close_is_the_session_before_the_latest_bar():
+    rows = _rows(
+        ("AAPL", date(2026, 12, 11), 200.0),  # latest (Friday)
+        ("AAPL", date(2026, 12, 10), 190.0),  # the session before it
+        ("MSFT", date(2026, 12, 10), 400.0),  # MSFT's newest bar is a day older
+        ("MSFT", date(2026, 12, 9), 380.0),
+    )
+    with patch.object(price_service, "execute_sql", side_effect=_fake_sql(rows)):
+        prev = price_service.get_previous_closes_batch(["AAPL", "MSFT"])
+    assert prev == {"AAPL": 190.0, "MSFT": 380.0}
+
+
+def test_batch_previous_close_order_of_rows_does_not_matter():
+    rows = _rows(
+        ("AAPL", date(2026, 12, 10), 190.0),
+        ("AAPL", date(2026, 12, 11), 200.0),
+    )
+    with patch.object(price_service, "execute_sql", side_effect=_fake_sql(rows)):
+        assert price_service.get_previous_closes_batch(["AAPL"]) == {"AAPL": 190.0}
+
+
+def test_batch_previous_close_missing_with_a_single_bar_or_null_close():
+    rows = _rows(
+        ("NEW", date(2026, 12, 11), 10.0),  # IPO: one bar, no previous session
+        ("GAP", date(2026, 12, 11), 5.0),
+        ("GAP", date(2026, 12, 10), None),
+    )
+    with patch.object(price_service, "execute_sql", side_effect=_fake_sql(rows)):
+        assert price_service.get_previous_closes_batch(["NEW", "GAP"]) == {}
+
+
+def test_batch_previous_close_with_explicit_date_keeps_the_old_meaning():
+    seen = {}
+
+    def _run(query, params=None, fetch_results=False):
+        seen.update(params or {})
+        return [_Row({"symbol": "AAPL", "close": 150.0})]
+
+    with patch.object(price_service, "execute_sql", side_effect=_run):
+        prev = price_service.get_previous_closes_batch(["AAPL"], date(2026, 1, 20))
+    assert prev == {"AAPL": 150.0}
+    assert seen["before_date"] == date(2026, 1, 20)
+
+
+def test_single_previous_close_is_the_session_before_the_latest_bar():
+    rows = _rows(
+        ("NVDA", date(2026, 12, 11), 180.0),
+        ("NVDA", date(2026, 12, 10), 175.0),
+    )
+    with patch.object(price_service, "execute_sql", side_effect=_fake_sql(rows)):
+        assert price_service.get_previous_close("NVDA") == 175.0
+
+
+def test_crypto_never_reaches_the_table():
+    with patch.object(price_service, "execute_sql") as sql:
+        assert price_service.get_previous_closes_batch(["BTC"]) == {}
+        assert price_service.get_previous_close("ETH") is None
+    sql.assert_not_called()
