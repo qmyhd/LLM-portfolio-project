@@ -115,7 +115,7 @@ def get_order_metrics(ticker: str) -> dict[str, Any]:
         MIN(DATE(time_executed)) AS first_trade,
         MAX(DATE(time_executed)) AS last_trade
     FROM orders
-    WHERE symbol = :ticker AND status = 'executed'
+    WHERE symbol = :ticker AND UPPER(status) IN ('EXECUTED', 'FILLED', 'PARTIAL')
     """
     rows = execute_sql(query, params={"ticker": ticker}, fetch_results=True)
 

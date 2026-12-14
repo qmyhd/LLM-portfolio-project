@@ -41,7 +41,7 @@ def query_trade_data(
         FROM orders
         WHERE symbol = :symbol
         AND time_executed BETWEEN :start_date AND :end_date
-        AND status = 'executed'
+        AND UPPER(status) IN ('EXECUTED', 'FILLED', 'PARTIAL')
         AND (execution_price * total_quantity) >= :min_trade
         ORDER BY time_executed ASC
         """
