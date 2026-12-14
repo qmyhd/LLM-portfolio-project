@@ -53,13 +53,13 @@ def _load(days: int | None):
     for r in rows or []:
         m = r._mapping
         bars[m["symbol"]].append((m["date"], float(m["close"]) if m["close"] is not None else None))
-    try:
-        srows = execute_sql("SELECT symbol, ex_date FROM stock_splits", fetch_results=True)
-    except Exception:  # noqa: BLE001 - pre-082
-        srows = []
+    # A missing stock_splits table (pre-082) means no splits; any other failure is raised,
+    # not read as "no splits" (that flagged every split as an unexplained move).
+    from src.trade_story import prices
+
     splits = defaultdict(set)
-    for r in srows or []:
-        splits[r._mapping["symbol"]].add(r._mapping["ex_date"])
+    for symbol, rows in prices.load_splits_by_symbol(list(bars)).items():
+        splits[symbol].update(s.ex_date for s in rows)
     return bars, splits
 
 
