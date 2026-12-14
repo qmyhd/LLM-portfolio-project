@@ -98,6 +98,15 @@ def _stats_sql(seen):
                 "first_at": None, "last_at": None,
             }
             return [Row(d)]
+        if "AS posted_at" in q:  # /sentiment/summary reads the ideas themselves
+            from datetime import UTC, datetime, timedelta
+
+            when = datetime.now(UTC) - timedelta(days=1)
+            return [
+                Row(id=str(i), message_id=str(i), symbol="NVDA", direction=r["direction"],
+                    confidence=0.9, posted_at=when, author="me", author_id=None)
+                for i, r in enumerate(mine)
+            ]
         if "'TRADE_EXECUTION'" in q:
             return [Row(
                 exec=0, plan=sum("TRADE_PLAN" in r["labels"] for r in mine),

@@ -140,3 +140,33 @@ async def test_sentiment_metrics_structure(bullish_sentiment_input: AnalysisInpu
     assert "idea_count" in ideas_metrics
     assert "bullish_pct" in ideas_metrics
     assert "avg_confidence" in ideas_metrics
+
+
+def test_recency_decay_reads_the_orchestrator_date_format() -> None:
+    """The orchestrator passes str(datetime) ('YYYY-MM-DD HH:MM:SS.ffffff+00:00'); an old
+    bearish idea must weigh far less than a fresh bullish one."""
+    from datetime import datetime, timedelta, timezone
+
+    from src.analysis.sentiment import _parse_idea_date, _score_discord_ideas
+
+    now = datetime.now(timezone.utc)
+    fresh, old = str(now - timedelta(hours=1)), str(now - timedelta(days=28))
+    assert _parse_idea_date(fresh) is not None
+    ideas = [
+        IdeaData(direction="bullish", confidence=0.9, labels=[], idea_text="a", created_at=fresh, author="x"),
+        IdeaData(direction="bearish", confidence=0.9, labels=[], idea_text="b", created_at=old, author="x"),
+        IdeaData(direction="bearish", confidence=0.9, labels=[], idea_text="c", created_at=old, author="x"),
+    ]
+    signal, _, metrics = _score_discord_ideas(ideas)
+    assert signal == "bullish"
+    assert 0 < metrics["weighted_score"] < 0.5  # shrunk: one fresh idea is not full conviction
+
+
+@pytest.mark.anyio
+async def test_discord_sentiment_proxy_is_not_counted_twice(bullish_sentiment_input: AnalysisInput) -> None:
+    from src.analysis.sentiment import SOURCE_WEIGHTS
+
+    assert SOURCE_WEIGHTS["discord_sentiment"] == 0.0
+    assert sum(SOURCE_WEIGHTS.values()) == pytest.approx(1.0)
+    result = await run(bullish_sentiment_input)
+    assert "discord_sentiment" in result.metrics  # still reported for the panel

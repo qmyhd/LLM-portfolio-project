@@ -67,3 +67,41 @@ OWNER_SQL = {'ideas_context': ['SELECT message_id, content, author, timestamp, c
                  'dm."timestamp"::timestamptz DESC NULLS LAST LIMIT :limit',
                  'SELECT COUNT(*) as cnt FROM discord_parsed_ideas dpi WHERE '
                  '(UPPER(dpi.primary_symbol) = :symbol OR :symbol = ANY(dpi.symbols))']}
+
+# Sentiment routes since the 12/14 sentiment rework: market-sims is dropped everywhere, and the
+# summary reads the ideas themselves for the recency-weighted score (bots, commands, noise dropped).
+OWNER_SQL.update({'sentiment_feed': ['SELECT dm.message_id, dm.author, dm.channel, dm.channel_type, dm.content, '
+                    'dm.tickers_detected, dm.sentiment_score, dm."timestamp"::timestamptz AS '
+                    'created_at, dpi.id AS parsed_id, dpi.primary_symbol AS parsed_primary_symbol, '
+                    'dpi.symbols AS parsed_symbols, dpi.direction AS parsed_direction, dpi.action '
+                    'AS parsed_action, dpi.instrument AS parsed_instrument, dpi.confidence AS '
+                    'parsed_confidence, dpi.idea_text AS parsed_idea_text, dpi.labels AS '
+                    'parsed_labels, dpi.levels AS parsed_levels FROM discord_messages dm LEFT JOIN '
+                    'discord_parsed_ideas dpi ON dpi.message_id::text = dm.message_id AND '
+                    'dpi.is_noise IS NOT TRUE WHERE dm."timestamp"::timestamptz > NOW() - (:days '
+                    "|| ' days')::INTERVAL AND dm.content IS NOT NULL AND dm.content != '' AND "
+                    'COALESCE(dm.is_bot, false) = false AND COALESCE(dm.is_command, false) = false '
+                    "AND COALESCE(dm.parse_status, 'pending') NOT IN ('noise', 'skipped') AND "
+                    "COALESCE(dm.channel, '') NOT ILIKE '%market-sims%' ORDER BY "
+                    'dm."timestamp"::timestamptz DESC NULLS LAST LIMIT :limit'],
+ 'sentiment_messages': ['SELECT dpi.id, dpi.message_id, dpi.primary_symbol, dpi.direction, '
+                        'dpi.idea_text, dpi.labels, dm.author, dm.channel, '
+                        'dm."timestamp"::timestamptz AS created_at FROM discord_parsed_ideas dpi '
+                        'LEFT JOIN discord_messages dm ON dpi.message_id::text = dm.message_id '
+                        "WHERE UPPER(dpi.primary_symbol) = :symbol AND COALESCE(dm.channel, '') "
+                        'NOT ILIKE \'%market-sims%\' ORDER BY dm."timestamp"::timestamptz DESC '
+                        'NULLS LAST LIMIT :limit OFFSET :offset',
+                        'SELECT COUNT(*) AS total FROM discord_parsed_ideas dpi LEFT JOIN '
+                        'discord_messages dm ON dpi.message_id::text = dm.message_id WHERE '
+                        "UPPER(dpi.primary_symbol) = :symbol AND COALESCE(dm.channel, '') NOT "
+                        "ILIKE '%market-sims%'"],
+ 'sentiment_summary': ['SELECT dpi.id, dpi.message_id, UPPER(dpi.primary_symbol) AS symbol, '
+                       'dpi.direction, dpi.confidence, dpi.attribution_kind, '
+                       "COALESCE(NULLIF(dpi.idea_summary, ''), dpi.idea_text) AS idea_text, "
+                       'dm.author, dm.author_id, dm."timestamp"::timestamptz AS posted_at FROM '
+                       'discord_parsed_ideas dpi LEFT JOIN discord_messages dm ON '
+                       'dpi.message_id::text = dm.message_id WHERE (dm.message_id IS NOT NULL AND '
+                       'dm.is_bot IS NOT TRUE AND dm.is_command IS NOT TRUE AND dpi.is_noise IS '
+                       "NOT TRUE AND COALESCE(dm.channel, '') NOT ILIKE '%market-sims%') AND "
+                       'dm."timestamp"::timestamptz >= NOW() - (:days || \' days\')::interval AND '
+                       'UPPER(dpi.primary_symbol) = :symbol ORDER BY dm."timestamp"::timestamptz']})

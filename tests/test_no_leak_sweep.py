@@ -976,6 +976,15 @@ NUMERIC_OK: dict[str, str] = {
 # Numeric keys that only the trade-story payload carries, allowed on that route alone: a `value`, `c`, `h`, `l`
 # or `dir` on any other guest route must still be flagged.
 ROUTE_NUMERIC_OK: dict[str, frozenset[str]] = {
+    # The recency-weighted sentiment score: idea counts, -100..100 scores and their changes,
+    # score points contributed by a mover, and the decay half-life in days.
+    "GET /sentiment/summary": frozenset(
+        {
+            "mixedPct", "messageCount", "bullishCount", "bearishCount", "neutralCount", "mixedCount",
+            "score", "evidenceWeight", "halfLifeDays", "change7d", "change30d", "points", "ideaCount",
+        }
+    ),
+    "GET /sentiment/messages": frozenset({"nextCursor"}),
     "GET /stocks/{ticker}/story": frozenset(
         {
             "c", "h", "l", "value", "dir", "buyPrice", "refClose", "splitFactor", "ret", "lotReturn",
