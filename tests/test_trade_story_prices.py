@@ -144,3 +144,19 @@ def test_adjust_series_puts_old_closes_on_todays_share_basis():
     raw = {"2024-06-07": 1200.0, "2024-06-10": 121.0}
     assert prices.adjust_series(raw, splits) == {"2024-06-07": 120.0, "2024-06-10": 121.0}
     assert prices.adjust_series(raw, []) is raw
+
+
+def test_load_bars_skips_nan_closes_and_fills_missing_high_low():
+    """ohlcv_daily high/low are nullable and numeric can hold NaN; either made /story 500."""
+    raw = [
+        {"date": date(2026, 1, 5), "high": None, "low": None, "close": 10.0},
+        {"date": date(2026, 1, 6), "high": 11.0, "low": 9.0, "close": float("nan")},
+        {"date": date(2026, 1, 7), "high": 12.0, "low": float("nan"), "close": 11.0},
+    ]
+
+    def fake(sql, params=None, fetch_results=False):
+        return _rows([] if "stock_splits" in sql else raw)
+
+    with patch.object(prices, "execute_sql", side_effect=fake):
+        bars = load_bars("ABC")
+    assert bars == [Bar(date(2026, 1, 5), 10.0, 10.0, 10.0), Bar(date(2026, 1, 7), 11.0, 12.0, 11.0)]

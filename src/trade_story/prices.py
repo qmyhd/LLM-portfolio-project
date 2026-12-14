@@ -5,6 +5,7 @@ Bars are stored raw; splits (new shares per old share) are applied here.
 
 from __future__ import annotations
 
+import math
 from bisect import bisect_left, bisect_right
 from dataclasses import dataclass
 from datetime import date, datetime
@@ -112,9 +113,22 @@ def load_bars(symbol: str) -> list[Bar]:
     bars = []
     for r in rows:
         m = r._mapping
+        close = _finite(m["close"])
+        if close is None:  # NaN close: no usable bar (NaN is not valid JSON either)
+            continue
+        # high/low are nullable: fall back to the close rather than fail the whole story
+        high = _finite(m["high"]) or close
+        low = _finite(m["low"]) or close
         f = adjust_factor(splits, m["date"])
-        bars.append(Bar(m["date"], float(m["close"]) * f, float(m["high"]) * f, float(m["low"]) * f))
+        bars.append(Bar(m["date"], close * f, max(high, close) * f, min(low, close) * f))
     return bars
+
+
+def _finite(v) -> float | None:
+    if v is None:
+        return None
+    f = float(v)
+    return f if math.isfinite(f) and f > 0 else None
 
 
 def et_parts(ts: datetime) -> tuple[date, int]:

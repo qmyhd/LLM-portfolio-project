@@ -239,3 +239,12 @@ def test_zero_priced_buy_in_story_route_is_200():
     assert r.status_code == 200, r.text
     sell = next(t for t in r.json()["trades"] if t["id"] == "s")
     assert sell["lotUnknown"] is True and sell["lotReturn"] is None and sell["lots"] == []
+
+
+def test_outcome_range_position_is_clamped_for_a_fill_outside_the_bars():
+    """An extended-hours fill (or a recovered price) can sit outside every daily high/low."""
+    bars = _series(date(2025, 1, 6), [10, 12, 14, 16, 18, 20, 22], pad=1)
+    above = trade_outcome(_o("s", "A", 8, "BUY", 1, 40.0), bars, [], None)
+    below = trade_outcome(_o("s", "A", 8, "BUY", 1, 1.0), bars, [], None)
+    assert above["rangePosition"] == 1.0
+    assert below["rangePosition"] == 0.0
