@@ -60,6 +60,43 @@ def load_splits(symbol: str) -> list[Split]:
     return [Split(r._mapping["ex_date"], float(r._mapping["ratio"])) for r in rows]
 
 
+def load_splits_by_symbol(symbols: list[str]) -> dict[str, list[Split]]:
+    """Splits for many symbols in one query, ordered by ex_date: {symbol: [Split, ...]}.
+
+    Empty when `stock_splits` does not exist yet (migration 082 not applied), so callers
+    fall back to raw closes, as before this table existed.
+    """
+    if not symbols:
+        return {}
+    exists = execute_sql(
+        "SELECT to_regclass('public.stock_splits') IS NOT NULL AS ok", {}, fetch_results=True
+    )
+    if not exists or not exists[0]._mapping["ok"]:
+        return {}
+    rows = execute_sql(
+        "SELECT symbol, ex_date, ratio FROM stock_splits WHERE symbol = ANY(:symbols) "
+        "ORDER BY symbol, ex_date",
+        {"symbols": list(symbols)},
+        fetch_results=True,
+    )
+    out: dict[str, list[Split]] = {}
+    for r in rows or []:
+        m = r._mapping
+        out.setdefault(m["symbol"], []).append(Split(m["ex_date"], float(m["ratio"])))
+    return out
+
+
+def adjust_series(series: dict[str, float], splits: list[Split]) -> dict[str, float]:
+    """{iso_date: raw close} -> the same closes on today's share basis.
+
+    Raw closes before a split are on the old share count; holding today's quantity fixed
+    against them shows a cliff (-90% on a 10-for-1) on the ex-date. No splits, no change.
+    """
+    if not splits:
+        return series
+    return {d: c * adjust_factor(splits, date.fromisoformat(d)) for d, c in series.items()}
+
+
 def load_bars(symbol: str) -> list[Bar]:
     """Split-adjusted daily bars. Crypto symbols get none: `ohlcv_daily` holds equity bars,
     and Yahoo maps SOL, BTC, LINK... to unrelated stocks, so a crypto story shows "no price data"."""

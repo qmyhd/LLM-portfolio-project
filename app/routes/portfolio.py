@@ -33,6 +33,7 @@ from src.market_data_service import (
 from src.portfolio_returns import compute_return_series, period_window
 from src.price_service import get_latest_closes_batch, get_ohlcv, get_previous_closes_batch
 from src.snaptrade_collector import SnapTradeCollector
+from src.trade_story.prices import adjust_series, load_splits_by_symbol
 
 logger = logging.getLogger(__name__)
 router = APIRouter()
@@ -1058,11 +1059,23 @@ def get_sparklines(
         grouped: dict[str, list[tuple[str, float]]] = defaultdict(list)
         for row in rows or []:
             rd: dict[str, Any] = dict(row._mapping) if hasattr(row, "_mapping") else dict(row)
+            if rd.get("close") is None:
+                continue
             grouped[rd["symbol"]].append((str(rd["date"]), float(rd["close"])))
+
+        # Raw closes -> today's share basis, so a split in the window is not a cliff.
+        try:
+            splits = load_splits_by_symbol([s for s in equity_symbols if grouped.get(s)])
+        except Exception:
+            logger.warning("Could not load stock splits; sparklines use raw closes", exc_info=True)
+            splits = {}
 
         sparklines = []
         for sym in equity_symbols:
             entries = grouped.get(sym, [])
+            if splits.get(sym):
+                adjusted = adjust_series(dict(entries), splits[sym])
+                entries = [(d, adjusted[d]) for d, _ in entries]
             sparklines.append(
                 SparklineData(
                     symbol=sym,
@@ -1148,15 +1161,22 @@ def get_return_series(
     ) or []
 
     quantities: dict[str, float] = {}
-    price_series: dict[str, dict[str, float]] = {}
     for r in rows:
         rd = dict(r._mapping) if hasattr(r, "_mapping") else dict(r)  # type: ignore[arg-type]
         sym = str(rd["symbol"]).upper().strip()
         qty = float(rd["quantity"] or 0)
-        if qty <= 0:
-            continue
-        quantities[sym] = qty
+        if qty > 0:
+            quantities[sym] = qty
 
+    # ohlcv_daily stores raw closes; today's quantities need today's share basis.
+    try:
+        splits = load_splits_by_symbol([s for s in quantities if s not in _CRYPTO_SYMBOLS])
+    except Exception:
+        logger.warning("Could not load stock splits; return series uses raw closes", exc_info=True)
+        splits = {}
+
+    price_series: dict[str, dict[str, float]] = {}
+    for sym in quantities:
         if sym in _CRYPTO_SYMBOLS:
             series = get_crypto_price_series(sym, start, today)
         else:
@@ -1165,6 +1185,7 @@ def get_return_series(
             if not df.empty:
                 for idx, row in df.iterrows():
                     series[idx.date().isoformat()] = float(row["Close"])
+            series = adjust_series(series, splits.get(sym, []))
         if series:
             price_series[sym] = series
 

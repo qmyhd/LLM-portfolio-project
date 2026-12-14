@@ -108,3 +108,39 @@ def test_load_bars_is_empty_for_crypto():
     with _patch.object(_prices, "execute_sql", side_effect=AssertionError("no SQL for crypto")):
         assert _prices.load_bars("SOL") == []
         assert _prices.load_bars("BTC") == []
+
+
+def _mrow(**kw):
+    return SimpleNamespace(_mapping=kw)
+
+
+def test_load_splits_by_symbol_groups_and_skips_a_missing_table():
+    calls = []
+
+    def fake(sql, params=None, fetch_results=False):
+        calls.append(sql)
+        if "to_regclass" in sql:
+            return [_mrow(ok=True)]
+        return [
+            _mrow(symbol="NVDA", ex_date=date(2024, 6, 10), ratio=10),
+            _mrow(symbol="AVGO", ex_date=date(2024, 7, 15), ratio=10),
+        ]
+
+    with patch.object(prices, "execute_sql", side_effect=fake):
+        got = prices.load_splits_by_symbol(["NVDA", "AVGO", "AAPL"])
+    assert got == {"NVDA": [Split(date(2024, 6, 10), 10.0)], "AVGO": [Split(date(2024, 7, 15), 10.0)]}
+
+    with patch.object(prices, "execute_sql", return_value=[_mrow(ok=False)]) as sql:
+        assert prices.load_splits_by_symbol(["NVDA"]) == {}
+    assert sql.call_count == 1  # migration 082 not applied: no query on the missing table
+
+    with patch.object(prices, "execute_sql") as sql:
+        assert prices.load_splits_by_symbol([]) == {}
+    sql.assert_not_called()
+
+
+def test_adjust_series_puts_old_closes_on_todays_share_basis():
+    splits = [Split(date(2024, 6, 10), 10.0)]
+    raw = {"2024-06-07": 1200.0, "2024-06-10": 121.0}
+    assert prices.adjust_series(raw, splits) == {"2024-06-07": 120.0, "2024-06-10": 121.0}
+    assert prices.adjust_series(raw, []) is raw
