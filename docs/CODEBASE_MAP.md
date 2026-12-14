@@ -1,7 +1,7 @@
 # LLM Portfolio Journal - Codebase Map
 
-> **Last Updated:** March 3, 2026
-> **Status:** Current — 21 core tables, migrations 060-068, Supabase PostgreSQL.
+> **Last Updated:** December 14, 2026 (partial refresh: routes, tables, nightly steps, schema range)
+> **Status:** Migrations 060-082 (082 = trade stories, not yet applied live), Supabase PostgreSQL.
 
 ## 1. Project Overview
 
@@ -25,11 +25,13 @@ The **LLM Portfolio Journal** is a data-driven application that integrates broke
 | Module | Purpose | Prefix |
 | :--- | :--- | :--- |
 | **`app/main.py`** | App factory, lifespan, CORS, router mounting | `/` |
-| **`app/auth.py`** | Bearer token auth (`API_SECRET_KEY`) | — |
+| **`app/auth.py`** | Bearer token auth (`API_SECRET_KEY`), `/auth/*` (Google + password sign-in, `/auth/me`) | `/auth` |
+| **`app/access.py`** | Role policy per route (owner / guest / pending), attached to every router | — |
+| **`app/privacy.py`** | What non-owners may not see; `redact` is the single removal point | — |
 | **`app/routes/portfolio.py`** | Portfolio positions, sync, movers, sparklines | `/portfolio` |
 | **`app/routes/orders.py`** | Order history with filters, notify | `/orders` |
 | **`app/routes/stocks.py`** | Stock profile, ideas, OHLCV chart data | `/stocks` |
-| **`app/routes/openbb.py`** | Transcripts, fundamentals, filings, news, notes | `/stocks` |
+| **`app/routes/openbb.py`** | Transcripts, fundamentals, filings, news | `/stocks` |
 | **`app/routes/chat.py`** | AI stock chat (OpenAI) | `/stocks` |
 | **`app/routes/search.py`** | Symbol search (DB → yfinance → OpenBB SEC) | `/search` |
 | **`app/routes/watchlist.py`** | Watchlist prices, ticker validation | `/watchlist` |
@@ -40,13 +42,17 @@ The **LLM Portfolio Journal** is a data-driven application that integrates broke
 | **`app/routes/trades.py`** | Unified trade feed (activities + orders, enriched) | `/trades` |
 | **`app/routes/analysis.py`** | Multi-agent stock analysis, portfolio risk | `/analysis` |
 | **`app/routes/webhook.py`** | SnapTrade webhook (HMAC verified) | `/webhook` |
+| **`app/routes/users.py`** | Owner-only user approval and password accounts | `/users` |
+| **`app/routes/trade_story.py`** | Trade story chart payload | `/stocks/{t}/story` |
+| **`app/routes/trade_review.py`** | Owner trade reviews, call edits, min-trade setting | `/trade-reviews`, `/trade-calls`, `/owner-settings` |
+| **`app/routes/profiles.py`, `people.py`, `credibility.py`, `videos.py`** | Thesis profiles, source credibility, video quotes | root-mounted |
 | **`app/routes/debug.py`** | Symbol trace (opt-in via `DEBUG_ENDPOINTS=1`) | `/debug` |
 
 ### `scripts/` - Operational Utilities
 
 | Script | Purpose | Status |
 | :--- | :--- | :--- |
-| **`nightly_pipeline.py`** | Orchestrates: OHLCV backfill → NLP batch → stock profiles | Active (systemd timer) |
+| **`nightly_pipeline.py`** | Orchestrates: SnapTrade sync → snapshots → Databento OHLCV → Yahoo gap-fill → price health → order price recovery → Discord ingest → NLP batch → trade stories → stock profiles; then a freshness check | Active (systemd timer) |
 | **`deploy_database.py`** | Deploy schema migrations to Supabase | Active |
 | **`verify_database.py`** | Validates live DB schema against expected | Active |
 | **`bootstrap.py`** | Automated local dev setup (deps, env, DB) | Active |
@@ -79,12 +85,12 @@ The **LLM Portfolio Journal** is a data-driven application that integrates broke
 SQL files defining the database structure. Applied via `deploy_database.py`.
 
 - **Baseline**: `060_baseline_current.sql` — Complete schema for fresh installs
-- **Migrations**: `061_cleanup` through `068_position_snapshots`
+- **Migrations**: `061_cleanup` through `082_trade_stories`
 - **Archive**: `schema/archive/` — Retired migrations (000-059), kept for reference
 
 ### `tests/` - Test Suite
 
-427 tests. CI runs on Python 3.11 and 3.12, skips `openai` and `integration` markers.
+About 1,600 test cases. CI runs on Python 3.11 and 3.12, skips `openai` and `integration` markers.
 
 ### `systemd/` - EC2 Services
 
@@ -104,7 +110,7 @@ SQL files defining the database structure. Applied via `deploy_database.py`.
 3. **Real-time Quotes**: `market_data_service.py` wraps yfinance with TTL caching
 4. **Brokerage Data**: `snaptrade_collector.py` syncs positions, orders, accounts, balances
 5. **Fundamentals**: `openbb_service.py` caches FMP/SEC data (transcripts, filings, news)
-6. **Social Data**: Discord bot → `discord_messages`; Twitter → `twitter_data`
+6. **Social Data**: Discord bot → `discord_messages` (tweet text arrives as Discord embeds; `twitter_data` was dropped in 078)
 7. **Discord Ingest**: `discord_ingest.py` — cursor-based incremental ingestion with content hash dedup
 
 ### B. NLP Parsing Pipeline
@@ -175,15 +181,16 @@ graph TD
     API --> NEXT
 ```
 
-## 5. Database Tables (21 Active)
+## 5. Database Tables (main ones; see `src/expected_schemas.py` for the full list)
 
 | Category | Tables |
 | :--- | :--- |
 | **SnapTrade** | `accounts`, `account_balances`, `positions`, `orders`, `symbols`, `activities` |
-| **Discord/NLP** | `discord_messages`, `discord_market_clean`, `discord_trading_clean`, `discord_parsed_ideas`, `discord_ingest_cursors` |
+| **Discord/NLP** | `discord_messages`, `discord_parsed_ideas`, `discord_ingest_cursors` |
 | **Ideas** | `user_ideas` |
 | **Market Data** | `ohlcv_daily` (Databento) |
-| **Stock Analytics** | `stock_profile_current`, `stock_profile_history`, `stock_notes` |
-| **Twitter** | `twitter_data` |
+| **Stock Analytics** | `stock_profile_current`, `stock_profile_history` (written nightly; no API route reads them), `stock_analysis_cache`, `portfolio_risk_cache`, `stock_thesis_profiles` |
+| **Trade stories (082)** | `stock_splits`, `order_price_recovery`, `trade_calls`, `call_scores`, `trade_call_overrides`, `trade_reviews`, `owner_settings` |
+| **Users and sources** | `app_users`, `people`, `source_identities`, `video_quotes` |
 | **Snapshots** | `position_snapshots` |
 | **System** | `processing_status`, `schema_migrations`, `symbol_aliases`, `institutional_holdings` |
