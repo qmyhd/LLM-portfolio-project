@@ -127,3 +127,27 @@ def test_refresh_trade_stories_runs_calls_then_scores(monkeypatch, capsys):
 def test_validate_pre_push_checks_trade_call_overrides():
     text = (ROOT / "scripts" / "validate_pre_push.py").read_text(encoding="utf-8")
     assert '"trade_call_overrides",' in text
+
+
+def test_freshness_flags_a_stale_table_not_only_an_empty_one(pipeline, monkeypatch, caplog):
+    """stock_profile_current sat unchanged from 7/22 to 11/13 and the guard said nothing,
+    because it only checked for an empty table."""
+    from datetime import date, datetime, timezone
+
+    latest = {
+        "stock_profile_current": datetime(2026, 7, 22, 6, 0, tzinfo=timezone.utc),
+        "ohlcv_daily": date(2026, 12, 11),  # a Friday bar seen on Monday: fine
+        "positions": None,  # empty
+    }
+
+    def fake_sql(query, *a, **k):
+        table = next(t for t in latest if f"FROM {t}" in query)
+        return [(latest[table],)]
+
+    import src.db
+
+    monkeypatch.setattr(src.db, "execute_sql", fake_sql)
+    problems = pipeline.check_freshness(date(2026, 12, 14))
+    assert len(problems) == 2
+    assert any("stock_profile_current" in p and "2026-07-22" in p for p in problems)
+    assert any("positions" in p and "EMPTY" in p for p in problems)
