@@ -48,7 +48,7 @@ def test_half_life_halves_the_weight():
 
 
 def test_recent_views_outweigh_old_ones():
-    ideas = [idea("bearish", days=20, key=str(k)) for k in range(3)] + [idea("bullish", days=0)]
+    ideas = [idea("bearish", days=3 * HALF_LIFE_DAYS, key=str(k)) for k in range(3)] + [idea("bullish", days=0)]
     assert score(ideas, NOW).value > 0
 
 
