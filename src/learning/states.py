@@ -16,6 +16,8 @@ from collections import defaultdict
 from collections.abc import Iterable, Mapping, Sequence
 from datetime import date
 
+from src.learning.dates import to_instant
+
 BEARISH, NEUTRAL, BULLISH, QUIET = "bearish", "neutral", "bullish", "quiet"
 SENTIMENT_STATES = (BEARISH, NEUTRAL, BULLISH, QUIET)
 
@@ -77,16 +79,18 @@ def call_state(action: str | None, stance: str | None) -> str | None:
 def call_sequences(notes: Iterable[Mapping], *, min_len: int = 2) -> dict[str, list[str]]:
     """Per-ticker call-state sequences from note rows {symbol, posted_at, action, stance}.
 
-    Notes are ordered by post time; consecutive notes in the same state stay as repeats (that
+    Notes are ordered by the instant they were posted, whatever time zone each is written in;
+    a note with no readable post time has no place in the order and is dropped. Consecutive notes in the same state stay as repeats (that
     repetition is what the diagonal of the chain measures). Tickers with fewer than
     `min_len` states are dropped."""
     by_sym: dict[str, list[tuple]] = defaultdict(list)
     for n in notes:
         st = call_state(n.get("action"), n.get("stance") or n.get("direction"))
         sym = n.get("symbol")
-        if st is None or not sym:
+        at = to_instant(n.get("posted_at"))
+        if st is None or not sym or at is None:
             continue
-        by_sym[sym].append((str(n.get("posted_at")), st))
+        by_sym[sym].append((at, st))
     out = {}
     for sym, xs in by_sym.items():
         xs.sort(key=lambda t: t[0])

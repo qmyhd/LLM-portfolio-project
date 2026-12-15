@@ -1,4 +1,4 @@
-from datetime import date
+from datetime import UTC, date, datetime
 
 import pytest
 
@@ -69,3 +69,23 @@ def test_price_sequences_split_on_none():
     assert price_sequences(st) == [["bullish", "bullish"], ["choppy", "bearish"]]
     with pytest.raises(ValueError):
         price_sequences(["sideways"])
+
+
+def test_call_sequences_order_by_instant_not_by_text():
+    # As text "2025-05-01T23:30-04:00" sorts before "2025-05-02T01:00+00:00"; it is 2.5 hours later.
+    notes = [
+        {"symbol": "HOOD", "posted_at": "2025-05-01T23:30:00-04:00", "action": "sell"},
+        {"symbol": "HOOD", "posted_at": "2025-05-02 01:00:00+00", "action": "buy"},
+        {"symbol": "HOOD", "posted_at": datetime(2025, 5, 3, tzinfo=UTC), "action": "watch"},
+    ]
+    assert call_sequences(notes) == {"HOOD": [LONG, REDUCE, WATCH]}
+
+
+def test_call_sequences_drop_notes_with_no_readable_time():
+    notes = [
+        {"symbol": "HOOD", "posted_at": None, "action": "sell"},
+        {"symbol": "HOOD", "posted_at": "soon", "action": "sell"},
+        {"symbol": "HOOD", "posted_at": "2025-05-01", "action": "watch"},
+        {"symbol": "HOOD", "posted_at": "2025-05-02", "action": "buy"},
+    ]
+    assert call_sequences(notes) == {"HOOD": [WATCH, LONG]}
