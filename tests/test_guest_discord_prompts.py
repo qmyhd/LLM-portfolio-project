@@ -77,9 +77,9 @@ def test_profile_digest_never_includes_bot_ideas():
 # GET /stocks/{t}: non-owner mention stats equal /sentiment/summary
 # ---------------------------------------------------------------------------
 
-def _stats_sql(seen):
+def _stats_sql(seen, rows=None):
     """Two ideas (one bearish bot) -> guest stats cover only the human one."""
-    rows = [
+    rows = rows or [
         {"direction": "bullish", "labels": ["TRADE_PLAN"], "is_bot": False},
         {"direction": "bearish", "labels": ["OPTIONS"], "is_bot": True},
     ]
@@ -88,13 +88,17 @@ def _stats_sql(seen):
         q = " ".join(query.split())
         seen.append(q)
         mine = [r for r in rows if CLAUSE not in q or not r["is_bot"]]
+        if "dm.is_bot IS NOT TRUE" in q:  # the sentiment source filter, for every viewer
+            mine = [r for r in mine if not r["is_bot"]]
         if "COUNT(*) FILTER (WHERE dpi.direction = 'bullish')" in q:
             n = len(mine)
             d = {
                 "total": n, "total_mentions": n, "m30d": n, "m7d": n,
                 "bull": sum(r["direction"] == "bullish" for r in mine),
                 "bear": sum(r["direction"] == "bearish" for r in mine),
-                "neut": 0, "sent_all": 0.1, "sent_30d": 0.1, "sent_7d": 0.1,
+                "neut": sum(r["direction"] == "neutral" for r in mine),
+                "mixed": sum(r["direction"] == "mixed" for r in mine),
+                "sent_all": 0.1, "sent_30d": 0.1, "sent_7d": 0.1,
                 "first_at": None, "last_at": None,
             }
             return [Row(d)]
@@ -135,9 +139,9 @@ def as_role():
     app.dependency_overrides.update(saved)
 
 
-def _profile_and_summary(client):
+def _profile_and_summary(client, rows=None):
     seen = []
-    fake = _stats_sql(seen)
+    fake = _stats_sql(seen, rows)
     with ExitStack() as stack:
         stack.enter_context(patch("app.routes.stocks.execute_sql", side_effect=fake))
         stack.enter_context(patch("app.routes.sentiment.execute_sql", side_effect=fake))
@@ -164,8 +168,33 @@ def test_non_owner_profile_stats_match_sentiment_summary(as_role, role):
             assert CLAUSE in q, q
 
 
-def test_owner_profile_stats_include_bot_rows_and_sql_has_no_clause(as_role):
-    profile, _, seen = _profile_and_summary(as_role("owner"))
-    assert profile["totalMentionCount"] == 2
+def test_owner_profile_mentions_drop_bot_rows_like_the_summary_but_labels_do_not(as_role):
+    profile, summary, seen = _profile_and_summary(as_role("owner"))
+    assert profile["totalMentionCount"] == summary["totalMentions"] == 1  # bots never move sentiment
     assert profile["labelOptionsCount"] == 1
-    assert all(CLAUSE not in q for q in seen)
+    assert all(CLAUSE not in q for q in seen)  # the guest-only clause stays off for the owner
+
+
+MIXED_ROWS = [
+    {"direction": d, "labels": [], "is_bot": False}
+    for d in ("bullish", "bullish", "bearish", "neutral", "mixed")
+]
+
+
+@pytest.mark.parametrize("role", ["owner", "guest"])
+def test_profile_buckets_include_mixed_and_match_the_summary(as_role, role):
+    profile, summary, _ = _profile_and_summary(as_role(role), MIXED_ROWS)
+    assert profile["mixedMentionPct"] == summary["mixedPct"] == 20.0
+    for key, other in (("bullish", "bullishPct"), ("bearish", "bearishPct"), ("neutral", "neutralPct")):
+        assert profile[f"{key}MentionPct"] == summary[other]
+    total = sum(profile[f"{k}MentionPct"] for k in ("bullish", "bearish", "neutral", "mixed"))
+    assert total == pytest.approx(100.0)
+
+
+def test_profile_sentiment_sql_uses_the_summary_filters(as_role):
+    from src.sql_clauses import sentiment_source_clause
+
+    _, _, seen = _profile_and_summary(as_role("owner"))
+    q = next(q for q in seen if "COUNT(*) FILTER (WHERE dpi.direction = 'bullish')" in q)
+    assert sentiment_source_clause("dm", "dpi") in q
+    assert "dm.\"timestamp\"::timestamptz IS NOT NULL" in q  # undated ideas never count

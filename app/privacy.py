@@ -209,6 +209,7 @@ PUBLIC: dict[str, frozenset[str]] = {
         "bullishMentionPct",
         "bearishMentionPct",
         "neutralMentionPct",
+        "mixedMentionPct",
         "labelTradeExecutionCount",
         "labelTradePlanCount",
         "labelTechnicalAnalysisCount",
