@@ -152,13 +152,16 @@ def label(value: float | None, evidence: float) -> str:
         return "No data"
     if evidence < LOW_EVIDENCE:
         return "Too little recent data"
-    if value >= 50:
+    # Label the number the card prints: the score rounded to a whole point the way
+    # JavaScript's Math.round does (halves go up), so 49.6 reads "+50" and "Strongly bullish".
+    v = math.floor(value + 0.5)
+    if v >= 50:
         return "Strongly bullish"
-    if value >= 15:
+    if v >= 15:
         return "Bullish"
-    if value > -15:
+    if v > -15:
         return "Neutral"
-    if value > -50:
+    if v > -50:
         return "Bearish"
     return "Strongly bearish"
 
@@ -202,7 +205,14 @@ def movers(
                 "mine": all(i.mine for i, _ in items),
             })
     else:
+        # One row per message: its largest contribution (a message split into k ideas
+        # would otherwise fill the list with k near-identical rows).
+        best: dict[str, tuple[Idea, float]] = {}
         for i, w in recent:
+            mid = i.message_id or f"idea-{i.key}"
+            if mid not in best or w > best[mid][1]:
+                best[mid] = (i, w)
+        for i, w in best.values():
             rows.append({
                 "key": i.key or i.message_id,
                 "label": _snippet(i.text) or i.direction,

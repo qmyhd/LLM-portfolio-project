@@ -151,3 +151,25 @@ def test_movers_per_idea_snippet_is_short_and_skips_old():
     out = movers(ideas, NOW, by_symbol=False)
     assert len(out) == 1
     assert len(out[0]["label"]) <= 90 and out[0]["label"].endswith("…")
+
+
+def test_label_follows_the_rounded_score_the_card_prints():
+    # 49.6 prints as "+50", so it must read "Strongly bullish", not "Bullish"
+    assert label(49.6, 2.0) == "Strongly bullish"
+    assert label(49.4, 2.0) == "Bullish"
+    assert label(14.6, 2.0) == "Bullish"  # prints +15
+    assert label(-14.6, 2.0) == "Bearish"  # prints -15
+    assert label(-14.4, 2.0) == "Neutral"
+    assert label(-49.5, 2.0) == "Bearish"  # JavaScript's Math.round(-49.5) is -49
+
+
+def test_ticker_scope_movers_show_at_most_one_idea_per_message():
+    ideas = [
+        idea("bullish", 1, msg="big", conf=0.9, key="a", text="first take"),
+        idea("bullish", 1, msg="big", conf=0.9, key="b", text="second take"),
+        idea("bullish", 1, msg="big", conf=0.9, key="c", text="third take"),
+        idea("bearish", 2, msg="other", conf=0.9, key="d", text="other"),
+    ]
+    out = movers(ideas, NOW, by_symbol=False)
+    assert len(out) == 2
+    assert sorted(r["key"] for r in out if r["key"] in "abc") and len([r for r in out if r["key"] in "abc"]) == 1
