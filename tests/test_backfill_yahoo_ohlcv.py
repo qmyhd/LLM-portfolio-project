@@ -168,7 +168,7 @@ def test_process_recent_skips_complete_symbols_without_calling_yahoo(env):
 def test_process_recent_skips_symbol_yahoo_has_nothing_for(env):
     conn, fb, _ = env
     fb.return_value = pd.DataFrame(columns=["symbol", "date", "open", "high", "low", "close", "volume"])
-    with patch.object(bk, "existing_dates", return_value=set()):
+    with patch.object(bk, "existing_dates", return_value=set()), patch.object(bk, "fetch_splits", return_value=[]):
         r = bk.process_recent("GONE", _days(9, 10), date(2026, 11, 9), date(2026, 11, 10), True)
     assert r["skipped"] == "no yahoo data"
     conn.execute.assert_not_called()
@@ -178,6 +178,8 @@ def test_recent_days_mode_never_fails_on_an_empty_symbol(monkeypatch, capsys):
     monkeypatch.setattr(sys, "argv", ["x", "--all-traded", "--recent-days", "10", "--apply"])
     monkeypatch.setattr(bk._script_env, "bootstrap", lambda: None)
     monkeypatch.setattr(bk, "traded_symbols", lambda: ["GONE", "RKLB", "SPY"])
+    monkeypatch.setattr(bk, "held_symbols", set)
+    monkeypatch.setattr(bk, "moved_symbols", lambda start: set())
     monkeypatch.setattr(bk, "trading_calendar", lambda start, end: _days(9, 10))
     monkeypatch.setattr(bk, "last_completed_session_date", lambda: date(2026, 11, 10))
     seen = []
@@ -197,3 +199,161 @@ def test_trading_calendar_is_spy_from_yahoo_and_stored():
     with patch.object(bk, "fetch_raw_daily_bars", return_value=yahoo), \
          patch.object(bk, "existing_dates", return_value=set(_days(9, 10))):
         assert bk.trading_calendar(date(2026, 11, 9), date(2026, 11, 11)) == _days(9, 10, 11)
+
+
+# --- split refresh (vitals review, finding 1a) -------------------------------------------
+def _row(**kw):
+    return MagicMock(_mapping=kw)
+
+
+def _split_writes(conn):
+    return [c.args[1] for c in conn.execute.call_args_list if "stock_splits" in str(c.args[0])]
+
+
+def test_recent_mode_records_a_split_when_no_bars_are_missing(env):
+    conn, fb, _ = env
+    with patch.object(bk, "existing_dates", return_value=set(_days(9, 10))), \
+         patch.object(bk, "stored_splits", return_value=set()):
+        r = bk.process_recent("X", _days(9, 10), date(2026, 11, 9), date(2026, 11, 10), True)
+    fb.assert_not_called()
+    assert r["skipped"] == "complete" and r["splits_to_write"] == 1
+    assert _split_writes(conn) == [[{"symbol": "X", "ex": date(2026, 1, 6), "ratio": 0.1}]]
+
+
+def test_recent_mode_records_a_split_when_yahoo_has_no_bars_yet(env):
+    conn, fb, _ = env
+    fb.return_value = pd.DataFrame(columns=["symbol", "date", "open", "high", "low", "close", "volume"])
+    with patch.object(bk, "stored_splits", return_value=set()):
+        r = bk.process_recent("X", _days(9, 10), date(2026, 11, 9), date(2026, 11, 10), True)
+    assert r["skipped"] == "no yahoo data" and r["splits_to_write"] == 1
+    assert len(_split_writes(conn)) == 1
+
+
+def test_refresh_splits_dry_run_writes_nothing(env):
+    conn, _, _ = env
+    with patch.object(bk, "stored_splits", return_value=set()):
+        r = bk.refresh_splits("X", False)
+    assert r == {"symbol": "X", "splits": [("2026-01-06", 0.1)], "splits_to_write": 1}
+    conn.execute.assert_not_called()
+
+
+def test_refresh_splits_without_the_table_does_not_call_yahoo(env):
+    conn, _, _ = env
+    r = bk.refresh_splits("X", True)  # env: stored_splits returns None
+    assert r["splits_skipped"] and "splits" not in r
+    bk.fetch_splits.assert_not_called()
+    conn.execute.assert_not_called()
+
+
+def test_held_symbols_are_open_positions_without_crypto():
+    with patch.object(bk, "execute_sql", return_value=[_row(symbol="NVDA"), _row(symbol="BTC")]) as ex:
+        assert bk.held_symbols() == {"NVDA"}
+    assert "positions" in ex.call_args.args[0] and "quantity" in ex.call_args.args[0]
+
+
+def test_moved_symbols_over_30_percent_including_the_window_edge():
+    def s(sym, *closes):
+        return [_row(symbol=sym, date=d, close=c) for d, c in zip(_days(6, 9, 10), closes, strict=True)]
+
+    nan = float("nan")
+    rows = (s("EDGE", 100, 50, 50) + s("UP", 10, 10, 200) + s("CALM", 100, 71, 90) + s("BTC", 100, 10, 10)
+            + s("BAD", 100, nan, 100) + s("ZERO", 100, 0, 101) + s("SKIP", 100, nan, 10))
+    with patch.object(bk, "execute_sql", return_value=rows) as ex:
+        assert bk.moved_symbols(date(2026, 11, 9)) == {"EDGE", "UP", "SKIP"}
+    assert ex.call_args.kwargs["params"]["d"] < date(2026, 11, 9)  # reads the close before the window
+
+
+@pytest.fixture
+def cli(monkeypatch):
+    """main() with every database read and every Yahoo call replaced."""
+    seen = []
+    monkeypatch.setattr(bk._script_env, "bootstrap", lambda: None)
+    monkeypatch.setattr(bk, "traded_symbols", lambda: ["AAA", "MOVE", "SPY"])
+    monkeypatch.setattr(bk, "held_symbols", lambda: {"AAA", "HELD"})
+    monkeypatch.setattr(bk, "moved_symbols", lambda start: {"MOVE", "OTHER"})
+    monkeypatch.setattr(bk, "stored_symbols", lambda: ["AAA", "OLD", "SPY"])
+    monkeypatch.setattr(bk, "stored_splits", lambda s: set())
+    monkeypatch.setattr(bk, "trading_calendar", lambda start, end: _days(9, 10))
+    monkeypatch.setattr(bk, "last_completed_session_date", lambda: date(2026, 11, 10))
+    monkeypatch.setattr(bk, "process", lambda sym, *a: seen.append(("full", sym)) or {"symbol": sym})
+    monkeypatch.setattr(bk, "process_recent", lambda sym, *a: seen.append(("recent", sym)) or {"symbol": sym})
+    monkeypatch.setattr(bk, "refresh_splits", lambda sym, apply: seen.append(("splits", sym, apply)) or {"symbol": sym})
+
+    def run(*argv):
+        monkeypatch.setattr(sys, "argv", ["x", *argv])
+        return bk.main()
+
+    return run, seen
+
+
+def test_nightly_covers_held_and_moved_symbols_movers_first(cli):
+    run, seen = cli
+    assert run("--all-traded", "--recent-days", "10", "--apply") == 0
+    assert seen == [("recent", "MOVE"), ("splits", "OTHER", True),
+                    ("recent", "AAA"), ("splits", "HELD", True), ("recent", "SPY")]
+
+
+def test_nightly_with_named_symbols_touches_only_those(cli):
+    run, seen = cli
+    assert run("--symbols", "AAA", "--recent-days", "10") == 0
+    assert seen == [("recent", "AAA")]
+
+
+def test_full_history_mode_is_unchanged(cli):
+    run, seen = cli
+    assert run("--all-traded", "--apply") == 0
+    assert seen == [("full", "AAA"), ("full", "MOVE"), ("full", "SPY")]
+
+
+def test_splits_only_covers_every_stored_symbol_and_is_dry_by_default(cli):
+    run, seen = cli
+    assert run("--splits-only") == 0
+    assert seen == [("splits", "AAA", False), ("splits", "OLD", False), ("splits", "SPY", False)]
+    seen.clear()
+    assert run("--splits-only", "--symbols", "OLD,BTC", "--apply") == 0
+    assert seen == [("splits", "OLD", True)]
+
+
+def test_splits_only_apply_needs_the_table(cli, monkeypatch, capsys):
+    run, seen = cli
+    monkeypatch.setattr(bk, "stored_splits", lambda s: None)
+    assert run("--splits-only", "--apply") == 1
+    assert seen == [] and "082" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("args", [("--splits-only",), ("--all-traded", "--recent-days", "10")])
+def test_one_failing_symbol_never_fails_the_nightly_or_splits_run(cli, monkeypatch, capsys, args):
+    run, seen = cli
+
+    def flaky(sym, *a):
+        if sym == "AAA":
+            raise ValueError("boom")
+        seen.append(sym)
+        return {"symbol": sym}
+
+    monkeypatch.setattr(bk, "process_recent", flaky)
+    monkeypatch.setattr(bk, "refresh_splits", flaky)
+    assert run(*args) == 0
+    assert "SPY" in seen and "FAILED symbols: AAA" in capsys.readouterr().out
+
+
+def test_splits_run_where_everything_fails_is_an_error(cli, monkeypatch):
+    run, _ = cli
+
+    def boom(*a):
+        raise ValueError("yahoo is down")
+
+    monkeypatch.setattr(bk, "refresh_splits", boom)
+    assert run("--splits-only") == 1
+
+
+def test_some_symbol_selection_is_still_required(cli):
+    run, _ = cli
+    with pytest.raises(SystemExit) as e:
+        run("--apply")
+    assert e.value.code == 2
+
+
+def test_stored_symbols_excludes_crypto():
+    with patch.object(bk, "execute_sql", return_value=[_row(symbol="OLD"), _row(symbol="SOL")]):
+        assert bk.stored_symbols() == ["OLD"]
