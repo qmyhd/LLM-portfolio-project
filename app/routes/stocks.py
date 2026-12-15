@@ -13,6 +13,7 @@ import logging
 import math
 import re
 from datetime import date, datetime, timedelta
+from functools import partial
 from typing import Any, Optional
 
 from fastapi import APIRouter, HTTPException, Path, Query, Request
@@ -39,16 +40,28 @@ from src.bucket import BucketQuery, bucket_filter_sql, validate_bucket
 from app.price_round import round_price
 from src.db import execute_sql, row_to_dict
 from src.sql_clauses import sentiment_source_clause
-from src.market_data_service import _CRYPTO_SYMBOLS, get_realtime_quotes_batch
+from src.market_data_service import (
+    _CRYPTO_SYMBOLS,
+    get_company_info,
+    get_realtime_quotes_batch,
+    yahoo_stale_since,
+)
 from src.price_service import (
     get_latest_close,
     get_latest_closes_batch,
     get_ohlcv,
     get_previous_close,
 )
+from src.return_metrics import get_return_metrics_batch
 
 logger = logging.getLogger(__name__)
 router = APIRouter()
+
+# Longest GET /stocks/{ticker} waits for Yahoo about a ticker it has never been asked for. The
+# page loads this once and does not poll, so it is worth a moment; after that the last good
+# answer is served at once.
+YAHOO_WAIT = 1.0
+_RETURN_FIELDS = ("return1w", "return1m", "return3m")
 
 
 # ---------------------------------------------------------------------------
@@ -300,7 +313,7 @@ def _position_weight(symbol: str) -> tuple[bool, float | None]:
             [r["symbol"] for r in position_rows],
             latest_closes=get_latest_closes_batch,
             previous_closes=None,
-            realtime_quotes=get_realtime_quotes_batch,
+            realtime_quotes=partial(get_realtime_quotes_batch, wait=0),
         )
         equity = round(sum(equity_by_symbol(position_rows, prices_map, yf_quotes).values()), 2)
         total = positions_total_value(None)
@@ -350,6 +363,10 @@ def get_stock_profile(
                 raise HTTPException(
                     status_code=404, detail=f"Symbol {symbol} not found"
                 )
+
+        # Start Yahoo now; the answers are collected after the queries below.
+        get_company_info(symbol, wait=0)
+        get_return_metrics_batch([symbol], need=_RETURN_FIELDS, wait=0)
 
         latest = current_price or 0.0
         prev = previous_close or latest
@@ -523,18 +540,14 @@ def get_stock_profile(
 
         now_str = datetime.utcnow().isoformat() + "Z"
 
-        # ---- 7. yfinance enrichment (return metrics + company info) --------
-        yf_returns: dict | None = None
-        yf_company: dict | None = None
-        try:
-            from src.market_data_service import get_company_info, get_return_metrics
-
-            yf_returns = get_return_metrics(symbol)
-            yf_company = get_company_info(symbol)
-        except Exception as exc:
-            logger.debug("yfinance enrichment skipped for %s: %s", symbol, exc)
-
         held, position_weight_pct = _position_weight(symbol)
+
+        # ---- 7. Return metrics (stored bars, then Yahoo) + company info (Yahoo) --------
+        returns = get_return_metrics_batch([symbol], need=_RETURN_FIELDS, wait=YAHOO_WAIT).get(symbol, {})
+        company = get_company_info(symbol, wait=YAHOO_WAIT) or {}
+        stale_since = yahoo_stale_since(symbol)
+        if stale_since:  # part of the profile is an older Yahoo answer: say how old
+            now_str = stale_since.replace(tzinfo=None).isoformat() + "Z"
 
         profile = StockProfileCurrent(
             ticker=symbol,
@@ -542,13 +555,13 @@ def get_stock_profile(
             latestClosePrice=round_price(latest) if latest else None,
             previousClosePrice=round_price(prev) if prev else None,
             dailyChangePct=daily_chg_pct,
-            # Return metrics from yfinance
-            return1wPct=(yf_returns or {}).get("return1w"),
-            return1mPct=(yf_returns or {}).get("return1m"),
-            return3mPct=(yf_returns or {}).get("return3m"),
-            return1yPct=(yf_returns or {}).get("return1y"),
-            volatility30d=(yf_returns or {}).get("volatility30d"),
-            volatility90d=(yf_returns or {}).get("volatility90d"),
+            # Return metrics
+            return1wPct=returns.get("return1w"),
+            return1mPct=returns.get("return1m"),
+            return3mPct=returns.get("return3m"),
+            return1yPct=returns.get("return1y"),
+            volatility30d=returns.get("volatility30d"),
+            volatility90d=returns.get("volatility90d"),
             yearHigh=(
                 float(stats_dict["year_high"]) if stats_dict.get("year_high") else None
             ),
@@ -603,10 +616,10 @@ def get_stock_profile(
             labelOptionsCount=int(lc.get("opt") or 0),
             labelCatalystNewsCount=int(lc.get("cat") or 0),
             # Company metadata from yfinance
-            companyName=(yf_company or {}).get("name"),
-            sector=(yf_company or {}).get("sector") or None,
-            industry=(yf_company or {}).get("industry") or None,
-            marketCap=(yf_company or {}).get("marketCap") or None,
+            companyName=company.get("name"),
+            sector=company.get("sector") or None,
+            industry=company.get("industry") or None,
+            marketCap=company.get("marketCap") or None,
         )
         return redact(profile, viewer)
 

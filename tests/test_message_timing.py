@@ -31,6 +31,11 @@ def _client_call(method, url, **kw):
     return call
 
 
+def _stock_profile():
+    with patch("app.routes.stocks.get_return_metrics_batch", return_value={}):  # its own SQL module
+        _client_call("get", "/stocks/NVDA")()
+
+
 def _orchestrator():
     from src.analysis.orchestrator import _assemble_input
 
@@ -64,7 +69,7 @@ CASES = [
     ("app.routes.sentiment", "messages", _client_call("get", "/sentiment/messages?ticker=NVDA")),
     ("app.routes.sentiment", "feed", _client_call("get", "/sentiment/feed?days=30")),
     ("app.routes.sentiment", "reparse", _client_call("post", "/sentiment/reparse", json={"resetStatuses": ["skipped"], "sinceDays": 7})),
-    ("app.routes.stocks", "profile", _client_call("get", "/stocks/NVDA")),
+    ("app.routes.stocks", "profile", _stock_profile),
     ("app.routes.stocks", "ideas", _client_call("get", "/stocks/NVDA/ideas")),
     ("src.analysis.orchestrator", "orchestrator", _orchestrator),
     ("app.routes.people", "unmatched", _client_call("get", "/identities/unmatched")),

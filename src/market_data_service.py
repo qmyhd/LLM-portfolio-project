@@ -1,9 +1,14 @@
 """
-Market Data Service — yfinance wrapper with TTL caching.
+Market Data Service — yfinance wrapper, cached.
 
 Provides supplementary market data as a FALLBACK to Databento/SnapTrade.
 All public functions return None or empty dicts on failure — they never raise
 exceptions to callers.
+
+Quotes, return metrics, company info and crypto history are stale-while-revalidate
+(`src/swr_cache.py`): past its fresh time the last good value is still served while one
+background fetch replaces it. `wait` says what happens when there is no such value: None
+(default) fetches now, 0 returns at once without it, n seconds gives the fetch that long.
 
 This module is NOT the primary price source.  ``src/price_service.py``
 (Databento via ``ohlcv_daily``) remains the source of truth for OHLCV data.
@@ -12,36 +17,49 @@ This module is NOT the primary price source.  ``src/price_service.py``
 import logging
 import math
 import threading
-from datetime import date, timedelta
-from typing import Optional
+from collections.abc import Callable
+from datetime import date, datetime, timedelta
+from typing import Any, Optional
 
 from cachetools import TTLCache
 
 from src.retry_utils import hardened_retry
+from src.swr_cache import SwrCache
 
 logger = logging.getLogger(__name__)
 
 # ---------------------------------------------------------------------------
-# Cache configuration  (thread-safe, one per data category)
+# Cache configuration  (thread-safe, one per data category; market data only, same for every role)
 # ---------------------------------------------------------------------------
-_company_cache = TTLCache(maxsize=500, ttl=86_400)  # 24 h
-_company_lock = threading.Lock()
+# Lambdas, so a fetcher is looked up when it runs (tests patch them by name).
+_HOUR = 3_600.0
+_DAY = 24 * _HOUR
 
-_quote_cache = TTLCache(maxsize=500, ttl=300)  # 5 min
-_quote_lock = threading.Lock()
-
-_returns_cache = TTLCache(maxsize=500, ttl=3_600)  # 1 h (misses too, as _MISS)
-_returns_lock = threading.Lock()
-# A failed fetch (yfinance down, rate limited) is retried soon; only a real "no history"
-# answer is worth the hour above.
-_returns_fail_cache = TTLCache(maxsize=500, ttl=300)  # 5 min
-_MISS = object()  # cached "no metrics for this symbol"
+_company_cache = SwrCache(
+    "company info", lambda syms: _fetch_each(_fetch_company_info, syms),
+    fresh=_DAY, keep=30 * _DAY, miss=_HOUR, fail=300,
+)
+# A quote keeps its price for a day as a last resort, but its day change only for an hour
+# (see get_realtime_quotes_batch).
+_quote_cache = SwrCache(
+    "quotes", lambda syms: _fetch_quotes(syms), fresh=300, keep=_DAY, fail=60
+)
+QUOTE_DAY_CHANGE_MAX_AGE = _HOUR
+# A failed fetch (yfinance down, rate limited) is retried after 5 minutes; a real "no history"
+# answer is worth the hour.
+_returns_cache = SwrCache(
+    "return metrics", lambda syms: _fetch_each(_fetch_return_metrics, syms),
+    fresh=_HOUR, keep=_DAY, fail=300,
+)
+# Two years per symbol, sliced per request: every chart period comes from one fetch a symbol.
+CRYPTO_HISTORY_DAYS = 740
+_crypto_history_cache = SwrCache(
+    "crypto history", lambda syms: _fetch_each(_fetch_crypto_history, syms),
+    fresh=_HOUR, keep=7 * _DAY, miss=300, fail=60, maxsize=50,
+)
 
 _search_cache = TTLCache(maxsize=200, ttl=3_600)  # 1 h
 _search_lock = threading.Lock()
-
-_crypto_series_cache = TTLCache(maxsize=200, ttl=3_600)  # 1 h
-_crypto_series_lock = threading.Lock()
 
 # Known crypto tickers that need -USD suffix for yfinance
 _CRYPTO_SYMBOLS = frozenset(
@@ -82,114 +100,66 @@ def _yf_symbol(symbol: str) -> str:
 # ---------------------------------------------------------------------------
 
 
-def get_company_info(symbol: str) -> Optional[dict]:
+def get_company_info(symbol: str, wait: float | None = None) -> Optional[dict]:
     """Return ``{name, sector, industry, marketCap}`` or *None* on failure."""
     symbol = symbol.upper().strip()
-
-    with _company_lock:
-        cached = _company_cache.get(symbol)
-        if cached is not None:
-            return cached
-
-    try:
-        result = _fetch_company_info(symbol)
-        if result:
-            with _company_lock:
-                _company_cache[symbol] = result
-        return result
-    except Exception as e:
-        logger.warning("yfinance company info failed for %s: %s", symbol, e)
-        return None
+    hit = _company_cache.get_many([symbol], wait).get(symbol)
+    return hit.value if hit else None
 
 
 def get_realtime_quote(symbol: str) -> Optional[dict]:
     """Return ``{price, previousClose, dayChange, dayChangePct}`` or *None*."""
-    symbol = symbol.upper().strip()
-
-    with _quote_lock:
-        cached = _quote_cache.get(symbol)
-        if cached is not None:
-            return cached
-
-    try:
-        result = _fetch_realtime_quote(symbol)
-        if result:
-            with _quote_lock:
-                _quote_cache[symbol] = result
-        return result
-    except Exception as e:
-        logger.warning("yfinance quote failed for %s: %s", symbol, e)
-        return None
+    return get_realtime_quotes_batch([symbol]).get(symbol.upper().strip())
 
 
-def get_realtime_quotes_batch(symbols: list[str]) -> dict[str, dict]:
-    """Batch-fetch quotes.  Uses ``yf.Tickers()`` for efficiency.
+def get_realtime_quotes_batch(symbols: list[str], wait: float | None = None) -> dict[str, dict]:
+    """Quotes for many symbols, fetched as one job: {symbol: quote}. Failures are left out.
 
-    Returns a dict mapping *original* symbol → quote dict.
-    Symbols that fail are silently omitted.
+    A quote served past ``QUOTE_DAY_CHANGE_MAX_AGE`` carries its price only: previousClose,
+    dayChange and dayChangePct are None, because an old change is not today's.
     """
-    if not symbols:
-        return {}
-
-    symbols = [s.upper().strip() for s in symbols]
-
-    # Separate cache hits from misses
-    results: dict[str, dict] = {}
-    cache_misses: list[str] = []
-
-    with _quote_lock:
-        for sym in symbols:
-            cached = _quote_cache.get(sym)
-            if cached is not None:
-                results[sym] = cached
-            else:
-                cache_misses.append(sym)
-
-    if not cache_misses:
-        return results
-
-    # Batch fetch the misses
-    try:
-        batch = _fetch_quotes_batch(cache_misses)
-        with _quote_lock:
-            for sym, quote in batch.items():
-                _quote_cache[sym] = quote
-                results[sym] = quote
-    except Exception as e:
-        logger.warning("yfinance batch quote failed: %s", e)
-        # Fall back to individual fetches
-        for sym in cache_misses:
-            quote = get_realtime_quote(sym)
-            if quote:
-                results[sym] = quote
-
-    return results
+    hits = _quote_cache.get_many([s.upper().strip() for s in symbols], wait)
+    return {
+        sym: hit.value
+        if hit.age < QUOTE_DAY_CHANGE_MAX_AGE
+        else {**hit.value, "previousClose": None, "dayChange": None, "dayChangePct": None}
+        for sym, hit in hits.items()
+    }
 
 
-def get_return_metrics(symbol: str) -> Optional[dict]:
-    """Return ``{return1w, return1m, return3m, return1y, volatility30d, volatility90d}`` or *None*."""
+def get_yahoo_return_metrics(symbols: list[str], wait: float | None = None) -> dict[str, dict]:
+    """``{return1w, return1m, return3m, return1y, volatility30d, volatility90d}`` per symbol, from
+    Yahoo. Routes use ``src.return_metrics``, which reads stored bars first."""
+    hits = _returns_cache.get_many([s.upper().strip() for s in symbols], wait)
+    return {sym: hit.value for sym, hit in hits.items()}
+
+
+def yahoo_stale_since(symbol: str) -> Optional[datetime]:
+    """Fetch time of the oldest past-its-time company info or return metrics served for
+    ``symbol``; None when what is served is current."""
     symbol = symbol.upper().strip()
+    times = [c.stale_since(symbol) for c in (_company_cache, _returns_cache)]
+    return min((t for t in times if t), default=None)
 
-    with _returns_lock:
-        cached = _returns_cache.get(symbol)
-        if cached is not None:
-            return None if cached is _MISS else cached
-        if symbol in _returns_fail_cache:
-            return None
 
-    # A miss (no history, or a failure after the retries) is cached too: GET /portfolio asks
-    # for every holding in turn, and an uncached miss cost a network call (plus retry sleeps)
-    # per such ticker on every page load.
-    try:
-        result = _fetch_return_metrics(symbol)
-    except Exception as e:
-        logger.warning("yfinance return metrics failed for %s: %s", symbol, e)
-        with _returns_lock:
-            _returns_fail_cache[symbol] = _MISS
-        return None
-    with _returns_lock:
-        _returns_cache[symbol] = result or _MISS
-    return result or None
+def _fetch_each(fetch_one: Callable[[str], Any], symbols: list[str]) -> dict[str, Any]:
+    """``fetch_one`` per symbol. One that raises is left out (retried soon); None is an answer."""
+    out: dict[str, Any] = {}
+    for symbol in symbols:
+        try:
+            out[symbol] = fetch_one(symbol) or None
+        except Exception as e:
+            logger.warning("yfinance lookup failed for %s: %s", symbol, e)
+    return out
+
+
+def _fetch_quotes(symbols: list[str]) -> dict[str, dict | None]:
+    if len(symbols) > 1:
+        try:
+            return _fetch_quotes_batch(symbols)
+        except Exception as e:
+            logger.warning("yfinance batch quote failed: %s", e)
+    return _fetch_each(_fetch_realtime_quote, symbols)
 
 
 @hardened_retry(max_retries=2, delay=1)
@@ -217,26 +187,28 @@ def _fetch_crypto_price_series(symbol: str, start: date, end: date) -> dict[str,
     return out
 
 
-def get_crypto_price_series(symbol: str, start: date, end: date) -> dict[str, float]:
-    """Daily close series for a crypto symbol over [start, end] inclusive.
+def _fetch_crypto_history(symbol: str) -> dict[str, float]:
+    today = date.today()
+    return _fetch_crypto_price_series(symbol, today - timedelta(days=CRYPTO_HISTORY_DAYS), today)
 
-    Returns ``{iso_date: close}``; an empty dict on any failure (never raises),
-    consistent with the rest of this module.
+
+def get_crypto_price_series_batch(
+    symbols: list[str], start: date, end: date, wait: float | None = None
+) -> dict[str, dict[str, float]]:
+    """Daily close series per crypto symbol over [start, end] inclusive: {symbol: {iso_date: close}}.
+
+    A symbol that cannot be had is left out (never raises). Each symbol is its own background
+    fetch, so ``wait`` covers them all together. History reaches back CRYPTO_HISTORY_DAYS.
     """
-    symbol = symbol.upper().strip()
-    key = (symbol, start.isoformat(), end.isoformat())
-    with _crypto_series_lock:
-        cached = _crypto_series_cache.get(key)
-        if cached is not None:
-            return cached
-    try:
-        result = _fetch_crypto_price_series(symbol, start, end)
-    except Exception as e:
-        logger.warning("crypto price series failed for %s: %s", symbol, e)
-        return {}
-    with _crypto_series_lock:
-        _crypto_series_cache[key] = result
-    return result
+    symbols = list(dict.fromkeys(s.upper().strip() for s in symbols))
+    if wait is not None:
+        for symbol in symbols:
+            _crypto_history_cache.get_many([symbol], wait=0)
+    lo, hi = start.isoformat(), end.isoformat()
+    return {
+        sym: {d: c for d, c in hit.value.items() if lo <= d <= hi}
+        for sym, hit in _crypto_history_cache.get_many(symbols, wait).items()
+    }
 
 
 def search_symbols(query: str) -> list[dict]:

@@ -148,8 +148,8 @@ def _profile_and_summary(client, rows=None):
         stack.enter_context(patch("app.routes.stocks.positions_total_value", return_value=0))
         stack.enter_context(patch("app.routes.stocks.get_latest_close", return_value=10.0))
         stack.enter_context(patch("app.routes.stocks.get_previous_close", return_value=9.0))
-        stack.enter_context(patch("src.market_data_service.get_return_metrics", return_value={}))
-        stack.enter_context(patch("src.market_data_service.get_company_info", return_value={}))
+        stack.enter_context(patch("app.routes.stocks.get_return_metrics_batch", return_value={}))
+        stack.enter_context(patch("app.routes.stocks.get_company_info", return_value={}))
         profile = client.get("/stocks/NVDA").json()
         summary = client.get("/sentiment/summary?ticker=NVDA").json()
     return profile, summary, seen

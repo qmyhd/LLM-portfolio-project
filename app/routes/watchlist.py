@@ -25,6 +25,8 @@ from src.price_service import (
 logger = logging.getLogger(__name__)
 router = APIRouter()
 
+QUOTE_WAIT = 1.5  # seconds, only for tickers with neither stored bars nor a cached quote
+
 
 class WatchlistItem(BaseModel):
     """Watchlist item with current price data."""
@@ -93,7 +95,8 @@ def get_watchlist_prices(
         try:
             from src.market_data_service import get_realtime_quotes_batch
 
-            yf_quotes = get_realtime_quotes_batch(missing)
+            # A ticker with no price is dropped from the list, so a new one gets a moment.
+            yf_quotes = get_realtime_quotes_batch(missing, wait=QUOTE_WAIT)
         except Exception:
             pass
 
@@ -103,9 +106,10 @@ def get_watchlist_prices(
         prev = prev_map.get(symbol)
         yf_q = yf_quotes.get(symbol)
 
-        if price is None and yf_q:
+        # A quote too old to say today's change has no previousClose: no row, as when Yahoo fails.
+        if price is None and yf_q and yf_q.get("previousClose"):
             price = yf_q["price"]
-            prev = yf_q.get("previousClose", price)
+            prev = yf_q["previousClose"]
             source = "yfinance"
         elif price is not None:
             prev = prev or price

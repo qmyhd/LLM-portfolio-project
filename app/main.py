@@ -32,9 +32,11 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 
 from app.auth import assert_auth_configured, is_development, require_api_key
+from app import warm
 from app.access import enforce_access
 from app.auth import auth_validation_error_handler
 from app.auth import router as auth_router
+from app.compression import LEVEL, MINIMUM_SIZE, JsonGZipMiddleware
 from app.routes import (
     activities,
     chat,
@@ -117,6 +119,8 @@ async def lifespan(app: FastAPI):
     except Exception:
         logger.warning("OpenBB module not loaded")
 
+    warm.start()  # in the background: the server is up meanwhile
+
     yield
 
     # Shutdown
@@ -169,6 +173,7 @@ app.add_middleware(
     allow_headers=["*"],
     expose_headers=["X-Request-ID"],
 )
+app.add_middleware(JsonGZipMiddleware, minimum_size=MINIMUM_SIZE, compresslevel=LEVEL)
 
 
 # Include routers with API key authentication

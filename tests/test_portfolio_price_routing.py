@@ -9,6 +9,12 @@ from unittest.mock import MagicMock, patch
 import pytest
 
 
+@pytest.fixture(autouse=True)
+def _no_return_metrics():
+    with patch("app.routes.portfolio.get_return_metrics_batch", return_value={}):
+        yield
+
+
 @pytest.fixture
 def client():
     """Create test client with auth disabled."""
@@ -354,7 +360,7 @@ class TestTvSymbol:
 class TestTotalsUseUnroundedCost:
     """Summary totals come from the unrounded cost basis, not from the 2-place averageBuyPrice."""
 
-    @patch("app.routes.portfolio.get_return_metrics", return_value=None)
+    @patch("app.routes.portfolio.get_return_metrics_batch", return_value={})
     @patch("app.routes.portfolio.get_realtime_quotes_batch")
     @patch("app.routes.portfolio.get_previous_closes_batch")
     @patch("app.routes.portfolio.get_latest_closes_batch")

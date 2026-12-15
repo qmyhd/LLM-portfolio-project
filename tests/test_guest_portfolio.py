@@ -256,7 +256,7 @@ def get_as():
         viewer = OWNER_VIEWER if role == "owner" else Viewer(f"{role}-id", role)
         app.dependency_overrides[resolve_viewer] = lambda: viewer
         app.dependency_overrides[require_api_key] = lambda: None
-        with patched(calls=calls, **seed), patch("app.routes.portfolio.get_return_metrics", return_value=None):
+        with patched(calls=calls, **seed), patch("app.routes.portfolio.get_return_metrics_batch", return_value={}):
             return TestClient(app).get(url)
 
     yield call

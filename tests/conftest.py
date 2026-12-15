@@ -544,6 +544,31 @@ def _owner_viewer_for_route_tests():
 
 
 # =============================================================================
+# NO REAL YAHOO
+# =============================================================================
+
+
+def _install_yahoo_guard():
+    """For the whole session, because a background fetch can outlive the test that started it.
+    Tests that need an answer patch over it."""
+    import yfinance
+
+    def guarded(name, real):
+        def call(*args, **kwargs):
+            if _current_test["exempt"]:
+                return real(*args, **kwargs)
+            raise ConnectionError(f"{_current_test['name']}: real Yahoo call blocked (yfinance.{name})")
+
+        return call
+
+    for name in ("Ticker", "Tickers", "Search", "download"):
+        setattr(yfinance, name, guarded(name, getattr(yfinance, name)))
+
+
+_install_yahoo_guard()
+
+
+# =============================================================================
 # NO REAL DISCORD
 # =============================================================================
 
@@ -576,6 +601,19 @@ def discord_guard(request, monkeypatch):
     monkeypatch.setattr(approval_alert, "httpx", guard)
     approval_alert._reset_counter()
     yield guard
+
+
+@pytest.fixture(autouse=True)
+def _fresh_market_caches(monkeypatch):
+    """The market-data caches are process-wide; every test starts and ends without them, and the
+    app's startup warm-up (a thread that would fill them) is off. tests/test_warm.py calls it."""
+    from app import warm
+    from src.swr_cache import clear_all
+
+    monkeypatch.setattr(warm, "start", lambda: None)
+    clear_all()
+    yield
+    clear_all()
 
 
 @pytest.fixture(autouse=True)

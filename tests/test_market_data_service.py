@@ -4,45 +4,19 @@ Tests for market_data_service.py — yfinance wrapper.
 All tests mock yfinance to avoid network calls.
 """
 
-import threading
 from unittest.mock import MagicMock, patch
 
 import pytest
 
 
-# ---------------------------------------------------------------------------
-# Helpers
-# ---------------------------------------------------------------------------
-
-def _clear_caches():
-    """Clear all TTL caches between tests to avoid cross-test pollution."""
-    from src.market_data_service import (
-        _company_cache,
-        _company_lock,
-        _quote_cache,
-        _quote_lock,
-        _returns_cache,
-        _returns_fail_cache,
-        _returns_lock,
-        _search_cache,
-        _search_lock,
-    )
-    with _company_lock:
-        _company_cache.clear()
-    with _quote_lock:
-        _quote_cache.clear()
-    with _returns_lock:
-        _returns_cache.clear()
-        _returns_fail_cache.clear()
-    with _search_lock:
-        _search_cache.clear()
-
-
 @pytest.fixture(autouse=True)
-def clear_caches():
-    _clear_caches()
+def clear_search_cache():
+    """The other caches are cleared for every test by conftest."""
+    import src.market_data_service as m
+
+    m._search_cache.clear()
     yield
-    _clear_caches()
+    m._search_cache.clear()
 
 
 # ---------------------------------------------------------------------------
@@ -163,67 +137,69 @@ class TestGetRealtimeQuotesBatch:
 
 
 # ---------------------------------------------------------------------------
-# get_return_metrics
+# get_yahoo_return_metrics
 # ---------------------------------------------------------------------------
 
-class TestGetReturnMetrics:
+class TestYahooReturnMetrics:
 
     def test_returns_metrics(self):
-        with patch("src.market_data_service._fetch_return_metrics") as mock_fetch:
-            mock_fetch.return_value = {
-                "return1w": 2.5,
-                "return1m": 5.1,
-                "return3m": 12.3,
-                "return1y": 35.7,
-                "volatility30d": 22.4,
-                "volatility90d": 20.1,
-            }
-            from src.market_data_service import get_return_metrics
-
-            result = get_return_metrics("AAPL")
-
-        assert result is not None
-        assert result["return1w"] == 2.5
-        assert result["volatility30d"] == 22.4
-
-    def test_returns_none_on_failure(self):
-        with patch("src.market_data_service._fetch_return_metrics", side_effect=Exception("err")):
-            from src.market_data_service import get_return_metrics
-
-            result = get_return_metrics("AAPL")
-        assert result is None
-
-    def test_a_failed_fetch_is_cached_for_minutes_not_an_hour(self):
-        """A yfinance outage must not blank a ticker's returns for an hour after it ends."""
         import src.market_data_service as m
 
-        with patch("src.market_data_service._fetch_return_metrics", side_effect=Exception("down")) as f:
-            assert m.get_return_metrics("AAPL") is None
-            assert m.get_return_metrics("AAPL") is None
-        assert f.call_count == 1  # remembered briefly, so a page load does not retry per call
-        assert m._returns_fail_cache.ttl == 300
-        assert "AAPL" in m._returns_fail_cache and "AAPL" not in m._returns_cache
+        metrics = {"return1w": 2.5, "return1m": 5.1, "return3m": 12.3, "return1y": 35.7,
+                   "volatility30d": 22.4, "volatility90d": 20.1}
+        with patch("src.market_data_service._fetch_return_metrics", return_value=metrics):
+            assert m.get_yahoo_return_metrics(["aapl "]) == {"AAPL": metrics}
 
-        # a genuine "no history" answer keeps the hour
-        with patch("src.market_data_service._fetch_return_metrics", return_value=None):
-            assert m.get_return_metrics("ZZZZ") is None
-        assert "ZZZZ" in m._returns_cache
+    def test_one_failure_does_not_lose_the_others(self):
+        import src.market_data_service as m
 
-    def test_a_miss_is_remembered_so_portfolio_loads_do_not_refetch(self):
-        """GET /portfolio asks for every holding's metrics in turn. A ticker yfinance has no
-        history for (or a fetch that fails after its retries) used to be asked again on every
-        page load, a network call (and up to 3 s of retry sleeps) per such ticker per load."""
-        from src.market_data_service import get_return_metrics
+        def fetch(symbol):
+            if symbol == "BAD":
+                raise RuntimeError("down")
+            return {"return1w": 1.0}
 
-        with patch("src.market_data_service._fetch_return_metrics", return_value=None) as none_fetch:
-            assert get_return_metrics("DELISTED") is None
-            assert get_return_metrics("DELISTED") is None
-        assert none_fetch.call_count == 1
+        with patch("src.market_data_service._fetch_return_metrics", side_effect=fetch):
+            assert m.get_yahoo_return_metrics(["BAD", "BTC"]) == {"BTC": {"return1w": 1.0}}
 
-        with patch("src.market_data_service._fetch_return_metrics", side_effect=Exception("err")) as bad:
-            assert get_return_metrics("FLAKY") is None
-            assert get_return_metrics("FLAKY") is None
-        assert bad.call_count == 1
+    @pytest.mark.parametrize(("answer", "asked_again_after"), [({"side_effect": Exception("down")}, 300), ({"return_value": None}, 3600)])
+    def test_a_failure_is_remembered_for_minutes_and_no_history_for_an_hour(self, answer, asked_again_after, monkeypatch):
+        """An uncached miss cost a network call (and retry sleeps) per such ticker per page load,
+        and an outage remembered for an hour blanked the returns long after it ended."""
+        import src.market_data_service as m
+        from src import swr_cache
+
+        now = [1000.0]
+        monkeypatch.setattr(swr_cache, "time", MagicMock(monotonic=lambda: now[0]))
+        with patch("src.market_data_service._fetch_return_metrics", **answer) as fetch:
+            assert m.get_yahoo_return_metrics(["ZZZZ"]) == {}
+            now[0] += asked_again_after - 1
+            assert m.get_yahoo_return_metrics(["ZZZZ"]) == {}
+            assert fetch.call_count == 1
+            now[0] += 2
+            m.get_yahoo_return_metrics(["ZZZZ"])
+            assert fetch.call_count == 2
+
+
+class TestAgedQuote:
+
+    def test_an_hour_old_quote_keeps_its_price_but_not_its_day_change(self, monkeypatch):
+        import src.market_data_service as m
+        from src import swr_cache
+
+        now = [1000.0]
+        monkeypatch.setattr(swr_cache, "time", MagicMock(monotonic=lambda: now[0]))
+        quote = {"price": 10.0, "previousClose": 8.0, "dayChange": 2.0, "dayChangePct": 25.0}
+        with patch("src.market_data_service._fetch_realtime_quote", return_value=quote):
+            assert m.get_realtime_quotes_batch(["BTC"]) == {"BTC": quote}
+        with patch("src.market_data_service._fetch_realtime_quote", side_effect=Exception("down")):
+            now[0] += 3500
+            assert m.get_realtime_quotes_batch(["BTC"], wait=0) == {"BTC": quote}
+            now[0] += 200
+            assert m.get_realtime_quotes_batch(["BTC"], wait=0) == {
+                "BTC": {"price": 10.0, "previousClose": None, "dayChange": None, "dayChangePct": None}
+            }
+            now[0] += 86_400
+            assert m.get_realtime_quotes_batch(["BTC"], wait=0) == {}
 
 
 # ---------------------------------------------------------------------------

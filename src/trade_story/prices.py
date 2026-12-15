@@ -13,6 +13,7 @@ from zoneinfo import ZoneInfo
 
 from src.db import execute_sql
 from src.market_data_service import _CRYPTO_SYMBOLS
+from src.swr_cache import SwrCache
 from src.yahoo_history import Split
 
 ET = ZoneInfo("America/New_York")
@@ -61,26 +62,35 @@ def load_splits(symbol: str) -> list[Split]:
     return [Split(r._mapping["ex_date"], float(r._mapping["ratio"])) for r in rows]
 
 
+# Read by several routes of one page; new splits arrive with the nightly run.
+_splits_cache = SwrCache(
+    "stock splits", lambda syms: _query_splits(syms), fresh=300, fail=0, maxsize=2000, raises=True
+)
+
+
 def load_splits_by_symbol(symbols: list[str]) -> dict[str, list[Split]]:
     """Splits for many symbols in one query, ordered by ex_date: {symbol: [Split, ...]}.
+    Remembered for five minutes. Symbols without splits are left out.
 
     Empty when `stock_splits` does not exist yet (migration 082 not applied), so callers
     fall back to raw closes, as before this table existed.
     """
-    if not symbols:
-        return {}
+    return {sym: hit.value for sym, hit in _splits_cache.get_many(symbols).items() if hit.value}
+
+
+def _query_splits(symbols: list[str]) -> dict[str, list[Split]]:
     exists = execute_sql(
         "SELECT to_regclass('public.stock_splits') IS NOT NULL AS ok", {}, fetch_results=True
     )
     if not exists or not exists[0]._mapping["ok"]:
-        return {}
+        return {}  # not "no splits": asked again next time
     rows = execute_sql(
         "SELECT symbol, ex_date, ratio FROM stock_splits WHERE symbol = ANY(:symbols) "
         "ORDER BY symbol, ex_date",
         {"symbols": list(symbols)},
         fetch_results=True,
     )
-    out: dict[str, list[Split]] = {}
+    out: dict[str, list[Split]] = {sym: [] for sym in symbols}
     for r in rows or []:
         m = r._mapping
         out.setdefault(m["symbol"], []).append(Split(m["ex_date"], float(m["ratio"])))
@@ -158,11 +168,16 @@ def fill_index(bars: list[Bar], executed_at: datetime) -> int | None:
     return pos - 1 if pos else None
 
 
+def spans_gap(first: date, last: date, sessions: int) -> bool:
+    """True when `sessions` trading days took so many calendar days that bars must be missing."""
+    return (last - first).days > sessions * 1.6 + 6
+
+
 def forward(bars: list[Bar], i: int, n: int, base: float) -> Forward:
     j = i + n
     if j >= len(bars):
         return Forward(None, "not yet", None)
-    if (bars[j].d - bars[i].d).days > n * 1.6 + 6:
+    if spans_gap(bars[i].d, bars[j].d, n):
         return Forward(None, "price gap", None)
     return Forward(bars[j].c / base - 1, None, j)
 

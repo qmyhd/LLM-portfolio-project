@@ -24,6 +24,7 @@ Note:
 from __future__ import annotations
 
 import logging
+import math
 from datetime import date
 from typing import Optional
 
@@ -32,8 +33,18 @@ import pandas as pd
 from src.db import execute_sql, healthcheck
 from src.market_data_service import _CRYPTO_SYMBOLS
 from src.retry_utils import hardened_retry
+from src.swr_cache import SwrCache
 
 logger = logging.getLogger(__name__)
+
+# Daily bars change once a night, so a page's routes and its 60-second polls share one read.
+CLOSES_TTL = 300.0
+_last_bars_cache = SwrCache(
+    "last two bars", lambda syms: _query_last_bars(syms), fresh=CLOSES_TTL, fail=0, maxsize=2000, raises=True
+)
+_closes_cache = SwrCache(
+    "close history", lambda keys: {k: _query_closes(*k) for k in keys}, fresh=CLOSES_TTL, fail=0, maxsize=16, raises=True
+)
 
 
 @hardened_retry(max_retries=3, delay=1)
@@ -154,45 +165,14 @@ def get_latest_closes_batch(symbols: list[str]) -> dict[str, float]:
         return {}
 
     try:
-        # Use a subquery to get the latest date for each symbol, then join to get prices
-        rows = execute_sql(
-            """
-            WITH latest_dates AS (
-                SELECT symbol, MAX(date) as max_date
-                FROM ohlcv_daily
-                WHERE symbol = ANY(:symbols)
-                GROUP BY symbol
-            )
-            SELECT o.symbol, o.close
-            FROM ohlcv_daily o
-            JOIN latest_dates ld ON o.symbol = ld.symbol AND o.date = ld.max_date
-            """,
-            params={"symbols": symbols},
-            fetch_results=True,
-        )
-
-        if not rows:
-            logger.debug(f"No price data found for any of {len(symbols)} symbols")
-            return {}
-
-        # Build result dictionary
-        result = {}
-        for row in rows:
-            row_data = dict(row._mapping) if hasattr(row, "_mapping") else row
-            symbol = row_data["symbol"] if isinstance(row_data, dict) else row[0]
-            close = row_data["close"] if isinstance(row_data, dict) else row[1]
-            if close is not None:
-                result[symbol] = float(close)
-
-        logger.debug(f"Fetched prices for {len(result)}/{len(symbols)} symbols")
-        return result
-
+        bars = _last_bars(symbols)
     except Exception as e:
         logger.error(f"Error fetching batch prices: {e}")
         return {}
+    return {sym: float(pair[0][1]) for sym, pair in bars.items() if pair[0][1] is not None}
 
 
-_PRIOR_SESSION_SQL = """
+_LAST_BARS_SQL = """
 SELECT s.symbol, b.date, b.close
 FROM unnest(CAST(:symbols AS text[])) AS s(symbol)
 CROSS JOIN LATERAL (
@@ -205,28 +185,37 @@ CROSS JOIN LATERAL (
 """
 
 
+def _query_last_bars(symbols: list[str]) -> dict[str, list[tuple] | None]:
+    """The two newest (date, close) bars per symbol, newest first; None for a symbol with none.
+    Reads them through the (symbol, date DESC) index."""
+    bars: dict[str, list[tuple]] = {}
+    for row in execute_sql(_LAST_BARS_SQL, params={"symbols": symbols}, fetch_results=True) or []:
+        m = row._mapping if hasattr(row, "_mapping") else row
+        bars.setdefault(m["symbol"], []).append((m["date"], m["close"]))
+    for pair in bars.values():
+        pair.sort(key=lambda t: t[0], reverse=True)
+    return {sym: bars.get(sym) for sym in symbols}
+
+
+def _last_bars(symbols: list[str]) -> dict[str, list[tuple]]:
+    return {sym: hit.value for sym, hit in _last_bars_cache.get_many(symbols).items()}
+
+
 def _prior_session_closes(symbols: list[str]) -> dict[str, float]:
     """Close of the session before each symbol's latest bar.
 
     `ohlcv_daily` holds finished sessions only (the nightly run loads the previous day), so
     the latest bar is always dated before today, and "the last close before today" is the
     latest close itself: a day change against it is always 0. The day change that matches
-    the latest close is latest vs the bar before it. Reads the two newest bars per symbol
-    through the (symbol, date DESC) index. A symbol with one bar, or a NULL close on the
-    earlier bar, is left out.
+    the latest close is latest vs the bar before it. A symbol with one bar, or a NULL close
+    on the earlier bar, is left out.
     """
     from src.trade_story.prices import MAX_REF_GAP_DAYS
 
-    rows = execute_sql(_PRIOR_SESSION_SQL, params={"symbols": symbols}, fetch_results=True)
-    bars: dict[str, list[tuple]] = {}
-    for row in rows or []:
-        m = row._mapping if hasattr(row, "_mapping") else row
-        bars.setdefault(m["symbol"], []).append((m["date"], m["close"]))
     found: dict[str, tuple] = {}
-    for symbol, pair in bars.items():
+    for symbol, pair in _last_bars(symbols).items():
         if len(pair) < 2:
             continue
-        pair.sort(key=lambda t: t[0], reverse=True)
         (latest_date, _), (prev_date, close) = pair[0], pair[1]
         # Two bars further apart than a long weekend are not "yesterday and today": the
         # change would be a multi-week move shown as a day change (same limit as trade stories).
@@ -463,6 +452,48 @@ def get_ohlcv_batch(
         except Exception as e:
             logger.warning(f"Failed to fetch OHLCV for {symbol}: {e}")
     return results
+
+
+def get_closes_batch(
+    symbols: list[str], start: date, end: date, complete_only: bool = False
+) -> dict[str, dict[str, float]]:
+    """Raw daily closes of many symbols in one query: {symbol: {iso_date: close}}, oldest first.
+
+    `complete_only` skips bars missing an open, high or low, as `get_ohlcv` does. Symbols
+    without bars, and crypto (no rows here: the tickers collide), are left out. Callers share
+    the returned dicts and must not change them.
+    """
+    wanted = sorted({s.upper().strip() for s in symbols} - _CRYPTO_SYMBOLS)
+    if not wanted:
+        return {}
+    key = (tuple(wanted), start, end, complete_only)
+    return _closes_cache.get_many([key])[key].value
+
+
+def _query_closes(symbols: tuple[str, ...], start: date, end: date, complete_only: bool) -> dict[str, dict[str, float]]:
+    # The sum is NULL or NaN when any of the four is, and neither passes the comparison.
+    complete = "AND (open + high + low + close) <> 'NaN'" if complete_only else ""
+    rows = execute_sql(
+        f"""
+        SELECT symbol, date, close
+        FROM ohlcv_daily
+        WHERE symbol = ANY(:symbols)
+          AND date >= :start_date
+          AND date <= :end_date
+          AND close IS NOT NULL
+          {complete}
+        ORDER BY symbol, date
+        """,
+        params={"symbols": list(symbols), "start_date": start, "end_date": end},
+        fetch_results=True,
+    )
+    out: dict[str, dict[str, float]] = {}
+    for row in rows or []:
+        m = row._mapping
+        close = None if m["close"] is None else float(m["close"])
+        if close is not None and not math.isnan(close):  # NaN is not valid JSON either
+            out.setdefault(m["symbol"], {})[str(m["date"])] = close
+    return out
 
 
 def get_latest_close_batch(symbols: list[str]) -> dict[str, float]:

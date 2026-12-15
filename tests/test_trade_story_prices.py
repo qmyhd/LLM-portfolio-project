@@ -130,9 +130,16 @@ def test_load_splits_by_symbol_groups_and_skips_a_missing_table():
         got = prices.load_splits_by_symbol(["NVDA", "AVGO", "AAPL"])
     assert got == {"NVDA": [Split(date(2024, 6, 10), 10.0)], "AVGO": [Split(date(2024, 7, 15), 10.0)]}
 
+    with patch.object(prices, "execute_sql", side_effect=AssertionError("remembered")):
+        assert prices.load_splits_by_symbol(["NVDA", "AAPL"]) == {"NVDA": got["NVDA"]}
+
+    prices._splits_cache.clear()
     with patch.object(prices, "execute_sql", return_value=[_mrow(ok=False)]) as sql:
         assert prices.load_splits_by_symbol(["NVDA"]) == {}
     assert sql.call_count == 1  # migration 082 not applied: no query on the missing table
+
+    with patch.object(prices, "execute_sql", side_effect=fake):  # and not remembered as "no splits"
+        assert prices.load_splits_by_symbol(["NVDA"]) == {"NVDA": got["NVDA"]}
 
     with patch.object(prices, "execute_sql") as sql:
         assert prices.load_splits_by_symbol([]) == {}

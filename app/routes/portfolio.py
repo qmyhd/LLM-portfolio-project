@@ -13,6 +13,7 @@ import logging
 import math
 from collections import defaultdict
 from datetime import date, timedelta
+from functools import partial
 from typing import Any
 
 from fastapi import APIRouter, HTTPException, Query, Request
@@ -27,17 +28,20 @@ from src.db import execute_sql
 from src.market_data_service import (
     _CRYPTO_SYMBOLS,
     CRYPTO_IDENTITY,
-    get_crypto_price_series,
+    get_crypto_price_series_batch,
     get_realtime_quotes_batch,
-    get_return_metrics,
 )
 from src.portfolio_returns import compute_return_series, period_window
-from src.price_service import get_latest_closes_batch, get_ohlcv, get_previous_closes_batch
+from src.price_service import get_closes_batch, get_latest_closes_batch, get_previous_closes_batch
+from src.return_metrics import get_return_metrics_batch
 from src.snaptrade_collector import SnapTradeCollector
 from src.trade_story.prices import adjust_series, load_splits_by_symbol
 
 logger = logging.getLogger(__name__)
 router = APIRouter()
+
+# Longest GET /portfolio/return-series waits, once, for crypto history nobody has fetched yet.
+CRYPTO_HISTORY_WAIT = 1.0
 
 
 def _canonical_row_order(rows: list[dict]) -> list[dict]:
@@ -140,7 +144,7 @@ class Position(BaseModel):
     companyName: str | None = None
     assetType: str | None = None  # 'equity' | 'etf' | 'crypto' | 'option'
     tvSymbol: str | None = None  # TradingView widget symbol (e.g. "COINBASE:BTCUSD", "NASDAQ:AAPL")
-    weekChangePct: float | None = None  # 1-week return % from yfinance
+    weekChangePct: float | None = None  # 5-session return % (src/return_metrics.py)
 
 
 class PortfolioSummary(BaseModel):
@@ -333,8 +337,12 @@ def get_portfolio(
             symbols_to_fetch,
             latest_closes=get_latest_closes_batch,
             previous_closes=get_previous_closes_batch,
-            realtime_quotes=get_realtime_quotes_batch,
+            realtime_quotes=partial(get_realtime_quotes_batch, wait=0),
         )
+
+        # Week change for every holding at once: stored bars, then whatever Yahoo has answered
+        # so far. Never waits for Yahoo.
+        returns = get_return_metrics_batch(symbols_to_fetch)
 
         positions = []
         total_value = 0.0
@@ -412,14 +420,7 @@ def get_portfolio(
                     day_change_pct = None
                     day_change = None
 
-            # Week change from yfinance return metrics (cached, no extra API call)
-            week_change_pct = None
-            try:
-                rm = get_return_metrics(symbol)
-                if rm:
-                    week_change_pct = r2n(rm.get("return1w"))
-            except Exception:
-                pass
+            week_change_pct = r2n(returns.get(symbol, {}).get("return1w"))
 
             positions.append(
                 Position(
@@ -834,7 +835,7 @@ def get_movers(
             symbols,
             latest_closes=get_latest_closes_batch,
             previous_closes=get_previous_closes_batch,
-            realtime_quotes=get_realtime_quotes_batch,
+            realtime_quotes=partial(get_realtime_quotes_batch, wait=0),
         )
 
         # Build mover items with crypto-aware day change
@@ -1058,27 +1059,8 @@ def get_sparklines(
         if not equity_symbols:
             return SparklineResponse(sparklines=[], period=period.upper())
 
-        # Single query for equity symbols' close prices
-        rows = execute_sql(
-            """
-            SELECT symbol, date, close
-            FROM ohlcv_daily
-            WHERE symbol = ANY(:symbols)
-              AND date >= :start_date
-              AND date <= :end_date
-            ORDER BY symbol, date ASC
-            """,
-            params={"symbols": equity_symbols, "start_date": str(start_date), "end_date": str(end_date)},
-            fetch_results=True,
-        )
-
-        # Group by symbol
-        grouped: dict[str, list[tuple[str, float]]] = defaultdict(list)
-        for row in rows or []:
-            rd: dict[str, Any] = dict(row._mapping) if hasattr(row, "_mapping") else dict(row)
-            if rd.get("close") is None:
-                continue
-            grouped[rd["symbol"]].append((str(rd["date"]), float(rd["close"])))
+        # One query for every equity's closes.
+        grouped = get_closes_batch(equity_symbols, start_date, end_date)
 
         # Raw closes -> today's share basis, so a split in the window is not a cliff.
         try:
@@ -1089,16 +1071,9 @@ def get_sparklines(
 
         sparklines = []
         for sym in equity_symbols:
-            entries = grouped.get(sym, [])
-            if splits.get(sym):
-                adjusted = adjust_series(dict(entries), splits[sym])
-                entries = [(d, adjusted[d]) for d, _ in entries]
+            closes = adjust_series(grouped.get(sym, {}), splits.get(sym, []))
             sparklines.append(
-                SparklineData(
-                    symbol=sym,
-                    closes=[e[1] for e in entries],
-                    dates=[e[0] for e in entries],
-                )
+                SparklineData(symbol=sym, closes=list(closes.values()), dates=list(closes))
             )
 
         return SparklineResponse(sparklines=sparklines, period=period.upper())
@@ -1192,19 +1167,23 @@ def get_return_series(
         logger.warning("Could not load stock splits; return series uses raw closes", exc_info=True)
         splits = {}
 
-    price_series: dict[str, dict[str, float]] = {}
-    for sym in quantities:
-        if sym in _CRYPTO_SYMBOLS:
-            series = get_crypto_price_series(sym, start, today)
-        else:
-            df = get_ohlcv(sym, start, today)
-            series = {}
-            if not df.empty:
-                for idx, row in df.iterrows():
-                    series[idx.date().isoformat()] = float(row["Close"])
-            series = adjust_series(series, splits.get(sym, []))
-        if series:
-            price_series[sym] = series
+    # Equities: one query. Crypto: the cached Yahoo history; only the first load after a restart
+    # can wait for it, and a coin still missing then is left out, as when Yahoo is down.
+    crypto = [s for s in quantities if s in _CRYPTO_SYMBOLS]
+    price_series = {
+        sym: adjust_series(series, splits.get(sym, []))
+        for sym, series in get_closes_batch(
+            [s for s in quantities if s not in _CRYPTO_SYMBOLS], start, today, complete_only=True
+        ).items()
+    }
+    if crypto:
+        price_series |= {
+            sym: series
+            for sym, series in get_crypto_price_series_batch(
+                crypto, start, today, wait=CRYPTO_HISTORY_WAIT
+            ).items()
+            if series
+        }
 
     points, period_return = compute_return_series(quantities, price_series)
     return ReturnSeriesResponse(

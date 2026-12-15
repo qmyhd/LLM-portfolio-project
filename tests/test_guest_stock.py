@@ -131,8 +131,8 @@ def get_as():
             stack.enter_context(patch("app.routes.stocks.get_latest_closes_batch", return_value={"NVDA": price}))
             stack.enter_context(patch("app.routes.stocks.get_realtime_quotes_batch", return_value={}))
             stack.enter_context(patch("app.routes.stocks.get_ohlcv", return_value=_bars()))
-            stack.enter_context(patch("src.market_data_service.get_return_metrics", return_value={}))
-            stack.enter_context(patch("src.market_data_service.get_company_info", return_value={}))
+            stack.enter_context(patch("app.routes.stocks.get_return_metrics_batch", return_value={}))
+            stack.enter_context(patch("app.routes.stocks.get_company_info", return_value={}))
             return TestClient(app).get(url)
 
     yield call
@@ -293,8 +293,8 @@ def test_guest_order_query_carries_the_sql_filter():
             stack.enter_context(patch("app.routes.stocks.get_latest_closes_batch", return_value={"NVDA": PRICE}))
             stack.enter_context(patch("app.routes.stocks.get_realtime_quotes_batch", return_value={}))
             stack.enter_context(patch("app.routes.stocks.get_ohlcv", return_value=_bars()))
-            stack.enter_context(patch("src.market_data_service.get_return_metrics", return_value={}))
-            stack.enter_context(patch("src.market_data_service.get_company_info", return_value={}))
+            stack.enter_context(patch("app.routes.stocks.get_return_metrics_batch", return_value={}))
+            stack.enter_context(patch("app.routes.stocks.get_company_info", return_value={}))
             client = TestClient(app)
             client.get("/stocks/NVDA")
             client.get("/stocks/NVDA/ohlcv?period=1M")
@@ -329,7 +329,7 @@ def test_weight_equals_portfolio_diversity_with_no_bucket_filter():
             "app.portfolio_total.get_realtime_quotes_batch",
             return_value={"BTC": {"price": 60000.0, "previousClose": 59000.0}},
         ):
-            with patch("app.routes.portfolio.get_return_metrics", return_value=None):
+            with patch("app.routes.portfolio.get_return_metrics_batch", return_value={}):
                 pf = client.get("/portfolio").json()
             diversity = {p["symbol"]: p["portfolioDiversity"] for p in pf["positions"]}
         for sym in ("AAPL", "MSFT", "VOO", "BTC"):
@@ -344,8 +344,8 @@ def test_weight_equals_portfolio_diversity_with_no_bucket_filter():
                 stack.enter_context(patch("app.routes.stocks.get_previous_close", return_value=latest.get(sym, 1.0)))
                 stack.enter_context(patch("app.routes.stocks.get_latest_closes_batch", return_value=latest))
                 stack.enter_context(patch("app.routes.stocks.get_realtime_quotes_batch", return_value={"BTC": {"price": 60000.0, "previousClose": 59000.0}}))
-                stack.enter_context(patch("src.market_data_service.get_return_metrics", return_value={}))
-                stack.enter_context(patch("src.market_data_service.get_company_info", return_value={}))
+                stack.enter_context(patch("app.routes.stocks.get_return_metrics_batch", return_value={}))
+                stack.enter_context(patch("app.routes.stocks.get_company_info", return_value={}))
                 body = client.get(f"/stocks/{sym}").json()
             assert diversity[sym] is not None
             assert body["positionWeightPct"] == diversity[sym], sym

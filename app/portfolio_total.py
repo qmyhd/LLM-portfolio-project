@@ -11,6 +11,7 @@ import logging
 import threading
 import time
 from collections import defaultdict
+from functools import partial
 from typing import Any, Callable
 
 from src.bucket import validate_bucket
@@ -211,7 +212,7 @@ def _compute_positions_total(bucket: str | None) -> float:
         [r["symbol"] for r in position_rows],
         latest_closes=get_latest_closes_batch,
         previous_closes=None,
-        realtime_quotes=get_realtime_quotes_batch,
+        realtime_quotes=partial(get_realtime_quotes_batch, wait=0),
     )
     return round(sum(equity_by_symbol(position_rows, prices_map, yf_quotes).values()), 2)
 
