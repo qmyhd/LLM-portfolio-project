@@ -3,6 +3,11 @@ return None when there is not enough history (never a partial-window number)."""
 
 from __future__ import annotations
 
+from bisect import bisect_left
+from datetime import date, timedelta
+
+from src.trade_story.prices import MAX_REF_GAP_DAYS
+
 from .bars import MBar
 
 
@@ -118,8 +123,9 @@ def range_pct(b: MBar) -> float | None:
 
 
 def rel_volume(bars: list[MBar], n: int = 20) -> float | None:
-    """Last bar's volume / mean volume of the n bars before it."""
-    if len(bars) < n + 1:
+    """Last bar's volume / mean volume of the n bars before it. None when the last volume is
+    missing (0)."""
+    if len(bars) < n + 1 or bars[-1].v <= 0:
         return None
     avg = sum(b.v for b in bars[-n - 1 : -1]) / n
     return bars[-1].v / avg if avg > 0 else None
@@ -132,20 +138,21 @@ def avg_volume(bars: list[MBar], n: int = 20) -> float | None:
 
 
 def dollar_volume(bars: list[MBar], n: int = 20) -> tuple[float | None, float | None]:
-    """(last close * volume, mean of close * volume over the n bars before it)."""
+    """(last close * volume, mean of close * volume over the n bars before it). The first is
+    None when the last volume is missing (0)."""
     if not bars:
         return None, None
-    today = bars[-1].c * bars[-1].v
+    today = bars[-1].c * bars[-1].v if bars[-1].v > 0 else None
     if len(bars) < n + 1:
         return today, None
     prev = bars[-n - 1 : -1]
     return today, sum(b.c * b.v for b in prev) / n
 
 
-def buy_pressure(bars: list[MBar], n: int = 20) -> float | None:
-    """Volume-weighted close location over the last n bars:
-    sum(v * (c - l) / (h - l)) / sum(v). A daily-bar proxy (we have no tick data);
-    0.5 means neutral. Bars with h == l count as 0.5."""
+def close_location(bars: list[MBar], n: int = 20) -> float | None:
+    """Where closes sat in each day's range over the last n bars, weighted by volume:
+    sum(v * (c - l) / (h - l)) / sum(v). 0 = every close at the low, 1 = at the high. It is
+    not a count of buy and sell orders. Bars with h == l count as 0.5."""
     if len(bars) < n:
         return None
     w = bars[-n:]
@@ -159,16 +166,42 @@ def buy_pressure(bars: list[MBar], n: int = 20) -> float | None:
     return s / tv
 
 
-def pct_from_high(bars: list[MBar], n: int = 252) -> float | None:
-    """close / max(high over the last n bars, needs >= 60 bars) - 1 (<= 0)."""
+def high_window(bars: list[MBar], days: int = 365) -> list[MBar]:
+    """Bars dated within `days` calendar days of the last bar."""
+    since = bars[-1].d - timedelta(days=days)
+    return [b for b in bars if b.d >= since]
+
+
+def pct_from_high(bars: list[MBar]) -> tuple[float | None, str | None]:
+    """(close / highest high of the past year - 1, since). `bars` must hold no hole. `since` is
+    the first bar's date when the history is shorter than a year, else None. Needs 60 bars."""
     if len(bars) < 60:
-        return None
-    hi = max(b.h for b in bars[-n:])
-    return bars[-1].c / hi - 1 if hi > 0 else None
+        return None, None
+    w = high_window(bars)
+    short = (w[0].d - (bars[-1].d - timedelta(days=365))).days > MAX_REF_GAP_DAYS
+    return bars[-1].c / max(b.h for b in w) - 1, w[0].d.isoformat() if short else None
 
 
-def period_return(closes: list[float], n: int) -> float | None:
-    """closes[-1] / closes[-1-n] - 1."""
-    if len(closes) < n + 1 or closes[-1 - n] <= 0:
+def nearest_index(dates: list[date], target: date) -> int | None:
+    """The bar closest to `target` (the earlier one on a tie), None when none is within
+    MAX_REF_GAP_DAYS of it."""
+    k = bisect_left(dates, target)
+    near = [i for i in (k - 1, k) if 0 <= i < len(dates)]
+    if not near:
         return None
-    return closes[-1] / closes[-1 - n] - 1
+    i = min(near, key=lambda i: abs((dates[i] - target).days))
+    return i if abs((dates[i] - target).days) <= MAX_REF_GAP_DAYS else None
+
+
+def anchor_index(dates: list[date], n: int) -> int | None:
+    """The bar `n` trading days before the last one, found by calendar date (252 trading days =
+    365 days) so that missing bars cannot move it. None when no bar is near that date."""
+    if not dates:
+        return None
+    return nearest_index(dates, dates[-1] - timedelta(days=round(n * 365 / 252)))
+
+
+def period_return(dates: list[date], closes: list[float], n: int) -> float | None:
+    """Last close / close at `anchor_index(n)` - 1."""
+    i = anchor_index(dates, n)
+    return None if i is None or closes[i] <= 0 else closes[-1] / closes[i] - 1

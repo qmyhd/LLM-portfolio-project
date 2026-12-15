@@ -239,12 +239,14 @@ PUBLIC: dict[str, frozenset[str]] = {
     "VAtr": _fs("value", "pct"),
     "VStretch": _fs("atrMultiple"),
     "VRange": _fs("avgPct", "todayPct", "ratio"),
-    "VVolume": _fs("relative", "today", "avg", "dollarToday", "dollarAvg", "buyPressure"),
+    "VVolume": _fs("relative", "today", "avg", "dollarToday", "dollarAvg", "closeLocation"),
     "VPastYear": _fs("ret", "spyRet", "vsMarket"),
-    "VRs": _fs("rating", "score", "universe"),
+    "VRs": _fs("rating", "score", "rank", "universe"),
     "VGrade": _fs("count", "winRate"),
     "VDotToday": _fs("level"),
-    "VPullbacks": _fs("horizonBars", "count", "pending", "winRate"),
+    "VPullbacks": _fs(
+        "horizonBars", "count", "pending", "winRate", "ciLow", "ciHigh", "baseRate", "baseCount"
+    ),
     "VStrike": _fs("barsAgo"),
     "VEarnings": _fs("days"),
 }

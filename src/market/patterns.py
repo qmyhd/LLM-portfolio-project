@@ -41,8 +41,9 @@ def candle_up(b: MBar) -> bool | None:
 def strat_tags(daily: list[MBar]) -> dict:
     """Per timeframe (D, W, M): current bar type, last-3 sequence, candle colour of the
     current (possibly unfinished) bar. FTFC = 'bullish' if the D, W and M current candles are
-    all green, 'bearish' if all red, else None. (TheStrat also uses Q and Y; we keep D/W/M.)"""
-    tfs = {"D": daily, "W": weekly(daily), "M": monthly(daily)}
+    all green, 'bearish' if all red, else None. (TheStrat also uses Q and Y; we keep D/W/M.)
+    The first week and month are dropped: the stored history may start inside them."""
+    tfs = {"D": daily, "W": weekly(daily)[1:], "M": monthly(daily)[1:]}
     out: dict = {"timeframes": [], "ftfc": None}
     colours = []
     for k, bars in tfs.items():

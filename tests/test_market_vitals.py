@@ -14,6 +14,7 @@ from src.market.rs import rs_rating, rs_score
 from src.market.stretch import stretch, stretch_label
 from src.market.trend import BEARISH, BULLISH, CHOPPY, trend, trend_states
 from src.market.vitals import compute_vitals, range_label, rel_volume_label
+from tests._vitals_helpers import ramp_bars, weekdays
 
 D0 = date(2025, 1, 6)  # a Monday
 
@@ -75,7 +76,7 @@ def test_trend_states_and_age():
 def test_stretch():
     assert stretch(110, 100, 5) == 2.0
     assert stretch(110, None, 5) is None and stretch(110, 100, 0) is None
-    assert stretch_label(0.5) == "near"
+    assert stretch_label(0.5) == "above (near)" and stretch_label(-0.5) == "below (near)"
     assert stretch_label(2.8) == "above (very stretched)"
     assert stretch_label(-1.5) == "below (extended)"
     assert stretch_label(5.7, 2.0) == "above (very stretched)"
@@ -93,19 +94,22 @@ def test_range_volume_dollar():
     assert ix.rel_volume(bars[:10]) is None
 
 
-def test_buy_pressure():
+def test_close_location():
     up = [MBar(D0 + timedelta(days=i), 10, 12, 10, 12, 100) for i in range(20)]
-    assert ix.buy_pressure(up) == 1.0
+    assert ix.close_location(up) == 1.0
     flat = [MBar(D0 + timedelta(days=i), 10, 10, 10, 10, 100) for i in range(20)]
-    assert ix.buy_pressure(flat) == 0.5
+    assert ix.close_location(flat) == 0.5
 
 
 def test_pct_from_high_and_period_return():
     bars = mk(ramp(100))
-    assert ix.pct_from_high(bars) == pytest.approx(bars[-1].c / max(b.h for b in bars) - 1)
-    assert ix.pct_from_high(bars[:30]) is None
-    assert ix.period_return([100, 110, 121], 2) == pytest.approx(0.21)
-    assert ix.period_return([1, 2], 5) is None
+    pct, since = ix.pct_from_high(bars)
+    assert pct == pytest.approx(bars[-1].c / max(b.h for b in bars) - 1)
+    assert since == bars[0].d.isoformat()  # under a year of history
+    assert ix.pct_from_high(bars[:30]) == (None, None)
+    days = weekdays(300)
+    assert ix.period_return(days, [100.0] * 299 + [121.0], 252) == pytest.approx(0.21)
+    assert ix.period_return(days[-50:], [1.0] * 50, 252) is None
 
 
 def test_labels():
@@ -159,13 +163,6 @@ def test_three_line_strike():
     assert three_line_strike_at(not_rising, 3) is None
 
 
-def pullback_series():
-    """Steady uptrend, then every 15 bars a dip bar that wicks to the SMA20 and closes up on light volume."""
-    bars = mk(ramp(70, 100, 1.0), spread=1.0)
-    out = list(bars)
-    return out
-
-
 def test_find_dots_grades_and_win():
     closes = ramp(70, 100, 1.0)
     bars = mk(closes, spread=0.5, vol=1000)
@@ -178,7 +175,7 @@ def test_find_dots_grades_and_win():
     hit = [d for d in dots if d.i == i]
     assert hit and hit[0].level == 20 and hit[0].grade == "A" and hit[0].win is True
     st = dot_stats(bars)
-    assert st.count >= 1 and st.win_rate == 1.0 and st.low_sample is True
+    assert st.count >= 1 and st.win_rate is None and st.low_sample is True  # too few for a rate
     # heavy volume and red candle at the SMA20 touch -> C
     bars[i] = MBar(b.d, closes[i] + 0.2, closes[i] + 0.2, s20 - 0.5, closes[i], 5000)
     hit = [d for d in find_dots(bars) if d.i == i]
@@ -201,11 +198,14 @@ def test_no_dots_in_downtrend():
 
 
 def test_rs():
-    closes = ramp(300, 100, 1.0)
-    sc = rs_score(closes)
-    exp = 0.4 * (399 / 336 - 1) + 0.2 * (399 / 273 - 1) + 0.2 * (399 / 210 - 1) + 0.2 * (399 / 147 - 1)
+    days, closes = weekdays(300), ramp(300, 100, 1.0)
+    sc = rs_score(days, closes)
+    # weekdays only, ending Fri 2026-12-11: the closes nearest 91, 182, 274 and 365 days back
+    at = dict(zip(days, closes, strict=True))
+    anchors = (date(2026, 9, 11), date(2026, 6, 12), date(2026, 3, 12), date(2025, 12, 11))
+    exp = sum(w * (399 / at[d] - 1) for w, d in zip((0.4, 0.2, 0.2, 0.2), anchors, strict=True))
     assert sc == pytest.approx(exp)
-    assert rs_score(closes[:200]) is None
+    assert rs_score(days[-200:], closes[-200:]) is None
     uni = [i / 100 for i in range(100)]
     assert rs_rating(5.0, uni) == 99
     assert rs_rating(-1.0, uni) == 1
@@ -217,8 +217,8 @@ def test_rs():
 def test_rs_exact_value():
     closes = [100.0] * 300
     closes[-1] = 110.0
-    # 63, 126, 189, 252 bars back are all 100 -> each return 10%
-    assert rs_score(closes) == pytest.approx(0.1)
+    # every anchor close is 100 -> each return 10%
+    assert rs_score(weekdays(300), closes) == pytest.approx(0.1)
 
 
 def test_earnings_hook():
@@ -251,8 +251,8 @@ def test_fred_parse():
 
 
 def test_compute_vitals_shape():
-    bars = mk(ramp(300), spread=1.0)
-    spy = mk(ramp(300, 400, 0.5))
+    bars = ramp_bars(300)
+    spy = ramp_bars(300, 400, 0.5)
     v = compute_vitals(bars, spy, [i / 1000 for i in range(100)])
     assert v["enough"] and v["trend"]["state"] == "bullish"
     assert [s["n"] for s in v["sma"]] == [10, 20, 50, 200]
@@ -261,8 +261,9 @@ def test_compute_vitals_shape():
     assert v["rs"]["rating"] == 99 and v["earnings"] is None
     assert v["market"]["state"] == "bullish"
     assert v["pctFromHigh52w"] == pytest.approx(bars[-1].c / bars[-1].h - 1)
-    assert compute_vitals(bars[:20]) == {"enough": False, "bars": 20}
-    short = compute_vitals(mk(ramp(100)))
+    few = compute_vitals(bars[:20])
+    assert few["enough"] is False and few["status"] == "short" and "20 bars, need 60" in few["reason"]
+    short = compute_vitals(ramp_bars(100))
     assert short["sma"][3]["value"] is None and short["pastYear"]["ret"] is None and short["rs"]["rating"] is None
 
 
@@ -294,19 +295,23 @@ def test_universe_scores_skips_stale_and_short():
     from src.market.data import universe_scores_from
 
     def series(last, n=300, end=date(2026, 12, 11)):
-        return [(end - timedelta(days=n - 1 - i), 100.0 + i * last) for i in range(n)]
+        return [(d, 100.0 + i * last) for i, d in enumerate(weekdays(n, end))]
 
     closes = {"A": series(1.0), "B": series(2.0), "SHORT": series(1.0, 100), "STALE": series(1.0, 300, date(2026, 6, 1))}
     scores = universe_scores_from(closes, {})
-    assert len(scores) == 2 and scores[1] > scores[0]
+    assert set(scores) == {"A", "B"} and scores["B"] > scores["A"]
 
 
 def test_route_payload_is_public_and_validates(monkeypatch):
     from app.routes import vitals as route
 
-    bars = mk(ramp(300))
+    end = date.today()
+    while end.weekday() > 4:
+        end -= timedelta(days=1)
+    bars = ramp_bars(300, end=end)
+    monkeypatch.setattr(route, "splits_loaded", lambda: True)
     monkeypatch.setattr(route, "load_bars", lambda s: bars)
-    monkeypatch.setattr(route, "load_universe_scores", lambda: [i / 1000 for i in range(100)])
+    monkeypatch.setattr(route, "load_universe_scores", lambda: {f"S{i}": i / 1000 for i in range(100)})
     route.clear_vitals_cache()
     v = route.cached_vitals("AAPL")
     assert v.enough and v.trend.state == "bullish" and v.rs.rating is not None
