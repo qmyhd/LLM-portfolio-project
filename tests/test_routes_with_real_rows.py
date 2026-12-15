@@ -100,9 +100,15 @@ def test_watchlist_validate_symbol_and_alias(client):
         body = client.post("/watchlist/validate", json={"ticker": "aapl"}).json()
     assert body == {"ticker": "AAPL", "valid": True, "message": "Valid symbol: Apple Inc."}
 
-    with patch(
-        "app.routes.watchlist.execute_sql",
-        side_effect=[[], rows(["canonical_symbol"], ("META",))],
-    ):
+    # symbol_aliases has columns id, ticker, alias, source, created_at, updated_at:
+    # the query must select `ticker` (aliased), not a nonexistent canonical_symbol.
+    def alias_sql(query, *a, **k):
+        if "symbol_aliases" not in query:
+            return []
+        assert "canonical_symbol" not in query.replace("AS canonical_symbol", "")
+        assert "ticker AS canonical_symbol" in query
+        return rows(["canonical_symbol"], ("META",))
+
+    with patch("app.routes.watchlist.execute_sql", side_effect=alias_sql):
         body = client.post("/watchlist/validate", json={"ticker": "FB"}).json()
     assert (body["ticker"], body["valid"]) == ("META", True)

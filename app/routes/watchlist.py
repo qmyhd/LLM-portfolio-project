@@ -202,7 +202,7 @@ def validate_ticker(request: ValidationRequest):
         # Also check symbol_aliases table
         alias_result = execute_sql(
             """
-            SELECT canonical_symbol
+            SELECT ticker AS canonical_symbol
             FROM symbol_aliases
             WHERE UPPER(alias) = :ticker
             LIMIT 1
