@@ -148,3 +148,22 @@ def test_split_sequence_shares_boundary_state():
     assert tr == list("abcdefg") and te == list("ghij")
     with pytest.raises(ValueError):
         split_sequence([1, 2, 3], 1.0)
+
+
+def test_thin_rows_give_no_dwell_and_no_stationary_share():
+    # "bull" is left only once and "neutral" never seen: both used to print as real numbers.
+    m = MarkovChain(S).fit([["bear"] * 30 + ["bull", "bear"]])
+    assert m.thin_states() == ["neutral", "bull"]
+    dwell = m.dwell()
+    assert dwell[0] is not None and dwell[1] is None and dwell[2] is None
+    assert m.stationary() is None  # every share depends on every row
+    # Asking for the smoothed numbers anyway still works.
+    assert m.dwell(min_row=0)[1] == pytest.approx(1.5)
+    assert sum(m.stationary(min_row=0)) == pytest.approx(1.0)
+
+
+def test_thin_row_limit_is_ten():
+    nine = MarkovChain(["a", "b"]).fit([["a", "b"] * 9 + ["a"]])
+    ten = MarkovChain(["a", "b"]).fit([["a", "b"] * 10 + ["a"]])
+    assert nine.thin_states() == ["a", "b"] and nine.stationary() is None
+    assert ten.thin_states() == [] and ten.stationary() is not None

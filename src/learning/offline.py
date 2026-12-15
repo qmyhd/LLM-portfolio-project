@@ -23,7 +23,7 @@ from datetime import date
 from pathlib import Path
 
 from src.learning.calls_record import Group, aggregate, badge, data_through, time_split, verdict_counts
-from src.learning.markov import MarkovChain, compare, split_sequence
+from src.learning.markov import MIN_ROW_N, MarkovChain, compare, split_sequence
 
 CALLS_EXPORT_SQL = """
 -- Read-only. Owner's scored calls with a few setup columns.
@@ -151,12 +151,19 @@ def markov_report(seqs: dict[str, list[str]], *, order: int = 1, frac: float = 0
     lines = [f"States: {', '.join(states)}  ·  sequences {len(seqs)}  ·  transitions {pooled.n_transitions}"]
     lines.append("Transition matrix (row = today, column = next; all data, Laplace-smoothed):")
     lines.append("  " + " " * 10 + "".join(f"{s[:9]:>10}" for s in states) + f"{'n':>7}")
+    thin = pooled.thin_states()
     for s, row in zip(states, pooled.matrix(), strict=False):
-        lines.append(f"  {s[:9]:<10}" + "".join(f"{p:>10.2f}" for p in row) + f"{pooled.row_counts(s):>7}")
+        label = f"{s[:9]}*" if s in thin else s[:9]
+        lines.append(f"  {label:<10}" + "".join(f"{p:>10.2f}" for p in row) + f"{pooled.row_counts(s):>7}")
+    if thin:
+        lines.append(f"  * fewer than {MIN_ROW_N} steps out of this state: the row is mostly smoothing, not evidence")
     pi = pooled.stationary()
-    dw = pooled.dwell()
-    lines.append("Long-run share:  " + ", ".join(f"{s} {p * 100:.0f}%" for s, p in zip(states, pi, strict=False)))
-    lines.append("Average run (steps): " + ", ".join(f"{s} {d:.1f}" for s, d in zip(states, dw, strict=False)))
+    if pi is None:
+        lines.append(f"Long-run share:  n/a (it depends on every row, and {', '.join(thin)} cannot be measured yet)")
+    else:
+        lines.append("Long-run share:  " + ", ".join(f"{s} {p * 100:.0f}%" for s, p in zip(states, pi, strict=False)))
+    runs = [f"{s} " + ("n/a" if d is None else f"{d:.1f}") for s, d in zip(states, pooled.dwell(), strict=False)]
+    lines.append("Average run (steps): " + ", ".join(runs))
     if train and test:
         c = compare(train, test, states, order=order, alpha=alpha)
         lines.append("")

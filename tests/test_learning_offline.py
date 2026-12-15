@@ -155,3 +155,11 @@ def test_export_sql_is_one_read_only_select_with_the_price_cut_off():
     sql = "\n".join(ln for ln in CALLS_EXPORT_SQL.splitlines() if not ln.startswith("--"))
     assert sql.startswith("SELECT") and sql.count(";") == 1
     assert "AS scored_through" in sql
+
+
+def test_markov_report_flags_thin_rows_instead_of_printing_them():
+    out = markov_report({"a": ["bear"] * 30 + ["bull", "bear"], "b": ["neutral"]})
+    assert "Long-run share:  n/a" in out
+    runs = next(ln for ln in out.splitlines() if ln.startswith("Average run"))
+    assert "bull n/a" in runs and "neutral n/a" in runs and "bear n/a" not in runs
+    assert "* fewer than 10 steps" in out and "bull*" in out and "bear*" not in out

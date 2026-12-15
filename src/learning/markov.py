@@ -6,7 +6,8 @@
   the market-wide chain: a ticker with 12 transitions looks mostly like the market; one with
   400 looks like itself.
 - Inspection (order 1): transition matrix, stationary distribution, expected dwell time,
-  n-step forecast.
+  n-step forecast. A state left fewer than MIN_ROW_N times has a row that is mostly smoothing,
+  so dwell and stationary give None there instead of a number that looks measured.
 - Testing: held-out log loss and accuracy against two naive baselines, "next state follows the
   overall frequencies" and "tomorrow looks like today", plus BIC for choosing the order.
 
@@ -23,6 +24,7 @@ from collections.abc import Hashable, Iterable, Sequence
 from dataclasses import dataclass
 
 State = Hashable
+MIN_ROW_N = 10  # fewest steps out of a state before its row says anything
 
 
 def _transitions(seq: Sequence[State], order: int) -> Iterable[tuple[tuple, State]]:
@@ -96,9 +98,17 @@ class MarkovChain:
     def row_counts(self, s: State) -> int:
         return sum(self.counts.get((s,), Counter()).values())
 
-    def stationary(self, *, iters: int = 10_000, tol: float = 1e-12) -> list[float]:
-        """Long-run share of time per state (pi P = pi), by power iteration."""
+    def thin_states(self, min_row: int = MIN_ROW_N) -> list[State]:
+        """States left fewer than `min_row` times in this chain's own data (a prior does not count)."""
+        return [s for s in self.states if self.row_counts(s) < min_row]
+
+    def stationary(self, *, min_row: int = MIN_ROW_N, iters: int = 10_000, tol: float = 1e-12) -> list[float] | None:
+        """Long-run share of time per state (pi P = pi), by power iteration.
+
+        None when any state is thin: every share depends on every row. min_row=0 turns that off."""
         P = self.matrix()
+        if self.thin_states(min_row):
+            return None
         k = len(P)
         pi = [1 / k] * k
         for _ in range(iters):
@@ -108,10 +118,13 @@ class MarkovChain:
             pi = nxt
         return pi
 
-    def dwell(self) -> list[float]:
-        """Expected consecutive steps in each state: 1 / (1 - P_ii)."""
+    def dwell(self, *, min_row: int = MIN_ROW_N) -> list[float | None]:
+        """Expected consecutive steps in each state, 1 / (1 - P_ii); None for a thin state."""
         P = self.matrix()
-        return [math.inf if P[i][i] >= 1 else 1 / (1 - P[i][i]) for i in range(len(P))]
+        thin = set(self.thin_states(min_row))
+        return [
+            None if s in thin else math.inf if P[i][i] >= 1 else 1 / (1 - P[i][i]) for i, s in enumerate(self.states)
+        ]
 
     def n_step(self, start: State, n: int) -> list[float]:
         """Distribution over states n steps after `start`."""
