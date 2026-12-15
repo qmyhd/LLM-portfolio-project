@@ -1,4 +1,5 @@
 import json
+import random
 from datetime import date, timedelta
 
 import pytest
@@ -16,6 +17,7 @@ from src.learning.calls_record import (
     time_split,
     verdict_counts,
 )
+from src.learning.stats import wilson
 
 
 def _dir(call_id, d, rets, posted="2025-04-01", **extra):
@@ -209,11 +211,74 @@ def test_as_of_blocks_look_ahead():
     assert later[("zone", "1 month after touch")].n == 1
 
 
+# ---- calls on one stock in one week are not independent evidence --------------------------------
+def _month(call_id, symbol, posted, ret, d=1):
+    cps = [{"label": "1 month", "ret": ret, "date": (posted + timedelta(days=31)).isoformat()}]
+    return {
+        "call_id": call_id,
+        "symbol": symbol,
+        "kind": "direction",
+        "dir": d,
+        "verdict": "right",
+        "posted_at": posted.isoformat(),
+        "result": {"checkpoints": cps},
+    }
+
+
+MONDAY = date(2025, 4, 7)
+
+
+def test_thirty_notes_on_one_stock_in_one_week_are_one_piece_of_evidence():
+    rows = [_month(i, "NVDA", MONDAY + timedelta(days=i % 5), 0.05) for i in range(30)]
+    (g,) = aggregate(rows, as_of=LATE, min_n=20)
+    assert (g.n, g.clusters, g.n_eff) == (30, 1, 1.0)
+    assert badge(g) is None and "1 separate stock-week, needs 20" in g.why_hidden
+    assert g.interval.low < 0.25  # 30 of 30 proves next to nothing here; Wilson on n=30 says 0.89
+
+
+def test_min_n_applies_to_stock_weeks_and_a_new_week_is_a_new_one():
+    rows = [_month(i, "NVDA", MONDAY + timedelta(weeks=i // 2), 0.05 * (-1) ** (i // 2)) for i in range(40)]
+    (g,) = aggregate(rows, as_of=LATE, min_n=20)
+    assert (g.n, g.clusters, g.n_eff) == (40, 20, 20.0)
+    assert g.why_hidden is None
+    naive, honest = wilson(g.hits, g.n), g.interval
+    assert honest.low < naive.low and honest.high > naive.high
+    # ISO weeks run Monday to Sunday and do not merge across years.
+    pair = [_month(1, "NVDA", date(2025, 4, 13), 0.1), _month(2, "NVDA", date(2025, 4, 14), 0.1)]
+    assert aggregate(pair, as_of=LATE)[0].clusters == 2
+
+
+def test_one_busy_week_lowers_the_effective_number():
+    busy = [_month(i, "NVDA", MONDAY, 0.05) for i in range(20)]
+    single = [_month(100 + i, f"S{i}", MONDAY, 0.05) for i in range(20)]
+    (g,) = aggregate(busy + single, as_of=LATE)
+    assert (g.n, g.clusters) == (40, 21)
+    assert g.n_eff == pytest.approx(40**2 / (20**2 + 20))
+
+
+def test_interval_covers_the_truth_when_calls_in_a_week_move_together():
+    rng = random.Random(1)
+    naive_ok = cluster_ok = 0
+    for _ in range(300):
+        rows = []
+        for week in range(30):
+            ret = 0.05 if rng.random() < 0.55 else -0.05
+            rows += [_month(len(rows) + j, "NVDA", MONDAY + timedelta(weeks=week), ret) for j in range(rng.randint(1, 8))]
+        (g,) = aggregate(rows, as_of=date(2027, 1, 1))
+        naive = wilson(g.hits, g.n)
+        naive_ok += naive.low <= 0.55 <= naive.high
+        cluster_ok += g.interval.low <= 0.55 <= g.interval.high
+    assert naive_ok / 300 < 0.80  # what "95%" used to mean on this data
+    assert cluster_ok / 300 >= 0.92
+
+
 def test_badge_hidden_below_min_n():
     small = aggregate(ROWS, as_of=LATE, min_n=20)
     assert all(badge(g) is None for g in small)
-    shown = [g for g in aggregate(ROWS, as_of=LATE, min_n=3) if g.key == ("direction", "1 month")][0]
-    assert badge(shown).startswith("67% of 3 (likely ")
+    rows = [_month(i, f"S{i}", MONDAY, 0.05 if i % 3 else -0.05) for i in range(30)]
+    rows += [_month(99, "S99", date(2026, 12, 20), None)]
+    (g,) = aggregate(rows, as_of=LATE, min_n=20)
+    assert badge(g).startswith("67% of 30 (likely 49–81%, 30 independent at most), 1 pending")
 
 
 def test_verdict_counts_keep_everything_visible():

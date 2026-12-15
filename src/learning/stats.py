@@ -23,16 +23,31 @@ def wilson(hits: int, n: int, z: float = Z95) -> Interval:
     """Wilson score interval for a proportion. n == 0 gives the uninformative (0, 1)."""
     if n < 0 or hits < 0 or hits > n:
         raise ValueError(f"bad counts: hits={hits} n={n}")
+    return wilson_rate(hits / n if n else 0.0, n, z)
+
+
+def wilson_rate(p: float, n: float, z: float = Z95) -> Interval:
+    """Wilson interval for an observed rate worth `n` independent samples (n may be fractional)."""
+    if not 0 <= p <= 1 or n < 0:
+        raise ValueError(f"bad rate: p={p} n={n}")
     if n == 0:
         return Interval(0.0, 1.0)
-    p = hits / n
     z2 = z * z
     denom = 1 + z2 / n
     centre = (p + z2 / (2 * n)) / denom
     half = z * math.sqrt(p * (1 - p) / n + z2 / (4 * n * n)) / denom
-    low = 0.0 if hits == 0 else max(0.0, centre - half)
-    high = 1.0 if hits == n else min(1.0, centre + half)
+    low = 0.0 if p == 0 else max(0.0, centre - half)
+    high = 1.0 if p == 1 else min(1.0, centre + half)
     return Interval(low, high)
+
+
+def effective_n(cluster_sizes: Iterable[int]) -> float:
+    """How many independent samples clustered ones are worth if each cluster moves as one.
+
+    Kish's (sum of sizes)^2 / (sum of squared sizes). It assumes full correlation inside a
+    cluster, so it errs toward too few; equal clusters give exactly the number of clusters."""
+    sizes = list(cluster_sizes)
+    return sum(sizes) ** 2 / sum(m * m for m in sizes) if sizes else 0.0
 
 
 def brier(pairs: Iterable[tuple[float, int]]) -> float | None:

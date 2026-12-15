@@ -31,6 +31,12 @@ breaks land early). The day used to decide whether a window has passed is, per r
 earlier of `as_of` and the row's `scored_through` (the last price date its score used).
 With neither, it is the latest price date found anywhere in the rows. This also gives no
 look-ahead: a record shown beside a note posted on day D can be built with `as_of=D`.
+
+Several notes on one stock in one week share most of the same price move, so they are close
+to one piece of evidence. Outcomes are clustered by (symbol, ISO week of the post); the
+interval is a Wilson interval at Kish's effective number, and `min_n` counts clusters. This
+does not remove what different stocks and neighbouring weeks have in common (the market), so
+the true uncertainty is wider still.
 """
 
 from __future__ import annotations
@@ -42,7 +48,7 @@ from dataclasses import dataclass
 from datetime import date, timedelta
 
 from src.learning.dates import to_date
-from src.learning.stats import Interval, wilson
+from src.learning.stats import Interval, effective_n, wilson_rate
 
 KIND_HORIZON = {
     "target": "6 months",
@@ -168,7 +174,9 @@ class Group:
     n: int  # scored outcomes; every other status is counted beside it, never inside it
     hits: int
     rate: float | None
-    interval: Interval
+    clusters: int  # separate (symbol, ISO week) pairs behind n
+    n_eff: float  # independent outcomes n is worth, at most `clusters`
+    interval: Interval  # at n_eff, not n
     always_long_rate: float | None  # direction outcomes only
     calls: int
     pending: int
@@ -224,32 +232,41 @@ def aggregate(
     return [_group(k, grouped[k], min_n) for k in sorted(grouped, key=_sort_key)]
 
 
+def _cluster(o: Outcome) -> tuple:
+    posted = to_date(o.row.get("posted_at"))
+    return o.row.get("symbol"), posted and tuple(posted.isocalendar())[:2]
+
+
 def _group(key: tuple, members: list[Outcome], min_n: int) -> Group:
     scored = [o for o in members if o.status == SCORED]
     status = Counter(o.status for o in members)
     n, hits = len(scored), sum(o.hit for o in scored)
+    sizes = Counter(map(_cluster, scored))
+    n_eff = effective_n(sizes.values())
     rose = [o.rose for o in scored if o.rose is not None]
     return Group(
         key=key,
         n=n,
         hits=hits,
         rate=hits / n if n else None,
-        interval=wilson(hits, n),
+        clusters=len(sizes),
+        n_eff=n_eff,
+        interval=wilson_rate(hits / n if n else 0.0, n_eff),
         always_long_rate=sum(rose) / len(rose) if rose else None,
         calls=len({o.call_id for o in scored}),
         pending=status[PENDING],
         unscored=status[UNSCORED],
         flat=status[FLAT],
         never_touched=status[NEVER_TOUCHED],
-        why_hidden=_why_hidden(members, n, min_n),
+        why_hidden=_why_hidden(members, len(sizes), min_n),
     )
 
 
-def _why_hidden(members: list[Outcome], n: int, min_n: int) -> str | None:
-    if not n:
+def _why_hidden(members: list[Outcome], clusters: int, min_n: int) -> str | None:
+    if not clusters:
         return "nothing has played out yet"
-    if n < min_n:
-        return f"too few to show: {n}, needs {min_n}"
+    if clusters < min_n:
+        return f"too few to show: {clusters} separate stock-week{'s'[: clusters != 1]}, needs {min_n}"
     racing = Counter(o.status for o in members if o.kind in FIRST_PASSAGE)
     done = racing[SCORED] + racing[UNSCORED]
     if done and racing[UNSCORED] / done > MAX_UNSCORED_SHARE:
@@ -280,7 +297,7 @@ def badge(group: Group) -> str | None:
     if group.why_hidden or group.rate is None:
         return None
     lo, hi = round(group.interval.low * 100), round(group.interval.high * 100)
-    return f"{round(group.rate * 100)}% of {group.n} (likely {lo}–{hi}%), {group.pending} pending"
+    return f"{round(group.rate * 100)}% of {group.n} (likely {lo}–{hi}%, {group.n_eff:.0f} independent at most), {group.pending} pending"
 
 
 def time_split(rows: Sequence[Mapping], cutoff: date) -> tuple[list[Mapping], list[Mapping]]:

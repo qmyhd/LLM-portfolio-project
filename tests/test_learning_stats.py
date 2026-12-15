@@ -2,7 +2,7 @@ import math
 
 import pytest
 
-from src.learning.stats import brier, fit_platt, log_loss, reliability, wilson
+from src.learning.stats import brier, effective_n, fit_platt, log_loss, reliability, wilson, wilson_rate
 
 
 def test_wilson_known_value():
@@ -24,6 +24,16 @@ def test_wilson_edges():
 
 def test_wilson_narrows_with_n():
     assert (wilson(60, 100).high - wilson(60, 100).low) > (wilson(600, 1000).high - wilson(600, 1000).low)
+
+
+def test_effective_n_and_wilson_at_a_fractional_n():
+    assert effective_n([]) == 0.0 and effective_n([1] * 12) == 12.0 and effective_n([30]) == 1.0
+    assert effective_n([20] + [1] * 20) == pytest.approx(1600 / 420)
+    assert wilson_rate(0.62, 100) == wilson(62, 100)
+    assert wilson_rate(0.62, 0) == wilson(0, 0)
+    assert wilson_rate(0.62, 10.5).low < wilson_rate(0.62, 100).low
+    with pytest.raises(ValueError):
+        wilson_rate(1.2, 10)
 
 
 def test_brier_and_log_loss():

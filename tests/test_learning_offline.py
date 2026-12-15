@@ -2,6 +2,7 @@ import csv
 import importlib.util
 import json
 import random
+from datetime import date, timedelta
 from pathlib import Path
 
 from src.learning.offline import CALLS_EXPORT_SQL, calls_report, load_sequences, markov_report, read_csv
@@ -23,7 +24,7 @@ def _calls_csv(path: Path, n: int = 30):
         w.writeheader()
         for i in range(n):
             r = rng.uniform(-0.1, 0.12)
-            cps = [{"label": "1 month", "ret": r, "date": "2025-05-01"}]
+            cps = [{"label": "1 month", "ret": r, "date": str(date(2025, 5, 2) + timedelta(weeks=i))}]
             w.writerow(
                 {
                     "call_id": i,
@@ -31,7 +32,7 @@ def _calls_csv(path: Path, n: int = 30):
                     "kind": "direction",
                     "dir": 1,
                     "verdict": "right",
-                    "posted_at": "2025-04-01T14:00:00+00:00",
+                    "posted_at": f"{date(2025, 4, 1) + timedelta(weeks=i)}T14:00:00+00:00",
                     "result": json.dumps({"checkpoints": cps}),
                     "channel": "trading-picks" if i % 2 else "market-news",
                 }
@@ -78,8 +79,8 @@ def test_calls_report_from_csv(tmp_path):
     assert "support" in out and "pending 1" in out  # pending calls are listed, never hidden
     assert "% of 30 (likely" in out
     by_channel = calls_report(read_csv(p), ["channel"], min_n=20)
-    # 15 calls per channel is under min_n=20: listed, but no badge.
-    assert "market-news" in by_channel and "(too few to show)" in by_channel
+    # 15 stock-weeks per channel is under min_n=20: listed, but no badge.
+    assert "market-news" in by_channel and "too few to show" in by_channel
 
 
 def test_markov_report_from_csv(tmp_path):

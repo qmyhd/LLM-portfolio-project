@@ -74,7 +74,7 @@ def calls_report(
             rng = f"{g.interval.low * 100:4.0f}-{g.interval.high * 100:3.0f}%"
             lines.append(
                 f"  {key:<34} {g.n:>5} {_pct(g.rate):>6} {rng:>13} {_pct(g.always_long_rate):>13}  "
-                f"{badge(g) or '(too few to show)'}"
+                f"{badge(g) or f'({g.why_hidden})'}"
             )
     return "\n".join(lines)
 
