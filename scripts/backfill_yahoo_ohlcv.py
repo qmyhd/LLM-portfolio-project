@@ -38,7 +38,7 @@ import math
 import sys
 from bisect import bisect_left
 from collections.abc import Iterable
-from datetime import date, datetime, time, timedelta
+from datetime import date, datetime, timedelta
 
 import pandas as pd
 
@@ -49,8 +49,15 @@ from sqlalchemy import text
 from src.db import execute_sql, transaction
 from src.market_data_service import _CRYPTO_SYMBOLS
 from src.market.quality import BIG_JUMP, near_split, size_of
-from src.trade_story.prices import ET, MAX_REF_GAP_DAYS
-from src.yahoo_history import NoYahooData, Split, fetch_raw_daily_bars, fetch_splits, last_completed_session_date
+from src.trade_story.prices import ET, MAX_REF_GAP_DAYS, adjust_factor
+from src.yahoo_history import (
+    NoYahooData,
+    Split,
+    fetch_history,
+    fetch_raw_daily_bars,
+    fetch_splits,
+    last_completed_session_date,
+)
 
 log = logging.getLogger("backfill_yahoo_ohlcv")
 
@@ -60,8 +67,8 @@ SPLIT_CHECK_MOVE = 0.30
 # leveraged fund can move 20% on its split day), confirms it.
 SPLIT_SESSIONS = 2
 SPLIT_MATCH = 1.20
-# Stored dates can run a session early (see migration 081), over a weekend at most.
-PENDING_SLACK_DAYS = 4
+# Two feeds' closes for the same session differ by a percent or so; 10% still tells moves apart.
+REAL_MATCH = 1.10
 MAX_BAD_SHARE = 0.10
 
 
@@ -185,8 +192,10 @@ UPSERT_SPLIT_SQL = (
     "ON CONFLICT (symbol, ex_date) DO UPDATE SET ratio = EXCLUDED.ratio"
 )
 UPSERT_CHECK_SQL = (
-    "INSERT INTO split_checks (symbol, checked_at, listed_splits) VALUES (:symbol, :at, :listed) "
-    "ON CONFLICT (symbol) DO UPDATE SET checked_at = EXCLUDED.checked_at, listed_splits = EXCLUDED.listed_splits"
+    "INSERT INTO split_checks (symbol, checked_at, listed_splits, real_moves) "
+    "VALUES (:symbol, :at, :listed, CAST(:moves AS date[])) "
+    "ON CONFLICT (symbol) DO UPDATE SET checked_at = EXCLUDED.checked_at, "
+    "listed_splits = EXCLUDED.listed_splits, real_moves = EXCLUDED.real_moves"
 )
 
 
@@ -270,15 +279,31 @@ def split_support(closes: list[tuple[date, float]], split: Split) -> str:
     return "unconfirmed"
 
 
-def check_reaches(closes: list[tuple[date, float]], doubtful: list[Split], pending: list[Split]) -> datetime:
-    """How far this check can say "Yahoo lists no split for that jump": now, unless a listed split
-    we did not record may be the one. Then it stops on the day of the jump that split resembles,
-    or a few days before a split our bars have not reached. Vitals clear only earlier jumps."""
-    stops = [p.ex_date - timedelta(days=PENDING_SLACK_DAYS) for p in pending]
-    for (_, c0), (d, c1) in zip(closes, closes[1:], strict=False):
-        stops += [min(d, s.ex_date) for s in doubtful if size_of(c1 / c0) >= BIG_JUMP and near_split(s, d, c1 / c0)]
-    now = datetime.now(ET)
-    return min([now, *(datetime.combine(d, time.min, ET) for d in stops)])
+def real_moves(
+    closes: list[tuple[date, float]], yahoo: list[tuple[date, float]], recorded: list[Split], doubtful: list[Split]
+) -> list[date]:
+    """Dates of the one-day moves of BIG_JUMP or more in our closes, adjusted for `recorded`, that
+    Yahoo's split-adjusted closes show too: the same way, within REAL_MATCH in size and
+    SPLIT_SESSIONS in time. A move that resembles a `doubtful` split (listed by Yahoo, not borne
+    out by our bars) is left out; the others are not affected by it."""
+    ours = [(d, c * adjust_factor(recorded, d)) for d, c in closes]
+    ydates = [d for d, _ in yahoo]
+    out = []
+    for (d0, c0), (d, c) in zip(ours, ours[1:], strict=False):
+        move = c / c0
+        if size_of(move) < BIG_JUMP or (d - d0).days > MAX_REF_GAP_DAYS:
+            continue
+        if any(near_split(s, d, move) for s in doubtful):
+            continue
+        k = bisect_left(ydates, d)
+        for i in range(max(1, k - SPLIT_SESSIONS), min(len(yahoo), k + SPLIT_SESSIONS + 1)):
+            (y0, p0), (y, p) = yahoo[i - 1], yahoo[i]
+            if max((y - y0).days, abs((y - d).days)) > MAX_REF_GAP_DAYS:
+                continue
+            if size_of(move / (p / p0)) <= REAL_MATCH:
+                out.append(d)
+                break
+    return out
 
 
 def refresh_splits(symbol: str, apply: bool, new_closes: list[tuple[date, float]] = ()) -> dict:
@@ -288,7 +313,7 @@ def refresh_splits(symbol: str, apply: bool, new_closes: list[tuple[date, float]
     known = stored_splits(symbol)
     if known is None:
         return {"symbol": symbol, "splits_skipped": "no stock_splits table"}
-    listed = fetch_splits(symbol)
+    listed, yahoo_closes = fetch_history(symbol)
     closes = sorted({**dict(new_closes), **dict(stored_closes(symbol))}.items())
     by: dict[str, list[Split]] = {"confirmed": [], "unconfirmed": [], "pending": [], "ignored": []}
     for s in listed:
@@ -302,8 +327,10 @@ def refresh_splits(symbol: str, apply: bool, new_closes: list[tuple[date, float]
             if by["confirmed"]:
                 _write_splits(conn, symbol, by["confirmed"])
             if with_checks:
-                at = check_reaches(closes, by["unconfirmed"], by["pending"])
-                conn.execute(text(UPSERT_CHECK_SQL), {"symbol": symbol, "at": at, "listed": len(listed)})
+                conn.execute(text(UPSERT_CHECK_SQL), {
+                    "symbol": symbol, "at": datetime.now(ET), "listed": len(listed),
+                    "moves": real_moves(closes, yahoo_closes, by["confirmed"], unconfirmed),
+                })
     return {
         "symbol": symbol,
         "splits": [(str(s.ex_date), s.ratio) for s in listed],

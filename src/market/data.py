@@ -6,6 +6,7 @@ import math
 import threading
 import time
 from collections import defaultdict
+from dataclasses import replace
 from datetime import date, datetime, timedelta
 
 from src.db import execute_sql
@@ -14,7 +15,7 @@ from src.trade_story.prices import ET, adjust_factor, load_splits
 from src.yahoo_history import Split
 
 from .bars import MBar, clean_bars
-from .quality import SplitCheck, bad_prices, comparable_from, is_stale, usable_from
+from .quality import UNCHECKED, SplitCheck, bad_prices, comparable_from, is_stale, usable_from
 from .rs import rs_score
 
 UNIVERSE_TTL = 6 * 3600.0
@@ -40,17 +41,18 @@ def splits_loaded() -> bool:
     return bool(rows and rows[0]._mapping["ok"])
 
 
-def _market_date(checked_at: datetime) -> date:
-    return checked_at.astimezone(ET).date()
+def _split_check(m) -> SplitCheck:
+    """From a split_checks row; the splits on record are added by the caller."""
+    return SplitCheck(m["checked_at"].astimezone(ET).date(), (), frozenset(m["real_moves"] or ()))
 
 
 def load_split_check(symbol: str) -> SplitCheck:
-    """The symbol's splits on record and how far its last Yahoo check reaches."""
+    """The symbol's splits on record and what its last Yahoo check found."""
     rows = execute_sql(
-        "SELECT checked_at FROM split_checks WHERE symbol = :symbol", {"symbol": symbol}, fetch_results=True
+        "SELECT checked_at, real_moves FROM split_checks WHERE symbol = :symbol", {"symbol": symbol}, fetch_results=True
     )
-    on = _market_date(rows[0]._mapping["checked_at"]) if rows else None
-    return SplitCheck(on, tuple(load_splits(symbol)))
+    check = _split_check(rows[0]._mapping) if rows else UNCHECKED
+    return replace(check, splits=tuple(load_splits(symbol)))
 
 
 def load_bars(symbol: str) -> list[MBar]:
@@ -79,11 +81,11 @@ def load_bars(symbol: str) -> list[MBar]:
 
 
 def universe_scores_from(
-    closes: dict[str, list[tuple[date, float]]], splits: dict[str, list[Split]], checks: dict[str, date]
+    closes: dict[str, list[tuple[date, float]]], splits: dict[str, list[Split]], checks: dict[str, SplitCheck]
 ) -> dict[str, float]:
     """RS score per symbol. Left out: crypto, symbols that stopped updating, symbols with no bar
     near an anchor date, and symbols whose past year holds a jump that looks like an unrecorded
-    split or a big change across a hole. `checks`: market date of each symbol's Yahoo check. Pure; `load_universe_scores` feeds it."""
+    split or a big change across a hole. `checks`: each symbol's Yahoo check. Pure; `load_universe_scores` feeds it."""
     series = {}
     for sym, raw in closes.items():
         if sym.upper() in _CRYPTO_SYMBOLS:
@@ -99,7 +101,7 @@ def universe_scores_from(
     for sym, s in series.items():
         if is_stale(s[-1][0], sessions):
             continue
-        start, blocked = usable_from(s, SplitCheck(checks.get(sym), tuple(splits.get(sym, []))))
+        start, blocked = usable_from(s, replace(checks.get(sym, UNCHECKED), splits=tuple(splits.get(sym, []))))
         if blocked:
             continue
         s = s[start:]
@@ -129,8 +131,8 @@ def _query_universe_scores() -> dict[str, float]:
         m = r._mapping
         splits[m["symbol"]].append(Split(m["ex_date"], float(m["ratio"])))
     checks = {
-        r._mapping["symbol"]: _market_date(r._mapping["checked_at"])
-        for r in execute_sql("SELECT symbol, checked_at FROM split_checks", {}, fetch_results=True)
+        r._mapping["symbol"]: _split_check(r._mapping)
+        for r in execute_sql("SELECT symbol, checked_at, real_moves FROM split_checks", {}, fetch_results=True)
     }
     return universe_scores_from(closes, splits, checks)
 

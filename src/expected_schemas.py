@@ -552,6 +552,7 @@ EXPECTED_SCHEMAS: Dict[str, Dict[str, Any]] = {
             "symbol": "text",
             "checked_at": "timestamptz",
             "listed_splits": "integer",
+            "real_moves": "date[]",
         },
         "primary_keys": ["symbol"],
         "description": "Last successful Yahoo split check per symbol (migration 083)",

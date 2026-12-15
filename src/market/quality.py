@@ -64,15 +64,19 @@ def split_guess(factor: float) -> str | None:
 
 @dataclass(frozen=True)
 class SplitCheck:
-    """What is known about a symbol's splits: the market date its last successful Yahoo check
-    reaches (None = never checked) and the splits on record."""
+    """What is known about a symbol's splits: the market date of its last successful Yahoo check
+    (None = never checked), the splits on record, and the dates of the big moves that check also
+    found in Yahoo's own split-adjusted prices."""
 
     on: date | None = None
     splits: tuple[Split, ...] = ()
+    real_moves: frozenset[date] = frozenset()
 
     def clears(self, day: date, factor: float) -> bool:
-        """True when Yahoo was asked after `day` and lists no split that could be this change."""
-        if self.on is None or self.on <= day:
+        """True when Yahoo was asked after `day`, its prices show the same move, and no split on
+        record could be it. Yahoo merely listing no split proves nothing: it may be late, or use
+        the ticker for another company."""
+        if self.on is None or self.on <= day or day not in self.real_moves:
             return False
         return not any(near_split(s, day, factor) for s in self.splits)
 
@@ -95,7 +99,7 @@ class Jump:
     factor: float  # close / previous close
     split: str | None  # the one-day split it looks like; None for a move that may be, or is, real
     hole: bool  # days are missing between the two bars (over MAX_REF_GAP_DAYS)
-    checked: bool  # Yahoo lists no split for it
+    checked: bool  # Yahoo's prices show it too, and no split explains it
 
 
 def find_jumps(series: list[tuple[date, float]], check: SplitCheck = UNCHECKED) -> list[Jump]:
@@ -143,8 +147,8 @@ def usable_from(series: list[tuple[date, float]], check: SplitCheck = UNCHECKED)
 
 def comparable_from(series: list[tuple[date, float]]) -> int:
     """First bar the last close may be compared with directly: the one after the last hole the
-    price changed across by BIG_JUMP or more. A split may hide in there, and even a Yahoo check
-    cannot say how much of the change was the move. (Call it after `usable_from`.)"""
+    price changed across by BIG_JUMP or more. A split may hide in there, and a Yahoo check only
+    looks at one-day moves. (Call it after `usable_from`.)"""
     return next((j.i for j in reversed(find_jumps(series)) if j.hole), 0)
 
 

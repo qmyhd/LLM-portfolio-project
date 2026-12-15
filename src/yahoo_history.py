@@ -7,6 +7,7 @@ adjustment for scoring happens later, at compute time, from ``stock_splits``.
 
 from __future__ import annotations
 
+import math
 from datetime import date, datetime, timedelta
 from zoneinfo import ZoneInfo
 from typing import NamedTuple
@@ -17,6 +18,9 @@ import yfinance as yf
 from src.market_data_service import _yf_symbol
 
 Split = NamedTuple("Split", [("ex_date", date), ("ratio", float)])
+
+# closes: (session date, split-adjusted close) oldest first, without unusable prices.
+YahooHistory = NamedTuple("YahooHistory", [("splits", list[Split]), ("closes", list[tuple[date, float]])])
 
 
 class NoYahooData(Exception):
@@ -52,13 +56,20 @@ def _splits_from_history(hist: pd.DataFrame) -> list[Split]:
     ]
 
 
-def fetch_splits(symbol: str) -> list[Split]:
-    """All splits Yahoo knows for ``symbol`` (ratio = new shares per old). An empty list means
-    Yahoo has a history with no splits in it; no history at all raises ``NoYahooData``."""
+def fetch_history(symbol: str) -> YahooHistory:
+    """Yahoo's whole daily history for ``symbol``: every split it lists (ratio = new shares per
+    old) and its split-adjusted closes. No history at all raises ``NoYahooData``."""
     hist = yf.Ticker(_yahoo_symbol(symbol)).history(
         period="max", interval="1d", auto_adjust=False, actions=True
     )
-    return _splits_from_history(hist)
+    splits = _splits_from_history(hist)
+    closes = [(d, float(c)) for d, c in zip(_local_dates(hist.index), hist["Close"], strict=True)]
+    return YahooHistory(splits, [(d, c) for d, c in closes if math.isfinite(c) and c > 0])
+
+
+def fetch_splits(symbol: str) -> list[Split]:
+    """The splits of `fetch_history`. An empty list means Yahoo has a history with none in it."""
+    return fetch_history(symbol).splits
 
 
 def unadjust(df: pd.DataFrame, splits: list[Split]) -> pd.DataFrame:

@@ -115,7 +115,7 @@ def _cautions(
     if big:
         j = next((j for j in reversed(big) if not j.checked), big[-1])
         out.append(f"The price {_change(j)} on {j.on.isoformat()}. " + (
-            "Yahoo lists no split for it, so it is treated as a real move." if j.checked
+            "Yahoo shows the same move and lists no split, so it is treated as real." if j.checked
             else "If that was a split and not a real move, the numbers here are wrong."
         ))
     return out

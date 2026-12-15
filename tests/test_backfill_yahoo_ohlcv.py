@@ -1,6 +1,6 @@
 import sys
 from contextlib import contextmanager
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 from zoneinfo import ZoneInfo
@@ -10,7 +10,7 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "scripts"))
 import backfill_yahoo_ohlcv as bk  # noqa: E402
-from src.yahoo_history import NoYahooData, Split, fetch_raw_daily_bars, last_completed_session_date  # noqa: E402
+from src.yahoo_history import NoYahooData, Split, YahooHistory, fetch_raw_daily_bars, last_completed_session_date  # noqa: E402
 
 ET = ZoneInfo("America/New_York")
 
@@ -228,8 +228,9 @@ def db(env):
     with patch.object(bk, "stored_splits", return_value=set()), \
          patch.object(bk, "checks_table_exists", return_value=True), \
          patch.object(bk, "stored_closes", return_value=halved_at(4)) as sc, \
-         patch.object(bk, "fetch_splits", return_value=[Split(NOV[4], 2.0)]) as fs:
-        yield conn, fb, sc, fs
+         patch.object(bk, "fetch_splits", return_value=[Split(NOV[4], 2.0)]), \
+         patch.object(bk, "fetch_history", return_value=YahooHistory([Split(NOV[4], 2.0)], [])) as fh:
+        yield conn, fb, sc, fh
 
 
 def test_recent_mode_records_a_split_when_no_bars_are_missing(db):
@@ -275,26 +276,26 @@ def test_dry_runs_write_nothing(db):
 
 
 def test_empty_yahoo_history_writes_nothing_not_even_a_check(db):
-    conn, _, _, fs = db
-    fs.side_effect = NoYahooData("empty")
+    conn, _, _, fh = db
+    fh.side_effect = NoYahooData("empty")
     with pytest.raises(NoYahooData):
         bk.refresh_splits("X", True)
     conn.execute.assert_not_called()
 
 
 def test_a_history_without_splits_is_a_check(db):
-    conn, _, _, fs = db
-    fs.return_value = []
+    conn, _, _, fh = db
+    fh.return_value = YahooHistory([], [])
     bk.refresh_splits("X", True)
     assert not writes(conn, "stock_splits") and writes(conn, "split_checks")[0]["listed"] == 0
 
 
 def test_without_the_splits_table_yahoo_is_not_called(db):
-    conn, _, _, fs = db
+    conn, _, _, fh = db
     with patch.object(bk, "stored_splits", return_value=None):
         r = bk.refresh_splits("X", True)
     assert r["splits_skipped"] and "splits" not in r
-    fs.assert_not_called()
+    fh.assert_not_called()
     conn.execute.assert_not_called()
 
 
@@ -342,29 +343,77 @@ def test_split_support(stored, split, want):
     assert bk.split_support(stored, split) == want
 
 
-def test_a_check_does_not_cover_a_jump_an_unconfirmed_split_may_explain(db):
-    """Yahoo dates the same 2-for-1 five sessions after our prices halved: too far apart to record,
-    too alike to call the jump real."""
-    conn, _, _, fs = db
-    fs.return_value = [Split(NOV[9], 2.0)]
+def moves(conn):
+    return writes(conn, "split_checks")[0]["moves"]
+
+
+def test_a_move_yahoo_shows_too_is_recorded_as_real(db):
+    conn, _, _, fh = db
+    fh.return_value = YahooHistory([], halved_at(4))
     bk.refresh_splits("X", True)
-    at = writes(conn, "split_checks")[0]["at"]
+    assert moves(conn) == [NOV[4]]
+
+
+def test_ten_for_one_split_on_a_ticker_yahoo_maps_elsewhere_is_not_a_real_move(db):
+    """The other company has its own quiet prices and no splits."""
+    from src.market.quality import SplitCheck
+    from src.market.vitals import compute_vitals
+    from tests._vitals_helpers import END, jump_at, walk
+
+    conn, _, sc, fh = db
+    bars = jump_at(walk(320), 300, 0.1)
+    sc.return_value = [(b.d, b.c) for b in bars]
+    fh.return_value = YahooHistory([], [(b.d, b.c) for b in walk(320, 9)])
+    bk.refresh_splits("X", True)
+    assert moves(conn) == []
+    check = SplitCheck(END + timedelta(days=1), (), frozenset(moves(conn)))
+    assert compute_vitals(bars, check=check)["status"] == "withheld"
+
+
+@pytest.mark.parametrize(
+    ("yahoo", "real"),
+    [
+        (halved_at(4), True),
+        (closes(*[300.0] * 4, *[150.0] * 6), True),  # only the change counts, not the level
+        (halved_at(6), True),  # two sessions apart
+        (halved_at(7), False),  # three
+        (closes(*[100.0] * 10), False),
+        (closes(*[50.0] * 4, *[100.0] * 6), False),  # the other way
+        (closes(*[100.0] * 4, *[80.0] * 6), False),  # a 20% drop does not vouch for a 50% one
+        ([], False),
+        (halved_at(4)[5:], False),  # Yahoo's history starts later
+    ],
+)
+def test_real_moves_need_the_same_move_at_yahoo(yahoo, real):
+    assert bk.real_moves(halved_at(4), yahoo, [], []) == ([NOV[4]] if real else [])
+
+
+def test_real_moves_are_judged_after_the_recorded_splits():
+    """2-for-1 on the day the price really halved: raw x0.25, Yahoo x0.5, and x0.5 on our page."""
+    ours = closes(*[100.0] * 4, *[25.0] * 6)
+    assert bk.real_moves(ours, halved_at(4), [Split(NOV[4], 2.0)], []) == [NOV[4]]
+    assert bk.real_moves(ours, halved_at(4), [], []) == []
+    assert bk.real_moves(halved_at(4), closes(*[50.0] * 10), [Split(NOV[4], 2.0)], []) == []
+
+
+def test_small_moves_and_holes_are_not_listed():
+    assert bk.real_moves(closes(*[100.0] * 4, *[75.0] * 6), closes(*[100.0] * 4, *[75.0] * 6), [], []) == []
+    holed = closes(100.0, 100.0, 100.0, *[35.0] * 10, days=HOLE)
+    assert bk.real_moves(holed, holed, [], []) == []
+
+
+def test_an_unconfirmed_split_holds_back_only_the_jump_it_resembles(db):
+    """Yahoo's prices show both moves, but it also lists a 2-for-1 five sessions after the first."""
+    conn, _, sc, fh = db
+    days = NOV + [date(2026, 12, d) for d in (1, 2, 3)]
+    fill = [NOV[-1] + timedelta(days=i) for i in (3, 5, 7, 10, 12, 14)]
+    days = sorted({*days, *fill})
+    ours = [(d, 100.0 if d < NOV[4] else 50.0 if d < date(2026, 12, 2) else 25.0) for d in days]
+    sc.return_value = ours
+    fh.return_value = YahooHistory([Split(NOV[9], 2.0)], ours)
+    bk.refresh_splits("X", True)
     assert not writes(conn, "stock_splits")
-    assert at.astimezone(ET).date() == NOV[4]  # vitals clears only jumps before this day
-
-
-def test_a_check_stops_short_of_a_split_with_no_bars_yet(db):
-    conn, _, sc, fs = db
-    sc.return_value = closes(*[100.0] * 10)
-    fs.return_value = [Split(date(2026, 11, 16), 2.0)]
-    bk.refresh_splits("X", True)
-    assert writes(conn, "split_checks")[0]["at"].astimezone(ET).date() == date(2026, 11, 12)
-
-
-def test_an_unrelated_unconfirmed_split_does_not_hold_the_check_back(db):
-    conn, _, _, fs = db
-    fs.return_value = [Split(NOV[6], 10.0)]
-    bk.refresh_splits("X", True)
+    assert moves(conn) == [date(2026, 12, 2)]
     assert (datetime.now(ET) - writes(conn, "split_checks")[0]["at"]).total_seconds() < 60
 
 
