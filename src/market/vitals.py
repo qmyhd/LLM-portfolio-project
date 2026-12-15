@@ -78,7 +78,7 @@ def _cautions(bars: list[MBar], recent: list[MBar], stale: bool) -> list[str]:
     if len(recent) < len(bars) and recent[0].d > last - YEAR:
         out.append(
             f"No prices are stored between {bars[-len(recent) - 1].d.isoformat()} and {recent[0].d.isoformat()}. "
-            "Averages that would reach across that gap are left out."
+            "Averages, RS and returns that need prices from that gap are left out."
         )
     if any(j.hole for j in jumps):
         out.append("The price change across the gap could be a split, so RS and the past year are left out too.")

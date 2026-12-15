@@ -124,6 +124,7 @@ def test_past_year_and_rs_are_withheld_when_no_bar_is_near_the_anchor():
     bars = without(walk(600), date(2025, 11, 1), date(2026, 1, 31))
     v = compute_vitals(bars, walk(600, 2), UNI)
     assert v["pastYear"]["ret"] is None and v["pastYear"]["vsMarket"] is None and v["rs"]["rating"] is None
+    assert any("RS and returns that need prices from that gap are left out" in c for c in v["cautions"])
 
 
 def test_moving_numbers_never_reach_across_a_gap():
