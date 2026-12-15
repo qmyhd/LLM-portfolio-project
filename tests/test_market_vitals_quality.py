@@ -11,9 +11,10 @@ import pytest
 from src.market import indicators as ix
 from src.market.bars import MBar, clean_bars
 from src.market.pullbacks import dot_stats, edge_against, find_dots, wilson
-from src.market.quality import find_jumps, split_guess
+from src.market.quality import SplitCheck, find_jumps, split_guess
 from src.market.rs import rs_rank, rs_rating, rs_score
 from src.market.vitals import compute_vitals
+from src.yahoo_history import Split
 from tests._vitals_helpers import END, jump_at, ramp_bars, walk, weekdays, without
 
 UNI = [i / 1000 for i in range(40)]
@@ -23,13 +24,16 @@ UNI = [i / 1000 for i in range(40)]
 @pytest.mark.parametrize(
     ("factor", "guess"),
     [
-        (0.10, "10-for-1 split"),  # SNDK, NFLX
-        (0.51, "2-for-1 split"),  # APH
-        (0.48, "2-for-1 split"),  # SMST
-        (0.25, "4-for-1 split"),  # CRWD
-        (20.0, "1-for-20 reverse split"),  # GDXD
-        (0.667, "3-for-2 split"),
-        (3.0, "1-for-3 reverse split"),
+        (0.10, "a large split (about 10-for-1)"),  # SNDK, NFLX
+        (0.51, "a 2-for-1 split"),  # APH
+        (0.48, "a 2-for-1 split"),  # SMST
+        (0.25, "a 4-for-1 split"),  # CRWD
+        (0.125, "an 8-for-1 split"),
+        (20.0, "a large reverse split (about 1-for-20)"),  # GDXD
+        (12.7, "a large reverse split (about 1-for-13)"),
+        (3.0, "a 1-for-3 reverse split"),
+        (0.667, None),  # a real -33% day is far more common than a 3-for-2 split
+        (1.5, None),
         (0.36, None),  # MVST
         (0.30, None),  # ZURA
         (2.77, None),  # MRNA
@@ -41,12 +45,14 @@ def test_split_guess(factor, guess):
     assert split_guess(factor) == guess
 
 
-@pytest.mark.parametrize(("factor", "text"), [(0.1, "10-for-1 split"), (0.5, "2-for-1 split"), (20.0, "1-for-20 reverse split")])
+@pytest.mark.parametrize(("factor", "text"), [(0.1, "about 10-for-1"), (0.5, "a 2-for-1 split"), (20.0, "about 1-for-20")])
 def test_unrecorded_split_withholds_every_number(factor, text):
     bars = jump_at(walk(320), 300, factor)
     v = compute_vitals(bars, walk(320, 2), UNI)
     assert v["enough"] is False and v["status"] == "withheld"
     assert bars[300].d.isoformat() in v["reason"] and text in v["reason"]
+    assert "either a split we have not recorded or a real move" in v["reason"]
+    assert "clears after the next nightly split check" in v["reason"]
     assert set(v) == {"enough", "status", "reason", "bars"}
 
 
@@ -74,6 +80,53 @@ def test_ordinary_series_has_no_cautions():
 def test_jump_detector_ignores_normal_moves():
     s = [(b.d, b.c) for b in jump_at(walk(100), 50, 0.75)]
     assert find_jumps(s) == []
+
+
+# ---- a Yahoo check is the way out ------------------------------------------------------
+@pytest.mark.parametrize("factor", [0.667, 1.5, 0.64, 1.55])
+def test_a_move_of_a_third_or_a_half_is_never_withheld(factor):
+    v = compute_vitals(jump_at(walk(320), 300, factor))
+    assert v["status"] == "ok" and len(v["cautions"]) == 1 and "If that was a split" in v["cautions"][0]
+
+
+def test_checked_jump_is_shown_with_a_caution():
+    bars = jump_at(walk(320), 300, 0.5)
+    day = bars[300].d
+    v = compute_vitals(bars, walk(320, 2), UNI, check=SplitCheck(day + timedelta(days=1)))
+    assert v["status"] == "ok" and v["rs"]["rating"] is not None and v["pastYear"]["ret"] < 0
+    assert v["cautions"] == [f"The price fell 50% on {day.isoformat()}. Yahoo lists no split for it, so it is treated as a real move."]
+
+
+def test_a_check_must_be_later_than_the_jump():
+    bars = jump_at(walk(320), 300, 0.5)
+    for on in (None, bars[300].d, bars[299].d):
+        assert compute_vitals(bars, check=SplitCheck(on))["status"] == "withheld"
+
+
+@pytest.mark.parametrize(("ratio", "days", "status"), [(2.0, 2, "withheld"), (2.0, 40, "ok"), (10.0, 2, "ok")])
+def test_a_listed_split_that_matches_the_jump_keeps_it_withheld(ratio, days, status):
+    """Recorded, but on the wrong day for our bars: the adjusted prices still jump."""
+    bars = jump_at(walk(320), 300, 2.0)
+    check = SplitCheck(END, (Split(bars[300].d + timedelta(days=days), ratio),))
+    assert compute_vitals(bars, check=check)["status"] == status
+
+
+# ---- one bad price ---------------------------------------------------------------------
+@pytest.mark.parametrize("factor", [0.1, 2.0])
+def test_one_bad_price_is_dropped_with_a_caution(factor):
+    good = walk(320)
+    bad = list(good)
+    b = good[300]
+    bad[300] = replace(b, o=b.o * factor, h=b.h * factor, l=b.l * factor, c=b.c * factor)
+    v = compute_vitals(bad)
+    want = compute_vitals(good[:300] + good[301:])
+    assert len(v["cautions"]) == 1 and b.d.isoformat() in v["cautions"][0] and "bad price" in v["cautions"][0]
+    assert {**v, "cautions": []} == want
+
+
+def test_a_jump_that_stays_is_not_a_bad_price():
+    assert compute_vitals(jump_at(walk(320), 319, 0.5))["status"] == "withheld"  # last bar: no next day yet
+    assert compute_vitals(jump_at(jump_at(walk(320), 300, 0.5), 301, 1.6))["status"] == "withheld"
 
 
 # ---- bad bars --------------------------------------------------------------------------
@@ -149,7 +202,33 @@ def test_split_like_change_across_a_hole_drops_only_the_year_comparisons():
     assert v["status"] == "ok"
     assert v["pastYear"]["ret"] is None and v["rs"]["rating"] is None
     assert {s["n"] for s in v["sma"] if s["value"]} == {10, 20, 50}
-    assert len(v["cautions"]) == 2 and "could be a split" in v["cautions"][1]
+    assert len(v["cautions"]) == 1 and "could hide a split" in v["cautions"][0]
+
+
+def gapped(change, seed=2):
+    """30 sessions missing 80 to 110 bars ago, and the price `change` times its old level after them."""
+    full = walk(600, seed, sigma=0.005)
+    old, new = full[:-110], full[-80:]
+    k = change * old[-1].c / new[0].c
+    return old + [replace(x, o=x.o * k, h=x.h * k, l=x.l * k, c=x.c * k) for x in new]
+
+
+@pytest.mark.parametrize("change", [0.23, 0.70, 1.45, 5.0])
+def test_big_change_across_a_gap_is_not_comparable(change):
+    bars = gapped(change)
+    for check in (SplitCheck(), SplitCheck(END)):  # only a recorded split explains it, not a check
+        v = compute_vitals(bars, walk(600, 3), UNI, check=check)
+        assert v["status"] == "ok"
+        assert v["pastYear"] == {"ret": None, "spyRet": None, "vsMarket": None}
+        assert v["rs"]["rating"] is None and v["rs"]["score"] is None
+        assert len(v["cautions"]) == 1 and "could hide a split" in v["cautions"][0]
+        assert bars[-81].d.isoformat() in v["cautions"][0] and bars[-80].d.isoformat() in v["cautions"][0]
+
+
+def test_small_change_across_a_gap_is_still_compared():
+    v = compute_vitals(gapped(0.9), walk(600, 3), UNI)
+    assert v["pastYear"]["ret"] is not None and v["pastYear"]["vsMarket"] is not None
+    assert len(v["cautions"]) == 1 and "could hide" not in v["cautions"][0]
 
 
 def test_dots_and_base_rate_never_resolve_across_a_gap():
@@ -305,9 +384,17 @@ def test_universe_excludes_split_like_crypto_stale_and_nan():
         "NANS": [(d, float("nan")) for d, _ in closes(walk(290, 6))],
         "ONEBAD": closes(walk(290, 7))[:-1] + [(END, 0.0)],
         "SHORT": closes(walk(100, 8)),
+        "GAP": closes(gapped(0.23)),
+        "CHECKED": closes(jump_at(walk(290, 9), 250, 0.5)),
+        "BLIP": closes(walk(290, 10)),
     }
-    got = universe_scores_from(uni, {})
-    assert set(got) == {"SPY", "GOOD", "ONEBAD"}
+    uni["BLIP"][200] = (uni["BLIP"][200][0], uni["BLIP"][200][1] * 10)
+    got = universe_scores_from(uni, {}, {"CHECKED": END, "GAP": END})
+    assert set(got) == {"SPY", "GOOD", "ONEBAD", "CHECKED", "BLIP"}
+    assert "CHECKED" not in universe_scores_from(uni, {}, {})
+    # the same gap with its 4-for-1 split on record is comparable again
+    ex = uni["GAP"][-85][0] + timedelta(days=20)
+    assert "GAP" in universe_scores_from(uni, {"GAP": [Split(ex, 4.0)]}, {})
     assert got["GOOD"] == pytest.approx(rs_score([d for d, _ in uni["GOOD"]], [c for _, c in uni["GOOD"]]))
 
 
@@ -332,24 +419,40 @@ def test_universe_cache_is_single_flight(monkeypatch):
 
 
 # ---- route -----------------------------------------------------------------------------
-@pytest.mark.parametrize("answers", [{"to_regclass": False}, {"to_regclass": True, "EXISTS": False}])
-def test_route_is_unavailable_without_split_data(monkeypatch, answers):
+@pytest.mark.parametrize("missing", ["stock_splits", "split_checks", "rows"])
+def test_route_is_unavailable_without_split_data(monkeypatch, missing):
+    """082 not applied, 083 not applied, or no symbol checked yet. Rows in stock_splits do not count."""
     from types import SimpleNamespace
 
     from app.routes import vitals as route
     from src.market import data
 
     def fake(sql, *a, **k):
-        for key, val in answers.items():
-            if key in sql:
-                return [SimpleNamespace(_mapping={"ok": val})]
-        raise AssertionError(f"must not read further: {sql}")
+        if "to_regclass" in sql:
+            assert "public.stock_splits" in sql and "public.split_checks" in sql
+            return [SimpleNamespace(_mapping={"ok": missing == "rows"})]
+        assert missing == "rows" and "FROM split_checks" in sql, f"must not read further: {sql}"
+        return [SimpleNamespace(_mapping={"ok": False})]
 
     monkeypatch.setattr(data, "execute_sql", fake)
     route.clear_vitals_cache()
     v = route.cached_vitals("AAPL")
     assert v.enough is False and v.status == "unavailable" and "split data" in v.reason
     assert not route._cache  # the next request looks again
+
+
+def test_split_check_is_read_as_a_market_date(monkeypatch):
+    from datetime import UTC, datetime
+    from types import SimpleNamespace
+
+    from src.market import data
+
+    monkeypatch.setattr(data, "load_splits", lambda s: [Split(date(2026, 1, 5), 2.0)])
+    row = SimpleNamespace(_mapping={"checked_at": datetime(2026, 12, 12, 3, 0, tzinfo=UTC)})  # 10 PM ET on the 11th
+    monkeypatch.setattr(data, "execute_sql", lambda *a, **k: [row])
+    assert data.load_split_check("X") == SplitCheck(date(2026, 12, 11), (Split(date(2026, 1, 5), 2.0),))
+    monkeypatch.setattr(data, "execute_sql", lambda *a, **k: [])
+    assert data.load_split_check("X").on is None
 
 
 def test_spy_page_has_no_comparison_with_itself(monkeypatch):
@@ -360,6 +463,7 @@ def test_spy_page_has_no_comparison_with_itself(monkeypatch):
         end -= timedelta(days=1)
     monkeypatch.setattr(route, "splits_loaded", lambda: True)
     monkeypatch.setattr(route, "load_bars", lambda s: walk(320, end=end))
+    monkeypatch.setattr(route, "load_split_check", lambda s: SplitCheck())
     monkeypatch.setattr(route, "load_universe_scores", lambda: {"SPY": 0.1, **{f"S{i}": i / 100 for i in range(30)}})
     route.clear_vitals_cache()
     v = route.cached_vitals("SPY")

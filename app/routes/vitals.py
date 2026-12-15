@@ -17,7 +17,7 @@ from fastapi import APIRouter, Path, Request
 from pydantic import BaseModel
 
 from app.routes.stocks import _validate_ticker
-from src.market.data import load_bars, load_universe_scores, splits_loaded
+from src.market.data import load_bars, load_split_check, load_universe_scores, splits_loaded
 from src.market.rs import rs_score
 from src.market.vitals import compute_vitals, unavailable
 from src.trade_story.prices import ET
@@ -172,7 +172,9 @@ def build_vitals(symbol: str) -> Vitals:
     others: list[float] = []
     if rs_score([b.d for b in bars], [b.c for b in bars]) is not None:
         others = [s for sym, s in load_universe_scores().items() if sym != symbol]
-    raw: dict[str, Any] = compute_vitals(bars, spy, others, today=datetime.now(ET).date())
+    raw: dict[str, Any] = compute_vitals(
+        bars, spy, others, today=datetime.now(ET).date(), check=load_split_check(symbol)
+    )
     return Vitals(ticker=symbol, **raw)
 
 

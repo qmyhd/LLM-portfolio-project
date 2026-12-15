@@ -9,6 +9,7 @@ from src.market.bars import MBar, monthly, weekly
 from src.market.earnings import countdown
 from src.market.patterns import strat_tags, strat_type, three_line_strike_at
 from src.market.pullbacks import dot_stats, find_dots
+from src.market.quality import SplitCheck
 from src.market.regime import classify_quad, parse_fred_csv
 from src.market.rs import rs_rating, rs_score
 from src.market.stretch import stretch, stretch_label
@@ -298,7 +299,7 @@ def test_universe_scores_skips_stale_and_short():
         return [(d, 100.0 + i * last) for i, d in enumerate(weekdays(n, end))]
 
     closes = {"A": series(1.0), "B": series(2.0), "SHORT": series(1.0, 100), "STALE": series(1.0, 300, date(2026, 6, 1))}
-    scores = universe_scores_from(closes, {})
+    scores = universe_scores_from(closes, {}, {})
     assert set(scores) == {"A", "B"} and scores["B"] > scores["A"]
 
 
@@ -311,6 +312,7 @@ def test_route_payload_is_public_and_validates(monkeypatch):
     bars = ramp_bars(300, end=end)
     monkeypatch.setattr(route, "splits_loaded", lambda: True)
     monkeypatch.setattr(route, "load_bars", lambda s: bars)
+    monkeypatch.setattr(route, "load_split_check", lambda s: SplitCheck())
     monkeypatch.setattr(route, "load_universe_scores", lambda: {f"S{i}": i / 1000 for i in range(100)})
     route.clear_vitals_cache()
     v = route.cached_vitals("AAPL")
