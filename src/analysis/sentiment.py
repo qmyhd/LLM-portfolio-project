@@ -63,7 +63,7 @@ def _score_discord_ideas(
 ) -> tuple[str, float, dict]:
     """Score sentiment from Discord parsed ideas.
 
-    Each idea weighs confidence x 0.5^(age / 7 days) / k (see ``sentiment_score.weights``;
+    Each idea weighs confidence x 0.5^(age / 14 days) / k (see ``sentiment_score.weights``;
     k = ideas its message contributed, so a message counts once; undated ideas are dropped), and
     the average is shrunk toward 0 by one fresh "no view" (``PRIOR_WEIGHT``), so a
     single idea cannot read as full conviction. Direction mapping:

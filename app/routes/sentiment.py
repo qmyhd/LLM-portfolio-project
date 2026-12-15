@@ -58,7 +58,7 @@ class SentimentSummary(BaseModel):
     """Sentiment for a ticker (or every idea when ticker is empty) over a time window.
 
     The counts and percentages cover the window. ``score`` is the recency-weighted
-    -100..+100 score from ``src.analysis.sentiment_score`` (7-day half-life), so it
+    -100..+100 score from ``src.analysis.sentiment_score`` (14-day half-life), so it
     does not depend on the window.
     """
 

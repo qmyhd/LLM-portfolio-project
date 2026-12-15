@@ -150,7 +150,7 @@ def test_recency_decay_reads_the_orchestrator_date_format() -> None:
     from src.analysis.sentiment import _parse_idea_date, _score_discord_ideas
 
     now = datetime.now(timezone.utc)
-    fresh, old = str(now - timedelta(hours=1)), str(now - timedelta(days=28))
+    fresh, old = str(now - timedelta(hours=1)), str(now - timedelta(days=56))
     assert _parse_idea_date(fresh) is not None
     ideas = [
         IdeaData(direction="bullish", confidence=0.9, labels=[], idea_text="a", created_at=fresh, author="x"),

@@ -7,7 +7,7 @@ the parsed ideas already stored in ``discord_parsed_ideas``:
 * confidence    the parser's confidence, clamped to 0..1 (missing -> 0.5)
 * message share a message that the parser split into k ideas for the scope counts
                 once in total (each idea 1/k), so one long post cannot outvote a week
-* recency       exponential decay with a 7-day half-life, measured from the time the
+* recency       exponential decay with a 14-day half-life, measured from the time the
                 message was POSTED (``discord_messages.timestamp``), never import time
 * shrinkage     score = 100 * sum(w * p) / (sum(w) + 1). The +1 is one fresh,
                 fully confident message of "no view": a lone message cannot pin the
@@ -25,10 +25,10 @@ from dataclasses import dataclass
 from datetime import date, datetime, timedelta, timezone
 from typing import Any, Iterable, Mapping
 
-HALF_LIFE_DAYS = 7.0
+HALF_LIFE_DAYS = 14.0  # Qais, 12/15: two weeks
 PRIOR_WEIGHT = 1.0
 LOW_EVIDENCE = 0.5
-LOOKBACK_DAYS = 120  # 90 days of decay (weight < 0.02%) behind the 30-day-ago trend point
+LOOKBACK_DAYS = 210  # 180 days of decay (weight < 0.02%) behind the 30-day-ago trend point
 MOVER_DAYS = 14
 STALE_DAYS = 7
 SNIPPET_CHARS = 90
