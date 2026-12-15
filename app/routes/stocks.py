@@ -36,7 +36,7 @@ from app.privacy import (
     viewer_of,
 )
 from src.bucket import BucketQuery, bucket_filter_sql, validate_bucket
-from src.db import execute_sql
+from src.db import execute_sql, row_to_dict
 from src.market_data_service import _CRYPTO_SYMBOLS, get_realtime_quotes_batch
 from src.price_service import (
     get_latest_close,
@@ -724,7 +724,7 @@ def get_stock_ideas(
         if direction:
             count_q += " AND dpi.direction = :direction"
         count_rows = execute_sql(count_q, params=params, fetch_results=True)
-        total = int(count_rows[0]["cnt"]) if count_rows else len(ideas)
+        total = int(row_to_dict(count_rows[0])["cnt"]) if count_rows else len(ideas)
 
         return IdeasResponse(
             ticker=symbol,
@@ -1011,7 +1011,7 @@ def get_stock_activities(
         count_rows = execute_sql(
             count_q, params={"ticker": clean, **bucket_params, **guest_params}, fetch_results=True
         )
-        total = int(count_rows[0]["cnt"]) if count_rows else 0
+        total = int(row_to_dict(count_rows[0])["cnt"]) if count_rows else 0
 
         query = f"""
             SELECT a.id, a.activity_type, a.trade_date, a.price, a.units, a.amount, a.fee, a.description

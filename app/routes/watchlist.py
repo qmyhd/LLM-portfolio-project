@@ -12,7 +12,7 @@ from typing import Optional
 from fastapi import APIRouter, Query
 from pydantic import BaseModel
 
-from src.db import execute_sql
+from src.db import execute_sql, row_to_dict
 from src.market_data_service import _CRYPTO_SYMBOLS
 from src.price_service import (
     get_latest_close,
@@ -196,7 +196,7 @@ def validate_ticker(request: ValidationRequest):
             return ValidationResponse(
                 ticker=ticker,
                 valid=True,
-                message=f"Valid symbol: {result[0].get('description', ticker)}",
+                message=f"Valid symbol: {row_to_dict(result[0]).get('description') or ticker}",
             )
 
         # Also check symbol_aliases table
@@ -212,7 +212,7 @@ def validate_ticker(request: ValidationRequest):
         )
 
         if alias_result and len(alias_result) > 0:
-            canonical = alias_result[0]["canonical_symbol"]
+            canonical = row_to_dict(alias_result[0])["canonical_symbol"]
             return ValidationResponse(
                 ticker=canonical,
                 valid=True,

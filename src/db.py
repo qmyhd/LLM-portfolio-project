@@ -817,6 +817,14 @@ def execute_sql(
         raise  # Always re-raise for proper error surfacing
 
 
+def row_to_dict(row) -> dict:
+    """A result row as a dict. SQLAlchemy 2 rows are tuples: `row["col"]` raises TypeError,
+    `row.get` AttributeError and `dict(row)` fails, so go through `_mapping`. Dicts (tests)
+    pass through."""
+    mapping = getattr(row, "_mapping", None)
+    return dict(mapping) if mapping is not None else dict(row)
+
+
 def df_to_records(df, utc_columns=None):
     """
     Convert DataFrame to list of dicts with proper UTC timestamp handling.
