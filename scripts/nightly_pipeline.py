@@ -26,7 +26,7 @@ import logging
 import os
 import subprocess
 import sys
-from datetime import datetime
+from datetime import date, datetime, timedelta
 from pathlib import Path
 
 # Project root
@@ -64,7 +64,6 @@ def run_snaptrade_sync(timeout: int = 600) -> bool:
 
     Args:
         timeout: Maximum execution time in seconds
-        output: Optional list; if given, the script's full stdout is appended to it
 
     Returns:
         True if sync succeeded, False otherwise
@@ -169,6 +168,7 @@ def run_script(
         script_path: Relative path from project root
         args: Optional list of command-line arguments
         timeout: Maximum execution time in seconds
+        output: Optional list; if given, the script's full stdout is appended to it
 
     Returns:
         True if script succeeded, False otherwise
@@ -229,6 +229,78 @@ def _price_health_problems(raw: str) -> bool:
     if problems:
         logger.warning("⚠️ Price health found problems: %s", json.dumps(problems))
     return bool(problems)
+
+
+# (table, column holding its newest write, max age in days, label). 5 days for prices covers
+# a long weekend: Wednesday's bar before Thanksgiving is the newest on Monday morning.
+FRESHNESS_CHECKS = (
+    ("stock_profile_current", "updated_at", 2, "stock profiles"),
+    ("ohlcv_daily", "date", 5, "OHLCV prices"),
+    ("positions", "sync_timestamp", 2, "positions"),
+)
+
+
+def check_freshness(today: date) -> list[str]:
+    """One message per expected-populated table that is empty or not written lately.
+
+    Checking for an empty table alone let stock_profile_current sit unchanged from 7/22
+    to 11/13 with no alarm.
+    """
+    from src.db import execute_sql
+
+    problems = []
+    for table, column, max_age, label in FRESHNESS_CHECKS:
+        try:
+            rows = execute_sql(f"SELECT MAX({column}) FROM {table}", fetch_results=True)
+        except Exception as e:
+            problems.append(f"{table} ({label}) could not be checked: {e}")
+            continue
+        latest = rows[0][0] if rows else None
+        if latest is None:
+            problems.append(f"{table} ({label}) is EMPTY")
+            continue
+        if isinstance(latest, datetime):
+            latest = latest.date()
+        if not isinstance(latest, date):
+            continue
+        age = (today - latest).days
+        if age > max_age:
+            problems.append(f"{table} ({label}) last written {latest.isoformat()}, {age} days ago")
+    return problems
+
+
+def log_stale_held_symbols(today: date) -> int | None:
+    """Log how many currently held symbols have no recent OHLCV bar. Log only, never raises.
+
+    The table-wide check passes while one stale ticker sits in an otherwise fresh table.
+    """
+    try:
+        from src.db import execute_sql
+
+        cutoff = today - timedelta(days=5)  # same age limit as the ohlcv_daily check
+        rows = execute_sql(
+            """
+            SELECT COUNT(*), ARRAY_AGG(h.symbol ORDER BY h.symbol)
+            FROM (SELECT DISTINCT symbol FROM positions WHERE quantity > 0) h
+            LEFT JOIN LATERAL (
+                SELECT MAX(o.date) AS d FROM ohlcv_daily o WHERE o.symbol = h.symbol
+            ) m ON TRUE
+            WHERE m.d IS NULL OR m.d < :cutoff
+            """,
+            {"cutoff": cutoff},
+            fetch_results=True,
+        )
+        count = int(rows[0][0]) if rows else 0
+        if count:
+            symbols = list(rows[0][1] or [])
+            logger.warning(
+                "DATA FRESHNESS: %d held symbol(s) have no OHLCV bar since %s: %s",
+                count, cutoff.isoformat(), ", ".join(symbols[:30]),
+            )
+        return count
+    except Exception as e:
+        logger.warning("Stale held-symbol check failed: %s", e)
+        return None
 
 
 def main():
@@ -399,28 +471,14 @@ def main():
     if results.get("stock_refresh") is False:
         logger.warning("⚠️ Stock refresh failed (non-critical)")
 
-    # Data-freshness guard — make silent decay LOUD. Several pipeline steps are
-    # "non-critical" and only log a swallowed warning on failure, which let the
-    # stock-profile refresh fail every night for months while the table sat
-    # empty. Surface any expected-populated table that is empty after the run.
-    for _table, _label in [
-        ("stock_profile_current", "stock profiles"),
-        ("ohlcv_daily", "OHLCV prices"),
-        ("positions", "positions"),
-    ]:
-        try:
-            from src.db import execute_sql
-
-            _rows = execute_sql(f"SELECT count(*) FROM {_table}", fetch_results=True)
-            if _rows and int(_rows[0][0]) == 0:
-                logger.error(
-                    "🚨 DATA FRESHNESS: %s is EMPTY after the nightly run — %s "
-                    "pipeline step is silently failing; investigate.",
-                    _table,
-                    _label,
-                )
-        except Exception as _e:  # never let the guard itself break the pipeline
-            logger.warning("Freshness check for %s failed: %s", _table, _e)
+    # Data-freshness guard: make silent decay LOUD. Several steps are "non-critical" and
+    # only log a swallowed warning on failure.
+    try:
+        for problem in check_freshness(datetime.now().date()):
+            logger.error("🚨 DATA FRESHNESS: %s; investigate that pipeline step.", problem)
+        log_stale_held_symbols(datetime.now().date())
+    except Exception as _e:  # never let the guard itself break the pipeline
+        logger.warning("Freshness check failed: %s", _e)
 
     # Discord ingestion failure is non-critical by default
     if REQUIRE_DISCORD_INGEST and results.get("discord_ingest") is False:

@@ -187,7 +187,7 @@ OWNER_PORTFOLIO_BEFORE = {'positions': [{'accountId': 'ACC-SECRET-1,ACC-SECRET-2
                           'symbol': 'BTC',
                           'yfinancePrice': 60000.0}],
            'priceSourceBreakdown': {'databento': 4, 'snaptrade': 1},
-           'totalCostComputed': 38077.72,
+           'totalCostComputed': 38077.77,
            'totalEquityComputed': 45371.22},
  'summary': {'assetBreakdown': {'crypto': 29500.0, 'equity': 15015.67, 'etf': 855.55},
              'buyingPower': 2500.0,
@@ -200,10 +200,10 @@ OWNER_PORTFOLIO_BEFORE = {'positions': [{'accountId': 'ACC-SECRET-1,ACC-SECRET-2
              'lastSync': '2026-03-01T18:00:00+00:00',
              'positionsCount': 4,
              'source': 'snaptrade',
-             'totalCost': 38077.72,
+             'totalCost': 38077.77,
              'totalEquity': 45371.22,
              'totalValue': 47871.22,
-             'unrealizedPL': 7293.5,
+             'unrealizedPL': 7293.45,
              'unrealizedPLPercent': 19.15}}
 
 OWNER_MOVERS_BEFORE = {'source': 'intraday',
@@ -535,3 +535,35 @@ def test_owner_per_account_view_keeps_query_order(get_as):
     rows = [*POSITIONS, *reversed(_TWOA)]
     accts = [p["accountId"] for p in get_as("owner", "/portfolio", positions=rows, prev=_PREV_TWO).json()["positions"] if p["symbol"] == "TWOA"]
     assert accts == ["ACC-SECRET-2,ACC-SECRET-1"]
+
+
+# ---------------------------------------------------------------------------
+# sub-cent prices, and the movers merge on the unrounded cost
+# ---------------------------------------------------------------------------
+
+PENY_POSITIONS = [
+    _pos("PENY", 1_000_000_000, 0.0000051, 0.00000891, "ACC-SECRET-1", "Common Stock", "Shiba"),
+    _pos("PENY", 500_000_000, 0.0000062, 0.00000891, "ACC-SECRET-2", "Common Stock", "Shiba"),
+]
+PENY_SEED = dict(positions=PENY_POSITIONS, latest={"PENY": 0.00000891}, prev={"PENY": 0.0000086}, yf={})
+
+
+def test_sub_cent_prices_are_sent_not_zeroed(get_as):
+    pos = get_as("owner", "/portfolio", **PENY_SEED).json()["positions"][0]
+    assert pos["currentPrice"] == 0.00000891
+    assert 0 < pos["averageBuyPrice"] < 0.00001
+    # the percentage comes from the unrounded prices: (8.91 - 8.6) / 8.6 = 3.6047%
+    assert pos["dayChangePercent"] == 3.6
+
+    mover = get_as("owner", "/portfolio/movers", **PENY_SEED).json()["topGainers"][0]
+    assert mover["currentPrice"] == 0.00000891
+    assert mover["previousClose"] == 0.0000086
+    assert mover["dayChangePct"] == 3.6
+
+
+def test_non_owner_movers_merge_matches_portfolio_on_unrounded_cost(get_as):
+    portfolio = get_as("guest", "/portfolio", **PENY_SEED).json()["positions"][0]
+    mover = get_as("guest", "/portfolio/movers", **PENY_SEED).json()["topGainers"][0]
+    assert mover["openPnlPct"] == portfolio["openPnlPercent"] != 0
+    assert mover["dayChangePct"] == portfolio["dayChangePercent"]
+    assert mover["currentPrice"] == portfolio["currentPrice"] == 0.00000891

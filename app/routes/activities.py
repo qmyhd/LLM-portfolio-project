@@ -16,7 +16,7 @@ from pydantic import BaseModel
 from app.portfolio_total import needs_total, positions_total_value
 from app.privacy import guest_activity_filter, guest_option_desc_filter, opaque_ids, redact, trade_pct, viewer_of
 from src.bucket import BucketQuery, validate_bucket
-from src.db import execute_sql
+from src.db import execute_sql, row_to_dict
 
 logger = logging.getLogger(__name__)
 router = APIRouter()
@@ -162,7 +162,7 @@ def get_activities(
         # strict driver doesn't complain about unused bind params.
         count_params = {k: v for k, v in params.items() if k not in ("limit", "offset")}
         count_rows = execute_sql(count_query, params=count_params, fetch_results=True)
-        total = int(count_rows[0]["cnt"]) if count_rows else 0
+        total = int(row_to_dict(count_rows[0])["cnt"]) if count_rows else 0
 
         # Fetch page
         query = f"""
@@ -188,18 +188,17 @@ def get_activities(
             ORDER BY a.trade_date DESC, a.created_at DESC
             LIMIT :limit OFFSET :offset
         """
-        rows = execute_sql(query, params=params, fetch_results=True) or []
+        rows = [row_to_dict(r) for r in execute_sql(query, params=params, fetch_results=True) or []]
 
         total_value = 0.0
-        if needs_total([(safe_float_optional(r.get("amount")), r.get("activity_type")) for r in map(dict, rows)]):
+        if needs_total([(safe_float_optional(r.get("amount")), r.get("activity_type")) for r in rows]):
             try:
                 total_value = positions_total_value(bucket)
             except Exception:
                 logger.warning("Could not compute the positions total for tradePct", exc_info=True)
 
         activities = []
-        for row in rows:
-            r = dict(row) if not isinstance(row, dict) else row
+        for r in rows:
             activities.append(
                 Activity(
                     id=str(r.get("id", "")),

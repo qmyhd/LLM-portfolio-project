@@ -30,3 +30,30 @@ def test_unexplained_move_flagged_unless_split():
         {"date": "2026-01-06", "prev_close": 10.0, "close": 1.0, "move": -0.9}
     ]
     assert cph.unexplained_moves(bars, {date(2026, 1, 6)}) == []
+
+
+def test_load_reports_a_split_read_failure_instead_of_hiding_it(monkeypatch):
+    """A failed stock_splits read used to be swallowed (bare except), so every split showed
+    up as an 'unexplained move'. Only a missing table (pre-082) means "no splits"."""
+    from types import SimpleNamespace
+
+    import pytest
+
+    import src.trade_story.prices as prices
+
+    bar = SimpleNamespace(_mapping={"symbol": "NVDA", "date": date(2026, 6, 9), "close": 110.0})
+    monkeypatch.setattr(cph, "execute_sql", lambda *a, **k: [bar])
+
+    def boom(symbols):
+        raise RuntimeError("connection reset")
+
+    monkeypatch.setattr(prices, "load_splits_by_symbol", boom)
+    with pytest.raises(RuntimeError):
+        cph._load(10)
+
+    monkeypatch.setattr(
+        prices, "load_splits_by_symbol", lambda symbols: {"NVDA": [prices.Split(date(2026, 6, 9), 10.0)]}
+    )
+    bars, splits = cph._load(10)
+    assert splits["NVDA"] == {date(2026, 6, 9)}
+    assert bars["NVDA"] == [(date(2026, 6, 9), 110.0)]

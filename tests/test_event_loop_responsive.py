@@ -42,7 +42,9 @@ async def _timed(
 
 
 @pytest.mark.parametrize("slow_path", ["/portfolio", "/orders", "/activities", "/trades/recent", "/stocks/RKLB/story"])
-async def test_cheap_routes_answer_while_a_heavy_route_blocks(slow_path):
+async def test_cheap_routes_answer_while_a_heavy_route_blocks(slow_path, monkeypatch):
+    # No Authorization header is sent: say so here instead of relying on a developer's .env.
+    monkeypatch.setenv("DISABLE_AUTH", "true")
     from app.main import app
     from app.routes.trade_story import clear_story_cache
 

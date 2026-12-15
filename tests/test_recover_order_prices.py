@@ -44,3 +44,18 @@ def test_match_activity_uses_et_date():
     late = dict(ORDER, time_executed=datetime(2026, 3, 2, 1, 30, tzinfo=timezone.utc))  # 3/1 ET
     assert rop.match_activity(late, [act()]) is None
     assert rop.match_activity(late, [act(trade_date=datetime(2026, 3, 1, 5, tzinfo=timezone.utc))]) == "x1"
+
+
+def test_one_activity_never_prices_two_orders():
+    """Two NaN orders on the same day and size both 'uniquely' match the one activity:
+    neither may take its price. An activity already used by an earlier run is spent too."""
+    o1 = {**ORDER, "brokerage_order_id": "o1"}
+    o2 = {**ORDER, "brokerage_order_id": "o2"}
+    o3 = {**ORDER, "brokerage_order_id": "o3", "symbol": "XYZ"}
+    cands = {
+        "o1": [act(id="x1")],
+        "o2": [act(id="x1")],
+        "o3": [act(id="x3", symbol="XYZ", price=7.0)],
+    }
+    assert rop.assign([o1, o2, o3], cands, used=set()) == [("o3", "x3", 7.0)]
+    assert rop.assign([o3], cands, used={"x3"}) == []

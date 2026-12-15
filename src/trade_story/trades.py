@@ -222,7 +222,8 @@ def trade_outcome(
         window = bars[max(fi - RANGE_BARS, 0) : fi + RANGE_BARS + 1]
         lo, hi = min(b.l for b in window), max(b.h for b in window)
         if hi != lo:
-            rp = (px - lo) / (hi - lo)
+            # clamped: an extended-hours or recovered fill can sit outside every daily range
+            rp = min(max((px - lo) / (hi - lo), 0.0), 1.0)
     out["rangePosition"] = rp
     return out
 

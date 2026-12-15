@@ -59,7 +59,7 @@ OWNER_SQL = {'ideas_context': ['SELECT message_id, content, author, timestamp, c
                    "LOWER(author) NOT IN ('qbot') AND content NOT LIKE '!%' AND content NOT LIKE "
                    "'/%' AND LENGTH(COALESCE(content, '')) >= 5 ORDER BY timestamp ASC LIMIT "
                    ':after) ORDER BY timestamp ASC'],
- 'stock_ideas': ['SELECT dpi.id, dpi.message_id, dpi.primary_symbol, dpi.direction, dpi.labels, '
+ 'stock_ideas': ['SELECT dpi.id, dpi.message_id, dpi.primary_symbol, dpi.symbols, dpi.direction, dpi.labels, '
                  'dpi.confidence, dpi.levels, dpi.idea_text, dpi.idea_summary, dpi.parsed_at, '
                  'dm.author, dm."timestamp"::timestamptz AS created_at, dm.channel FROM discord_parsed_ideas dpi LEFT JOIN '
                  'discord_messages dm ON dpi.message_id::text = dm.message_id WHERE '

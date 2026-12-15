@@ -36,7 +36,8 @@ from app.privacy import (
     viewer_of,
 )
 from src.bucket import BucketQuery, bucket_filter_sql, validate_bucket
-from src.db import execute_sql
+from app.price_round import round_price
+from src.db import execute_sql, row_to_dict
 from src.market_data_service import _CRYPTO_SYMBOLS, get_realtime_quotes_batch
 from src.price_service import (
     get_latest_close,
@@ -171,7 +172,7 @@ class PriceLevel(BaseModel):
 class StockIdea(BaseModel):
     """Trading idea from Discord messages (matches api.ts StockIdea)."""
 
-    id: int
+    id: str  # discord_parsed_ideas.id is a uuid
     messageId: str
     primarySymbol: str
     symbols: list[str] = Field(default_factory=list)
@@ -409,10 +410,11 @@ def get_stock_profile(
             pos_qty = float(pd_["quantity"] or 0)
             avg_buy = float(pd_["average_buy_price"] or 0) if pd_.get("average_buy_price") is not None else 0
             if pos_qty > 0:
-                pos_val = round(pos_qty * latest, 2)
+                raw_val = pos_qty * latest
+                pos_val = round(raw_val, 2)
                 cost = pos_qty * avg_buy
-                unr_pnl = round(pos_val - cost, 2)
-                unr_pnl_pct = round((unr_pnl / cost) * 100, 2) if cost else None
+                unr_pnl = round(raw_val - cost, 2)
+                unr_pnl_pct = round(((raw_val - cost) / cost) * 100, 2) if cost else None
             else:
                 pos_qty = None  # No actual position; null out so the UI shows "not held"
 
@@ -526,8 +528,8 @@ def get_stock_profile(
         profile = StockProfileCurrent(
             ticker=symbol,
             lastUpdated=now_str,
-            latestClosePrice=round(latest, 2) if latest else None,
-            previousClosePrice=round(prev, 2) if prev else None,
+            latestClosePrice=round_price(latest) if latest else None,
+            previousClosePrice=round_price(prev) if prev else None,
             dailyChangePct=daily_chg_pct,
             # Return metrics from yfinance
             return1wPct=(yf_returns or {}).get("return1w"),
@@ -550,7 +552,7 @@ def get_stock_profile(
             # Position
             currentPositionQty=pos_qty,
             currentPositionValue=pos_val,
-            avgBuyPrice=round(avg_buy, 2) if avg_buy else None,
+            avgBuyPrice=round_price(avg_buy) if avg_buy else None,
             unrealizedPnl=unr_pnl,
             unrealizedPnlPct=unr_pnl_pct,
             # Orders
@@ -639,6 +641,7 @@ def get_stock_ideas(
                 dpi.id,
                 dpi.message_id,
                 dpi.primary_symbol,
+                dpi.symbols,
                 dpi.direction,
                 dpi.labels,
                 dpi.confidence,
@@ -659,54 +662,64 @@ def get_stock_ideas(
         ideas_data = execute_sql(query, params=params, fetch_results=True)
 
         ideas = []
+        skipped = 0
         for row in ideas_data or []:
-            row_dict = dict(row._mapping) if hasattr(row, "_mapping") else dict(row)
+            try:
+                row_dict = row_to_dict(row)
 
-            # Build levels list (matches api.ts PriceLevel[])
-            levels: list[PriceLevel] = []
-            for lvl in row_dict.get("levels") or []:
-                if isinstance(lvl, dict):
-                    levels.append(
-                        PriceLevel(
-                            kind=lvl.get("kind") or "entry",
-                            value=(
-                                float(v)
-                                if (
-                                    v := lvl.get("value")
-                                    or lvl.get("price")
-                                    or lvl.get("high")
-                                )
-                                else None
-                            ),
-                            qualifier=lvl.get("qualifier") or lvl.get("label"),
+                # Build levels list (matches api.ts PriceLevel[])
+                levels: list[PriceLevel] = []
+                for lvl in row_dict.get("levels") or []:
+                    if isinstance(lvl, dict):
+                        levels.append(
+                            PriceLevel(
+                                kind=lvl.get("kind") or "entry",
+                                value=(
+                                    float(v)
+                                    if (
+                                        v := lvl.get("value")
+                                        or lvl.get("price")
+                                        or lvl.get("high")
+                                    )
+                                    else None
+                                ),
+                                qualifier=lvl.get("qualifier") or lvl.get("label"),
+                            )
                         )
-                    )
 
-            ideas.append(
-                StockIdea(
-                    id=int(row_dict["id"]),
-                    messageId=str(row_dict["message_id"]),
-                    primarySymbol=row_dict["primary_symbol"],
-                    symbols=[row_dict["primary_symbol"]],
-                    direction=row_dict.get("direction") or "neutral",
-                    action=None,
-                    confidence=float(row_dict.get("confidence") or 0.5),
-                    labels=row_dict.get("labels") or [],
-                    levels=levels,
-                    ideaText=row_dict.get("idea_text") or "",
-                    ideaSummary=row_dict.get("idea_summary"),
-                    author=row_dict.get("author") or "",
-                    sourceChannel=row_dict.get("channel") or "",
-                    sourceCreatedAt=(
-                        str(row_dict["created_at"])
-                        if row_dict.get("created_at")
-                        else ""
-                    ),
-                    parsedAt=(
-                        str(row_dict["parsed_at"]) if row_dict.get("parsed_at") else ""
-                    ),
+                # primary_symbol is nullable: the row can match through symbols[] alone.
+                primary = row_dict.get("primary_symbol") or symbol
+                symbols = list(row_dict.get("symbols") or []) or [primary]
+
+                ideas.append(
+                    StockIdea(
+                        id=str(row_dict["id"]),
+                        messageId=str(row_dict["message_id"]),
+                        primarySymbol=primary,
+                        symbols=symbols,
+                        direction=row_dict.get("direction") or "neutral",
+                        action=None,
+                        confidence=float(row_dict.get("confidence") or 0.5),
+                        labels=row_dict.get("labels") or [],
+                        levels=levels,
+                        ideaText=row_dict.get("idea_text") or "",
+                        ideaSummary=row_dict.get("idea_summary"),
+                        author=row_dict.get("author") or "",
+                        sourceChannel=row_dict.get("channel") or "",
+                        sourceCreatedAt=(
+                            str(row_dict["created_at"])
+                            if row_dict.get("created_at")
+                            else ""
+                        ),
+                        parsedAt=(
+                            str(row_dict["parsed_at"]) if row_dict.get("parsed_at") else ""
+                        ),
+                    )
                 )
-            )
+            except Exception:
+                skipped += 1
+        if skipped:
+            logger.warning(f"Skipped {skipped} unparseable idea row(s) for {symbol}", exc_info=True)
 
         # Get total count (may be more than returned due to limit)
         count_join = (
@@ -724,7 +737,7 @@ def get_stock_ideas(
         if direction:
             count_q += " AND dpi.direction = :direction"
         count_rows = execute_sql(count_q, params=params, fetch_results=True)
-        total = int(count_rows[0]["cnt"]) if count_rows else len(ideas)
+        total = int(row_to_dict(count_rows[0])["cnt"]) if count_rows else len(ideas)
 
         return IdeasResponse(
             ticker=symbol,
@@ -732,9 +745,12 @@ def get_stock_ideas(
             total=total,
         )
 
+    except HTTPException:
+        raise
     except Exception as e:
-        logger.error(f"Error fetching ideas for {symbol}: {e}")
-        return IdeasResponse(ticker=symbol, ideas=[], total=0)
+        # A real failure must not look like "no ideas".
+        logger.error(f"Error fetching ideas for {symbol}: {e}", exc_info=True)
+        raise HTTPException(status_code=500, detail="Failed to fetch ideas") from e
 
 
 @router.get("/{ticker}/ideas/{message_id}/context", response_model=StockIdeaContextResponse)
@@ -904,10 +920,10 @@ def get_stock_ohlcv(
                 bars.append(
                     OHLCVBar(
                         date=bar_date[:10],  # Ensure YYYY-MM-DD
-                        open=round(float(row.get("Open", row.get("open", 0))), 2),
-                        high=round(float(row.get("High", row.get("high", 0))), 2),
-                        low=round(float(row.get("Low", row.get("low", 0))), 2),
-                        close=round(float(row.get("Close", row.get("close", 0))), 2),
+                        open=round_price(row.get("Open", row.get("open", 0))),
+                        high=round_price(row.get("High", row.get("high", 0))),
+                        low=round_price(row.get("Low", row.get("low", 0))),
+                        close=round_price(row.get("Close", row.get("close", 0))),
                         volume=int(row.get("Volume", row.get("volume", 0))),
                     )
                 )
@@ -945,7 +961,7 @@ def get_stock_ohlcv(
                     date=str(row_dict["date"]),
                     action=(row_dict["side"] or "BUY").upper(),
                     price=(
-                        round(float(row_dict["price"]), 2) if row_dict["price"] else 0
+                        round_price(row_dict["price"]) if row_dict["price"] else 0
                     ),
                     quantity=(
                         round(float(row_dict["quantity"]), 4)
@@ -1011,7 +1027,7 @@ def get_stock_activities(
         count_rows = execute_sql(
             count_q, params={"ticker": clean, **bucket_params, **guest_params}, fetch_results=True
         )
-        total = int(count_rows[0]["cnt"]) if count_rows else 0
+        total = int(row_to_dict(count_rows[0])["cnt"]) if count_rows else 0
 
         query = f"""
             SELECT a.id, a.activity_type, a.trade_date, a.price, a.units, a.amount, a.fee, a.description

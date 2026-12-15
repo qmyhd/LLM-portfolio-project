@@ -51,6 +51,40 @@ def match_activity(order: Mapping, candidates: list[Mapping]) -> str | None:
     return str(hits[0]["id"]) if len(hits) == 1 else None
 
 
+def assign(
+    orders: list[Mapping], candidates: dict[str, list[Mapping]], used: set[str]
+) -> list[tuple[str, str, float]]:
+    """(order id, activity id, price) for each order whose unique match is its own.
+
+    `match_activity` looks at one order at a time, so two unpriced orders of the same
+    account, symbol, side, day and size both "uniquely" match the same activity. Such an
+    activity prices neither (there is no telling which order it was). Nor does one already
+    recorded in order_price_recovery (`used`).
+    """
+    picks: list[tuple[str, str, float]] = []
+    for o in orders:
+        cands = candidates.get(str(o["brokerage_order_id"]), [])
+        aid = match_activity(o, cands)
+        if aid is not None:
+            price = next(float(c["price"]) for c in cands if str(c["id"]) == aid)
+            picks.append((str(o["brokerage_order_id"]), aid, price))
+    claims: dict[str, int] = {}
+    for _, aid, _ in picks:
+        claims[aid] = claims.get(aid, 0) + 1
+    return [p for p in picks if claims[p[1]] == 1 and p[1] not in used]
+
+
+def load_used_activities() -> set[str]:
+    """Activity ids already recorded in order_price_recovery (empty before migration 082)."""
+    ok = execute_sql(
+        "SELECT to_regclass('public.order_price_recovery') IS NOT NULL AS ok", fetch_results=True
+    )
+    if not ok or not ok[0]._mapping["ok"]:
+        return set()
+    rows = execute_sql("SELECT activity_id FROM order_price_recovery", fetch_results=True)
+    return {str(r._mapping["activity_id"]) for r in rows or []}
+
+
 def load_unpriced() -> list[dict]:
     try:
         rows = execute_sql(
@@ -90,19 +124,15 @@ def main() -> int:
         ap.error("--apply and --dry-run are mutually exclusive")
 
     orders = load_unpriced()
-    matched = 0
-    for o in orders:
-        cands = load_candidates(o)
-        aid = match_activity(o, cands)
-        if aid is None:
-            continue
-        price = next(float(c["price"]) for c in cands if str(c["id"]) == aid)
-        matched += 1
-        if args.apply:
+    candidates = {str(o["brokerage_order_id"]): load_candidates(o) for o in orders}
+    picks = assign(orders, candidates, load_used_activities())
+    matched = len(picks)
+    if args.apply:
+        for order_id, aid, price in picks:
             execute_sql(
                 "INSERT INTO order_price_recovery (brokerage_order_id, price, activity_id) "
                 "VALUES (:o, :p, :a) ON CONFLICT (brokerage_order_id) DO NOTHING",
-                params={"o": o["brokerage_order_id"], "p": price, "a": aid},
+                params={"o": order_id, "p": price, "a": aid},
                 fetch_results=False,
             )
     print(f"{'APPLY' if args.apply else 'DRY RUN'}: {len(orders)} unpriced orders, {matched} recoverable")

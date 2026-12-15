@@ -19,6 +19,7 @@ from fastapi import APIRouter, HTTPException, Query, Request
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel
 
+from app.price_round import round_price
 from app.portfolio_total import equity_by_symbol, fetch_price_inputs, pick_price, positions_where
 from app.privacy import redact, viewer_of
 from src.bucket import BucketQuery, bucket_filter_sql, validate_bucket
@@ -33,6 +34,7 @@ from src.market_data_service import (
 from src.portfolio_returns import compute_return_series, period_window
 from src.price_service import get_latest_closes_batch, get_ohlcv, get_previous_closes_batch
 from src.snaptrade_collector import SnapTradeCollector
+from src.trade_story.prices import adjust_series, load_splits_by_symbol
 
 logger = logging.getLogger(__name__)
 router = APIRouter()
@@ -82,6 +84,18 @@ def _round_finite(x: Any, places: int) -> float | None:
     except (TypeError, ValueError):
         return None
     return round(f, places) if math.isfinite(f) else None
+
+
+def rp(x: Any, places: int = 2) -> float:
+    """Per-share price for the wire: 2 decimals from $1 up, 4 significant digits below it
+    (a sub-cent price never becomes 0). None, NaN and infinity become 0.0."""
+    v = round_price(x, places)
+    return 0.0 if v is None else v
+
+
+def rpn(x: Any, places: int = 2) -> float | None:
+    """Like `rp`, but None for None, NaN and infinity."""
+    return round_price(x, places)
 
 
 def r2(x: Any) -> float:
@@ -329,6 +343,9 @@ def get_portfolio(
         # Recon tracking
         recon_positions: list[ReconPositionMeta] = []
         source_counts: dict[str, int] = defaultdict(int)
+        # Unrounded cost basis per (symbol, assetType): averageBuyPrice is rounded to cents,
+        # which zeroes a sub-cent cost (SHIB, PEPE) and drifts the totals.
+        raw_cost: dict[tuple[str, str | None], float] = defaultdict(float)
 
         if not viewer.sees_money:
             position_rows = _canonical_row_order(position_rows)
@@ -409,8 +426,8 @@ def get_portfolio(
                     symbol=symbol,
                     accountId=str(row_dict.get("account_id") or ""),
                     quantity=quantity,
-                    averageBuyPrice=r2(avg_cost),
-                    currentPrice=r2(current_price),
+                    averageBuyPrice=rp(avg_cost),
+                    currentPrice=rp(current_price),
                     equity=r2(market_value),
                     openPnl=r2(total_gain_loss),
                     openPnlPercent=r2(total_gain_loss_pct),
@@ -426,6 +443,7 @@ def get_portfolio(
 
             total_value += market_value
             total_cost += cost_basis
+            raw_cost[(symbol, row_dict.get("asset_type", "equity"))] += cost_basis
             total_day_change += day_change or 0.0
 
             if recon:
@@ -433,12 +451,12 @@ def get_portfolio(
                     ReconPositionMeta(
                         symbol=symbol,
                         priceSource=price_source,
-                        priceUsed=r4(current_price),
-                        databentoPrice=r4n(databento_price),
-                        snaptradePrice=r4(snaptrade_price) if snaptrade_price > 0 else None,
-                        yfinancePrice=r4n(yf_price),
+                        priceUsed=rp(current_price, 4),
+                        databentoPrice=rpn(databento_price, 4),
+                        snaptradePrice=rp(snaptrade_price, 4) if snaptrade_price > 0 else None,
+                        yfinancePrice=rpn(yf_price, 4),
                         prevCloseSource=prev_close_source,
-                        prevCloseValue=r4n(prev_close),
+                        prevCloseValue=rpn(prev_close, 4),
                     )
                 )
 
@@ -458,7 +476,7 @@ def get_portfolio(
                 total_eq = sum(p.equity for p in group)
                 total_pnl = sum(p.openPnl for p in group)
                 total_dc = sum(p.dayChange or 0 for p in group)
-                total_cost_basis = sum(p.quantity * p.averageBuyPrice for p in group)
+                total_cost_basis = raw_cost[(_sym, _at)]
                 w_avg_cost = (total_cost_basis / total_qty) if total_qty > 0 else 0
                 pnl_pct = (total_pnl / total_cost_basis * 100) if total_cost_basis > 0 else 0
                 first = group[0]
@@ -468,7 +486,7 @@ def get_portfolio(
                         symbol=first.symbol,
                         accountId=",".join(p.accountId for p in group if p.accountId),
                         quantity=total_qty,
-                        averageBuyPrice=r2(w_avg_cost),
+                        averageBuyPrice=rp(w_avg_cost),
                         currentPrice=first.currentPrice,
                         equity=r2(total_eq),
                         openPnl=r2(total_pnl),
@@ -496,7 +514,7 @@ def get_portfolio(
 
         # Recompute totals from merged positions
         total_value = sum(p.equity for p in positions)
-        total_cost = sum(p.quantity * p.averageBuyPrice for p in positions)
+        total_cost = sum(raw_cost[(p.symbol, p.assetType)] for p in positions)
         total_day_change = sum(p.dayChange or 0 for p in positions)
 
         # total_value here is equity-only (sum of positions market values)
@@ -513,7 +531,7 @@ def get_portfolio(
             if at.lower() in ("crypto", "cryptocurrency"):
                 crypto_value += pos.equity
                 crypto_pnl += pos.openPnl
-                crypto_cost += pos.quantity * pos.averageBuyPrice
+                crypto_cost += raw_cost[(pos.symbol, pos.assetType)]
 
         # Compute portfolio diversity for each position
         if total_equity > 0:
@@ -867,16 +885,16 @@ def get_movers(
 
             items.append({
                 "symbol": symbol,
-                "currentPrice": r2(current_price),
-                "previousClose": r2n(prev_closes_map.get(symbol) or (yf_quote.get("previousClose") if yf_quote else None)),
+                "currentPrice": rp(current_price),
+                "previousClose": rpn(prev_closes_map.get(symbol) or (yf_quote.get("previousClose") if yf_quote else None)),
                 "dayChange": r2n(day_change),
                 "dayChangePct": r2n(day_change_pct),
                 "quantity": qty,
                 "equity": r2(equity),
                 "openPnlPct": r2(open_pnl_pct),
                 # raw parts for merging a ticker held in several accounts (non-owners)
-                "_pnl": r2(equity - qty * avg_cost),
-                "_cost": qty * r2(avg_cost),
+                "_pnl": equity - qty * avg_cost,  # unrounded, like _cost
+                "_cost": qty * avg_cost,  # unrounded, as GET /portfolio merges it
             })
 
         # Weight of each ticker in ALL current positions, merged across accounts: the same
@@ -1058,11 +1076,23 @@ def get_sparklines(
         grouped: dict[str, list[tuple[str, float]]] = defaultdict(list)
         for row in rows or []:
             rd: dict[str, Any] = dict(row._mapping) if hasattr(row, "_mapping") else dict(row)
+            if rd.get("close") is None:
+                continue
             grouped[rd["symbol"]].append((str(rd["date"]), float(rd["close"])))
+
+        # Raw closes -> today's share basis, so a split in the window is not a cliff.
+        try:
+            splits = load_splits_by_symbol([s for s in equity_symbols if grouped.get(s)])
+        except Exception:
+            logger.warning("Could not load stock splits; sparklines use raw closes", exc_info=True)
+            splits = {}
 
         sparklines = []
         for sym in equity_symbols:
             entries = grouped.get(sym, [])
+            if splits.get(sym):
+                adjusted = adjust_series(dict(entries), splits[sym])
+                entries = [(d, adjusted[d]) for d, _ in entries]
             sparklines.append(
                 SparklineData(
                     symbol=sym,
@@ -1148,15 +1178,22 @@ def get_return_series(
     ) or []
 
     quantities: dict[str, float] = {}
-    price_series: dict[str, dict[str, float]] = {}
     for r in rows:
         rd = dict(r._mapping) if hasattr(r, "_mapping") else dict(r)  # type: ignore[arg-type]
         sym = str(rd["symbol"]).upper().strip()
         qty = float(rd["quantity"] or 0)
-        if qty <= 0:
-            continue
-        quantities[sym] = qty
+        if qty > 0:
+            quantities[sym] = qty
 
+    # ohlcv_daily stores raw closes; today's quantities need today's share basis.
+    try:
+        splits = load_splits_by_symbol([s for s in quantities if s not in _CRYPTO_SYMBOLS])
+    except Exception:
+        logger.warning("Could not load stock splits; return series uses raw closes", exc_info=True)
+        splits = {}
+
+    price_series: dict[str, dict[str, float]] = {}
+    for sym in quantities:
         if sym in _CRYPTO_SYMBOLS:
             series = get_crypto_price_series(sym, start, today)
         else:
@@ -1165,6 +1202,7 @@ def get_return_series(
             if not df.empty:
                 for idx, row in df.iterrows():
                     series[idx.date().isoformat()] = float(row["Close"])
+            series = adjust_series(series, splits.get(sym, []))
         if series:
             price_series[sym] = series
 

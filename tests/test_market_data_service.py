@@ -22,6 +22,7 @@ def _clear_caches():
         _quote_cache,
         _quote_lock,
         _returns_cache,
+        _returns_fail_cache,
         _returns_lock,
         _search_cache,
         _search_lock,
@@ -32,6 +33,7 @@ def _clear_caches():
         _quote_cache.clear()
     with _returns_lock:
         _returns_cache.clear()
+        _returns_fail_cache.clear()
     with _search_lock:
         _search_cache.clear()
 
@@ -190,6 +192,38 @@ class TestGetReturnMetrics:
 
             result = get_return_metrics("AAPL")
         assert result is None
+
+    def test_a_failed_fetch_is_cached_for_minutes_not_an_hour(self):
+        """A yfinance outage must not blank a ticker's returns for an hour after it ends."""
+        import src.market_data_service as m
+
+        with patch("src.market_data_service._fetch_return_metrics", side_effect=Exception("down")) as f:
+            assert m.get_return_metrics("AAPL") is None
+            assert m.get_return_metrics("AAPL") is None
+        assert f.call_count == 1  # remembered briefly, so a page load does not retry per call
+        assert m._returns_fail_cache.ttl == 300
+        assert "AAPL" in m._returns_fail_cache and "AAPL" not in m._returns_cache
+
+        # a genuine "no history" answer keeps the hour
+        with patch("src.market_data_service._fetch_return_metrics", return_value=None):
+            assert m.get_return_metrics("ZZZZ") is None
+        assert "ZZZZ" in m._returns_cache
+
+    def test_a_miss_is_remembered_so_portfolio_loads_do_not_refetch(self):
+        """GET /portfolio asks for every holding's metrics in turn. A ticker yfinance has no
+        history for (or a fetch that fails after its retries) used to be asked again on every
+        page load, a network call (and up to 3 s of retry sleeps) per such ticker per load."""
+        from src.market_data_service import get_return_metrics
+
+        with patch("src.market_data_service._fetch_return_metrics", return_value=None) as none_fetch:
+            assert get_return_metrics("DELISTED") is None
+            assert get_return_metrics("DELISTED") is None
+        assert none_fetch.call_count == 1
+
+        with patch("src.market_data_service._fetch_return_metrics", side_effect=Exception("err")) as bad:
+            assert get_return_metrics("FLAKY") is None
+            assert get_return_metrics("FLAKY") is None
+        assert bad.call_count == 1
 
 
 # ---------------------------------------------------------------------------

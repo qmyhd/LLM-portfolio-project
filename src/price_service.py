@@ -192,18 +192,81 @@ def get_latest_closes_batch(symbols: list[str]) -> dict[str, float]:
         return {}
 
 
+_PRIOR_SESSION_SQL = """
+SELECT s.symbol, b.date, b.close
+FROM unnest(CAST(:symbols AS text[])) AS s(symbol)
+CROSS JOIN LATERAL (
+    SELECT o.date, o.close
+    FROM ohlcv_daily o
+    WHERE o.symbol = s.symbol
+    ORDER BY o.date DESC
+    LIMIT 2
+) b
+"""
+
+
+def _prior_session_closes(symbols: list[str]) -> dict[str, float]:
+    """Close of the session before each symbol's latest bar.
+
+    `ohlcv_daily` holds finished sessions only (the nightly run loads the previous day), so
+    the latest bar is always dated before today, and "the last close before today" is the
+    latest close itself: a day change against it is always 0. The day change that matches
+    the latest close is latest vs the bar before it. Reads the two newest bars per symbol
+    through the (symbol, date DESC) index. A symbol with one bar, or a NULL close on the
+    earlier bar, is left out.
+    """
+    from src.trade_story.prices import MAX_REF_GAP_DAYS
+
+    rows = execute_sql(_PRIOR_SESSION_SQL, params={"symbols": symbols}, fetch_results=True)
+    bars: dict[str, list[tuple]] = {}
+    for row in rows or []:
+        m = row._mapping if hasattr(row, "_mapping") else row
+        bars.setdefault(m["symbol"], []).append((m["date"], m["close"]))
+    found: dict[str, tuple] = {}
+    for symbol, pair in bars.items():
+        if len(pair) < 2:
+            continue
+        pair.sort(key=lambda t: t[0], reverse=True)
+        (latest_date, _), (prev_date, close) = pair[0], pair[1]
+        # Two bars further apart than a long weekend are not "yesterday and today": the
+        # change would be a multi-week move shown as a day change (same limit as trade stories).
+        if close is not None and (latest_date - prev_date).days <= MAX_REF_GAP_DAYS:
+            found[symbol] = (prev_date, latest_date, float(close))
+    if not found:
+        return {}
+
+    # A split between the two bars puts them on different share bases (a 10-for-1 reads
+    # as -90%): bring the previous close onto the latest bar's basis.
+    from src.trade_story.prices import load_splits_by_symbol
+
+    try:
+        splits = load_splits_by_symbol(list(found))
+    except Exception as e:
+        logger.warning(f"Could not load stock splits for previous closes: {e}")
+        splits = {}
+    result: dict[str, float] = {}
+    for symbol, (prev_date, latest_date, close) in found.items():
+        for s in splits.get(symbol, []):
+            if prev_date < s.ex_date <= latest_date:
+                close /= s.ratio
+        result[symbol] = close
+    return result
+
+
 def get_previous_closes_batch(
     symbols: list[str], before_date: Optional[date] = None
 ) -> dict[str, float]:
     """
     Get the previous closing prices for multiple symbols in a single query.
 
-    Returns the most recent close BEFORE the given date for each symbol.
+    With `before_date`, returns the most recent close BEFORE that date for each symbol.
+    Without it, returns the close of the session before each symbol's latest bar, the
+    previous close that goes with `get_latest_closes_batch` (see `_prior_session_closes`).
     Useful for calculating daily change across a portfolio.
 
     Args:
         symbols: List of stock ticker symbols
-        before_date: Get close before this date (defaults to today)
+        before_date: Get close before this date (default: the session before the latest bar)
 
     Returns:
         Dictionary mapping symbol to previous closing price.
@@ -222,10 +285,9 @@ def get_previous_closes_batch(
     if not symbols:
         return {}
 
-    if before_date is None:
-        before_date = date.today()
-
     try:
+        if before_date is None:
+            return _prior_session_closes(symbols)
         rows = execute_sql(
             """
             WITH prev_dates AS (
@@ -324,7 +386,8 @@ def get_previous_close(
 
     Args:
         symbol: Stock ticker symbol (e.g., "AAPL", "MSFT")
-        before_date: Get close before this date (defaults to today)
+        before_date: Get close before this date (default: the session before the latest
+            bar, the previous close that goes with `get_latest_close`)
 
     Returns:
         Previous closing price as float, or None if not found.
@@ -340,7 +403,11 @@ def get_previous_close(
         return None
 
     if before_date is None:
-        before_date = date.today()
+        try:
+            return _prior_session_closes([symbol]).get(symbol)
+        except Exception as e:
+            logger.error(f"Error fetching previous close for {symbol}: {e}")
+            return None
 
     try:
         rows = execute_sql(
