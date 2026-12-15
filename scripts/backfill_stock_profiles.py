@@ -111,7 +111,7 @@ def get_order_metrics(ticker: str) -> dict[str, Any]:
         COUNT(*) AS total_orders,
         COUNT(*) FILTER (WHERE action = 'BUY') AS buy_orders,
         COUNT(*) FILTER (WHERE action = 'SELL') AS sell_orders,
-        AVG(total_quantity) AS avg_order_size,
+        AVG(COALESCE(filled_quantity, total_quantity)) AS avg_order_size,
         MIN(DATE(time_executed)) AS first_trade,
         MAX(DATE(time_executed)) AS last_trade
     FROM orders

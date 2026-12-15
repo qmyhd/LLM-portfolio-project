@@ -53,6 +53,7 @@ def analyze_position_history(
         shares = float(trade["total_quantity"])
         price = float(trade["execution_price"])
         trade_value = shares * price
+        realized_pnl = 0.0  # a sell with no position in the window books no P/L
 
         if action == "buy":
             running_shares += shares
