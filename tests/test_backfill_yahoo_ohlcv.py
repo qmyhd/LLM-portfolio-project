@@ -113,14 +113,15 @@ def test_fetch_drops_in_progress_session():
 
 
 # --- crypto exclusion (final review F3) ----------------------------------------------
-def test_traded_symbols_excludes_crypto():
+def test_traded_symbols_are_the_orders_plus_spy():
     rows = [MagicMock(_mapping={"symbol": s}) for s in ("RKLB", "SOL", "BTC", "LINK", "GDXD")]
     with patch.object(bk, "execute_sql", return_value=rows):
-        assert bk.traded_symbols() == ["GDXD", "RKLB", "SPY"]
+        assert bk.traded_symbols() == ["BTC", "GDXD", "LINK", "RKLB", "SOL", "SPY"]  # main() leaves the coins out
 
 
 def test_symbols_flag_refuses_crypto(monkeypatch, capsys):
     monkeypatch.setattr(sys, "argv", ["x", "--symbols", "SOL,RKLB"])
+    monkeypatch.setattr(bk, "position_symbols", lambda: (set(), set()))
     monkeypatch.setattr(bk._script_env, "bootstrap", lambda: None)
     seen = []
     monkeypatch.setattr(bk, "process", lambda sym, *a: seen.append(sym) or {"symbol": sym})
@@ -481,10 +482,10 @@ def test_nightly_with_named_symbols_touches_only_those(cli):
     assert seen == [("recent", "AAA")]
 
 
-def test_full_history_mode_is_unchanged(cli, capsys):
+def test_full_history_mode_fetches_traded_stocks_only(cli, capsys):
     run, seen = cli
     assert run("--all-traded", "--apply") == 0
-    assert seen == [("full", "AAA"), ("full", "LTC"), ("full", "MOVE"), ("full", "SPY")]
+    assert seen == [("full", "AAA"), ("full", "MOVE"), ("full", "SPY")]  # LTC is a coin by type
     assert "SPLIT CHECK" not in capsys.readouterr().out
 
 
@@ -558,9 +559,60 @@ def test_some_symbol_selection_is_still_required(cli):
     assert e.value.code == 2
 
 
-def test_stored_symbols_excludes_crypto():
-    with patch.object(bk, "execute_sql", return_value=[_row(symbol="OLD"), _row(symbol="SOL")]):
-        assert bk.stored_symbols() == ["OLD"]
+@pytest.mark.parametrize("mode", [(), ("--only-missing-since", "5"), ("--recent-days", "10"), ("--splits-only",)])
+@pytest.mark.parametrize("pick", [("--all-traded",), ("--symbols", "AAA,BTC,LTCX,MOVE,SPY")])
+def test_every_mode_leaves_coins_out_by_name_and_type_and_says_which(cli, monkeypatch, capsys, mode, pick):
+    """BTC is on the name list; LTCX is a coin only by its position's asset type."""
+    run, seen = cli
+    monkeypatch.setattr(bk, "traded_symbols", lambda: ["AAA", "BTC", "LTCX", "MOVE", "SPY"])
+    monkeypatch.setattr(bk, "position_symbols", lambda: (set(), {"BTC", "LTCX", "HELDCOIN"}))
+    monkeypatch.setattr(bk, "moved_symbols", lambda start: {"LTCX"})
+    assert run(*pick, *mode, "--apply") == 0
+    assert {s[1] for s in seen} == {"AAA", "MOVE", "SPY"}
+    assert "left out as crypto: BTC, LTCX" in capsys.readouterr().out.splitlines()
+
+
+def test_no_coins_no_line(cli, monkeypatch, capsys):
+    run, _ = cli
+    assert run("--symbols", "AAA", "--apply") == 0
+    assert "left out as crypto" not in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("mode", [(), ("--recent-days", "10"), ("--splits-only",)])
+def test_hype_ltc_and_uni_write_nothing_with_ltc_and_uni_sold(env, monkeypatch, capsys, mode):
+    """The owner's orders hold three coins; only HYPE still has a position, so only the name list
+    knows LTC (also LTC Properties) and UNI."""
+    conn, fb, sql = env
+
+    def fake(query, *a, **k):
+        if "FROM orders" in query:
+            return [_row(symbol=s) for s in ("HYPE", "LTC", "RKLB", "UNI")]
+        if "FROM positions" in query:
+            return [_row(symbol="HYPE", asset_type="Cryptocurrency", quantity=4), _row(symbol="RKLB", asset_type="Common Stock", quantity=1)]
+        if "DISTINCT symbol FROM ohlcv_daily" in query:
+            return [_row(symbol=s) for s in ("HYPE", "LTC", "RKLB", "UNI")]
+        return [_row(ok=True)] if "to_regclass" in query else []
+
+    sql.side_effect = fake
+    history = MagicMock(return_value=YahooHistory([], []))
+    monkeypatch.setattr(bk, "fetch_history", history)
+    monkeypatch.setattr(bk, "stored_splits", lambda s: set())
+    monkeypatch.setattr(bk._script_env, "bootstrap", lambda: None)
+    pick = () if mode == ("--splits-only",) else ("--all-traded",)
+    monkeypatch.setattr(sys, "argv", ["x", *pick, *mode, "--apply"])
+    assert bk.main() == 0
+    coins = {"HYPE", "LTC", "UNI"}
+    asked = {c.args[0] for c in (*fb.call_args_list, *history.call_args_list, *bk.fetch_splits.call_args_list)}
+    written = {row["symbol"] for c in conn.execute.call_args_list
+               for row in (c.args[1] if isinstance(c.args[1], list) else [c.args[1]])}
+    assert "RKLB" in asked and not asked & coins
+    assert "RKLB" in written and not written & coins
+    assert "left out as crypto: HYPE, LTC, UNI" in capsys.readouterr().out
+
+
+def test_stored_symbols():
+    with patch.object(bk, "execute_sql", return_value=[_row(symbol="OLD"), _row(symbol="AAA")]):
+        assert bk.stored_symbols() == ["AAA", "OLD"]
 
 
 def test_stored_closes_skips_unusable_prices():

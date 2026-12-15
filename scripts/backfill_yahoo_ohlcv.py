@@ -5,7 +5,9 @@ Databento stays canonical: rows insert with ON CONFLICT (symbol, date) DO
 NOTHING, so Yahoo only fills dates with no row. Splits are upserted into
 stock_splits for every symbol touched.
 
-Crypto symbols are never touched: Yahoo maps SOL, BTC, LINK... to unrelated equities.
+Crypto is left out in every mode, by name and by the asset type of its position, and the run
+prints which: Yahoo maps SOL, BTC, LTC... to unrelated equities. A coin that is on neither
+list (sold, and not in _CRYPTO_SYMBOLS) is not recognised; add it there.
 
 Usage:
     python scripts/backfill_yahoo_ohlcv.py --symbols RKLB,SPY            # dry run
@@ -30,7 +32,6 @@ In --recent-days and --splits-only:
   - a split is written only when the bars we store bear it out (see split_support); the others
     are printed as "unconfirmed";
   - each symbol Yahoo answered for gets a split_checks row, which is what unlocks vitals;
-  - crypto positions are left out by asset type as well as by name;
   - a symbol that fails is skipped. The last line counts the outcomes, and the run exits 1 when
     failures plus symbols Yahoo has no data for pass 10%.
 """
@@ -81,7 +82,7 @@ def traded_symbols() -> list[str]:
         "AND symbol IS NOT NULL",
         fetch_results=True,
     )
-    syms = {r._mapping["symbol"] for r in rows or []} - _CRYPTO_SYMBOLS
+    syms = {r._mapping["symbol"] for r in rows or []}
     syms.add("SPY")
     return sorted(syms)
 
@@ -104,9 +105,9 @@ def position_symbols() -> tuple[set[str], set[str]]:
 
 
 def stored_symbols() -> list[str]:
-    """Every symbol with a bar in ohlcv_daily, minus crypto."""
+    """Every symbol with a bar in ohlcv_daily."""
     rows = execute_sql("SELECT DISTINCT symbol FROM ohlcv_daily", fetch_results=True)
-    return sorted({r._mapping["symbol"] for r in rows or []} - _CRYPTO_SYMBOLS)
+    return sorted({r._mapping["symbol"] for r in rows or []})
 
 
 def moved_symbols(start: date) -> set[str]:
@@ -456,13 +457,7 @@ def main() -> int:
         if args.all_traded
         else stored_symbols()
     )
-    crypto = [s for s in symbols if s in _CRYPTO_SYMBOLS]
-    if crypto:
-        log.warning("skipping crypto symbols (Yahoo maps them to other assets): %s", ", ".join(crypto))
-        symbols = [s for s in symbols if s not in _CRYPTO_SYMBOLS]
     checks_splits = args.splits_only or args.recent_days is not None
-    held: set[str] = set()
-    coins: set[str] = set()
     if args.splits_only:
         if stored_splits("SPY") is None:
             print("stock_splits does not exist: apply migration 082 first. Nothing written.")
@@ -470,9 +465,12 @@ def main() -> int:
         if not checks_table_exists():
             print("split_checks does not exist: apply migration 083 first. Nothing written.")
             return 1
-    if checks_splits:
-        held, coins = position_symbols()
-        symbols = [s for s in symbols if s not in coins]
+    held, coins = position_symbols()
+    coins |= _CRYPTO_SYMBOLS
+    left_out = sorted(coins.intersection(symbols))
+    if left_out:
+        print(f"left out as crypto: {', '.join(left_out)}")
+    symbols = [s for s in symbols if s not in coins]
     calendar = None
     splits_for = set(symbols) if args.splits_only else set()  # splits, no bars
     if args.recent_days is not None:
