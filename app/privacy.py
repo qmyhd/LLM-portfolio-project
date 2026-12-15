@@ -164,11 +164,17 @@ PUBLIC: dict[str, frozenset[str]] = {
     "FeedLevel": _fs("value", "low", "high"),
     "FeedResponse": _fs("parsedCount", "rawCount", "nextCursor"),
     "MessageItem": _fs("id"),
-    "MessagesResponse": _fs("total"),
+    "MessagesResponse": _fs("total", "nextCursor"),
     "PipelineStatus": _fs(
         "pending", "ok", "error", "skipped", "noise", "parsedIdeas", "backlogDays"
     ),
-    "SentimentSummary": _fs("totalMentions", "bullishPct", "bearishPct", "neutralPct"),
+    "SentimentSummary": _fs(
+        "totalMentions", "bullishPct", "bearishPct", "neutralPct", "mixedPct", "messageCount",
+        "bullishCount", "bearishCount", "neutralCount", "mixedCount", "score", "evidenceWeight",
+        "halfLifeDays", "change7d", "change30d",
+    ),
+    "SentimentSide": _fs("score", "evidenceWeight", "ideaCount"),
+    "SentimentMover": _fs("points", "ideaCount"),
     "ChartOrder": _fs("price"),
     "OHLCVBar": _fs("open", "high", "low", "close", "volume"),
     "PriceLevel": _fs("value"),
@@ -203,6 +209,7 @@ PUBLIC: dict[str, frozenset[str]] = {
         "bullishMentionPct",
         "bearishMentionPct",
         "neutralMentionPct",
+        "mixedMentionPct",
         "labelTradeExecutionCount",
         "labelTradePlanCount",
         "labelTechnicalAnalysisCount",

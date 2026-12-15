@@ -173,7 +173,7 @@ OWNER_OHLCV_BEFORE = {
     "ticker": "NVDA",
 }
 
-NEW_KEYS = {"held", "positionWeightPct"}
+NEW_KEYS = {"held", "positionWeightPct", "mixedMentionPct"}
 
 
 def test_owner_profile_unchanged_except_new_fields(get_as):

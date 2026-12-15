@@ -38,6 +38,7 @@ from app.privacy import (
 from src.bucket import BucketQuery, bucket_filter_sql, validate_bucket
 from app.price_round import round_price
 from src.db import execute_sql, row_to_dict
+from src.sql_clauses import sentiment_source_clause
 from src.market_data_service import _CRYPTO_SYMBOLS, get_realtime_quotes_batch
 from src.price_service import (
     get_latest_close,
@@ -141,6 +142,7 @@ class StockProfileCurrent(BaseModel):
     bullishMentionPct: float | None = None
     bearishMentionPct: float | None = None
     neutralMentionPct: float | None = None
+    mixedMentionPct: float | None = None  # new in addition to the three above; all four sum to 100
     firstMentionedAt: str | None = None
     lastMentionedAt: str | None = None
 
@@ -446,7 +448,11 @@ def get_stock_profile(
         )
 
         # ---- 5. Sentiment / mention metrics --------------------------------
-        # Non-owners: human-written messages only, so these agree with /sentiment/summary.
+        # Same ideas as /sentiment/summary: no bots, slash commands, parser noise or
+        # market-sims, and only ideas whose message has a post time, for every viewer.
+        # Buckets are bullish / bearish / mixed / neutral (any other direction reads as
+        # neutral) and sum to 100. Non-owners also get human-written messages only. The
+        # all-time counts here are not windowed; the summary's are (30d by default).
         sent_guest = (
             "" if viewer.sees_money else f"\n              AND {guest_human_message_clause('dm')}"
         )
@@ -458,7 +464,10 @@ def get_stock_profile(
                 COUNT(*) FILTER (WHERE dm."timestamp"::timestamptz >= NOW() - INTERVAL '7 days')  AS m7d,
                 COUNT(*) FILTER (WHERE dpi.direction = 'bullish')         AS bull,
                 COUNT(*) FILTER (WHERE dpi.direction = 'bearish')         AS bear,
-                COUNT(*) FILTER (WHERE dpi.direction = 'neutral')         AS neut,
+                COUNT(*) FILTER (WHERE dpi.direction = 'mixed')           AS mixed,
+                COUNT(*) FILTER (
+                    WHERE COALESCE(dpi.direction, 'neutral') NOT IN ('bullish', 'bearish', 'mixed')
+                )                                                         AS neut,
                 AVG(dm.sentiment_score)                                   AS sent_all,
                 AVG(dm.sentiment_score) FILTER (WHERE dm."timestamp"::timestamptz >= NOW() - INTERVAL '30 days') AS sent_30d,
                 AVG(dm.sentiment_score) FILTER (WHERE dm."timestamp"::timestamptz >= NOW() - INTERVAL '7 days')  AS sent_7d,
@@ -466,7 +475,9 @@ def get_stock_profile(
                 MAX(dm."timestamp"::timestamptz) AS last_at
             FROM discord_parsed_ideas dpi
             LEFT JOIN discord_messages dm ON dpi.message_id::text = dm.message_id
-            WHERE UPPER(dpi.primary_symbol) = :s{sent_guest}
+            WHERE UPPER(dpi.primary_symbol) = :s
+              AND {sentiment_source_clause("dm", "dpi")}
+              AND dm."timestamp"::timestamptz IS NOT NULL{sent_guest}
             """,
             params={"s": symbol},
             fetch_results=True,
@@ -582,6 +593,7 @@ def get_stock_profile(
             bullishMentionPct=_pct(int(sd.get("bull") or 0)),
             bearishMentionPct=_pct(int(sd.get("bear") or 0)),
             neutralMentionPct=_pct(int(sd.get("neut") or 0)),
+            mixedMentionPct=_pct(int(sd.get("mixed") or 0)),
             firstMentionedAt=str(sd["first_at"]) if sd.get("first_at") else None,
             lastMentionedAt=str(sd["last_at"]) if sd.get("last_at") else None,
             # Labels

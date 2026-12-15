@@ -1,6 +1,7 @@
 """Bot-written Discord messages are owner-only: guests and family never see them, or numbers from them."""
 
 from contextlib import ExitStack
+from datetime import UTC, datetime, timedelta
 from unittest.mock import patch
 
 import pytest
@@ -75,6 +76,7 @@ def _parsed(i, text, bot):
         created_at="2026-11-10", review_status="unreviewed", symbols=["NVDA"], is_noise=False,
         action=None, message_content=text, message_author="QBOT" if bot else "me",
         message_channel="trading", message_created_at="2026-11-10", is_bot=bot,
+        posted_at=datetime.now(UTC) - timedelta(days=1),  # the sentiment summary reads post time
     )
 
 

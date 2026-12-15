@@ -1,9 +1,11 @@
 """Sentiment agent — 3-source sentiment aggregation.
 
 Entirely deterministic (no LLM calls). Aggregates sentiment from
-Discord ideas, Discord message sentiment, and company news.
+Discord ideas and company news; a Discord-ideas proxy is reported at weight 0.
 
-Data sources: discord_parsed_ideas, Discord messages (vaderSentiment), OpenBB news
+Data sources: discord_parsed_ideas (joined to discord_messages for post time), OpenBB news.
+Discord ideas follow the gauge's rules (``sentiment_score``): a message counts once,
+recent notes weigh more, undated ideas are dropped.
 """
 
 from __future__ import annotations
@@ -13,15 +15,18 @@ from datetime import datetime, timezone
 
 from src.analysis.credibility import CredibilityResolver
 from src.analysis.models import AnalysisInput, AnalystSignal, IdeaData, NewsItem
+from src.analysis.sentiment_score import PRIOR_WEIGHT, Idea, parse_confidence, to_utc, weights
 
 logger = logging.getLogger(__name__)
 
 
-# Source weights
+# Source weights. ``discord_sentiment`` is reported but carries no weight: it is
+# derived from the same parsed ideas as ``discord_ideas`` (discord_messages.sentiment_score
+# is never written), so weighting it counted every idea twice.
 SOURCE_WEIGHTS: dict[str, float] = {
-    "discord_ideas": 0.50,
-    "discord_sentiment": 0.20,
-    "news": 0.30,
+    "discord_ideas": 0.625,
+    "discord_sentiment": 0.0,
+    "news": 0.375,
 }
 
 # Simple keyword lists for news headline sentiment
@@ -39,17 +44,16 @@ _BEARISH_KEYWORDS = frozenset({
 })
 
 
+DIRECTION_SCORE = {"long": 1.0, "bullish": 1.0, "short": -1.0, "bearish": -1.0}
+
+
 def _parse_idea_date(date_str: str) -> datetime | None:
-    """Parse idea date string to datetime. Returns None on failure."""
-    for fmt in ("%Y-%m-%d", "%Y-%m-%dT%H:%M:%S", "%Y-%m-%dT%H:%M:%S%z"):
-        try:
-            dt = datetime.strptime(date_str, fmt)
-            if dt.tzinfo is None:
-                dt = dt.replace(tzinfo=timezone.utc)
-            return dt
-        except ValueError:
-            continue
-    return None
+    """Parse an idea's post time. Returns None on failure.
+
+    The orchestrator passes ``str(datetime)`` (``2026-12-01 14:23:00.162000+00:00``);
+    the old strptime formats never matched it, so recency weighting was silently off.
+    """
+    return to_utc(date_str)
 
 
 def _score_discord_ideas(
@@ -59,7 +63,10 @@ def _score_discord_ideas(
 ) -> tuple[str, float, dict]:
     """Score sentiment from Discord parsed ideas.
 
-    Recent ideas (<7d) get 2x weight. Direction mapping:
+    Each idea weighs confidence x 0.5^(age / 7 days) / k (see ``sentiment_score.weights``;
+    k = ideas its message contributed, so a message counts once; undated ideas are dropped), and
+    the average is shrunk toward 0 by one fresh "no view" (``PRIOR_WEIGHT``), so a
+    single idea cannot read as full conviction. Direction mapping:
     - long/bullish -> +1
     - short/bearish -> -1
     - neutral/mixed -> 0
@@ -73,7 +80,28 @@ def _score_discord_ideas(
     preserved under ``metrics["credibility"]`` for explainability.
     """
     now = datetime.now(tz=timezone.utc)
-    direction_map = {"long": 1.0, "bullish": 1.0, "short": -1.0, "bearish": -1.0}
+
+    # Same rules as the gauge: undated ideas are dropped, and a message the parser split
+    # into k ideas counts once (each idea 1/k). An idea with no message_id is its own message.
+    dated: list[IdeaData] = []
+    scored: list[Idea] = []
+    for idea in ideas:
+        posted = _parse_idea_date(idea.created_at)
+        if posted is None:
+            continue
+        scored.append(
+            Idea(
+                message_id=idea.message_id or f"idea-{len(dated)}",
+                symbol=None,
+                direction=idea.direction.lower(),
+                confidence=parse_confidence(idea.confidence),
+                posted_at=posted,
+                mine=False,
+                key=str(len(dated)),
+            )
+        )
+        dated.append(idea)
+    ideas = dated
 
     base_num = 0.0  # baseline accumulators (all multipliers forced to 1.0)
     base_den = 0.0
@@ -83,20 +111,9 @@ def _score_discord_ideas(
     bearish_count = 0
     contributors: list[dict] = []
 
-    for idea in ideas:
-        # Time weighting: recent ideas get 2x weight
-        time_weight = 1.0
-        parsed_date = _parse_idea_date(idea.created_at)
-        if parsed_date is not None:
-            days_old = (now - parsed_date).days
-            if days_old <= 7:
-                time_weight = 2.0
-            elif days_old > 30:
-                continue  # Skip ideas older than 30 days
-
-        direction_score = direction_map.get(idea.direction.lower(), 0.0)
-        confidence = max(0.0, min(idea.confidence, 1.0))
-        base_w = confidence * time_weight
+    for scored_idea, base_w in weights(scored, now):
+        idea = ideas[int(scored_idea.key)]
+        direction_score = float(DIRECTION_SCORE.get(idea.direction.lower(), 0.0))
 
         # Baseline always accumulates with a neutral (1.0) credibility weight.
         base_num += direction_score * base_w
@@ -124,8 +141,8 @@ def _score_discord_ideas(
         elif direction_score < 0:
             bearish_count += 1
 
-    baseline_score = base_num / base_den if base_den > 0 else 0.0
-    adjusted_score = adj_num / adj_den if adj_den > 0 else 0.0
+    baseline_score = base_num / (base_den + PRIOR_WEIGHT) if base_den > 0 else 0.0
+    adjusted_score = adj_num / (adj_den + PRIOR_WEIGHT) if adj_den > 0 else 0.0
 
     total_ideas = len(ideas)
     metrics = {
@@ -135,6 +152,7 @@ def _score_discord_ideas(
         "bullish_pct": round(bullish_count / total_ideas * 100, 1) if total_ideas > 0 else 0.0,
         "avg_confidence": round(sum(i.confidence for i in ideas) / total_ideas, 3) if total_ideas > 0 else 0.0,
         "weighted_score": round(adjusted_score, 4),
+        "evidence_weight": round(adj_den, 3),
         "credibility": {
             "baseline_score": round(baseline_score, 4),
             "adjusted_score": round(adjusted_score, 4),
@@ -161,8 +179,8 @@ def _score_discord_ideas(
 def _score_discord_sentiment(ideas: list[IdeaData]) -> tuple[str, float, dict]:
     """Proxy for Discord message sentiment using idea confidence and direction.
 
-    In production this would use vaderSentiment on raw messages.
-    For now, derive a sentiment score from idea text patterns.
+    Reported for the panel only (``SOURCE_WEIGHTS`` gives it no weight): it re-reads
+    the same parsed ideas as ``discord_ideas``, so weighting it would count them twice.
     """
     if not ideas:
         return "neutral", 0.0, {"message_count": 0, "compound_score": 0.0}
@@ -254,7 +272,7 @@ async def run(input: AnalysisInput) -> AnalystSignal:
 
     for name, (signal, confidence, _) in sources.items():
         weight = SOURCE_WEIGHTS[name]
-        if confidence > 0:
+        if confidence > 0 and weight > 0:
             total_weighted_signal += SIGNAL_MAP[signal] * weight * confidence
             total_weight += weight * confidence
 

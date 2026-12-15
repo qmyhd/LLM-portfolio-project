@@ -44,6 +44,7 @@ class IdeaData(BaseModel):
     created_at: str
     author: str
     author_id: str = ""  # stable Discord user id; "" = unattributable (neutral credibility)
+    message_id: str = ""  # source Discord message; "" = counts as its own message
 
 
 class NewsItem(BaseModel):
