@@ -37,6 +37,14 @@ to one piece of evidence. Outcomes are clustered by (symbol, ISO week of the pos
 interval is a Wilson interval at Kish's effective number, and `min_n` counts clusters. This
 does not remove what different stocks and neighbouring weeks have in common (the market), so
 the true uncertainty is wider still.
+
+The comparison rate (`chance_rate`) is what a group would score if its own number of bullish
+and bearish calls were pinned at random on the stocks called: the rise rate for its bullish
+calls, the fall rate for its bearish ones, both taken from all directional calls at the same
+horizon in the rows given. A bullish call is right exactly when its stock rises, so a one-way
+group measured against mostly its own calls would be compared with itself; then there is no
+chance rate and `chance_note` says why. Comparing with simply holding the stock needs prices
+for other dates, which these rows do not carry.
 """
 
 from __future__ import annotations
@@ -72,6 +80,9 @@ FLAT, NEVER_TOUCHED = "flat", "never touched"
 # Kinds whose one result can land early while the other has to wait for the window to end.
 FIRST_PASSAGE = ("target", "support", "resistance")
 MAX_UNSCORED_SHARE = 0.1
+
+ONE_WAY_SHARE = 0.9  # at or above this share in one direction, a set of calls is "one-way"
+MAX_SELF_SHARE = 0.5  # most of a one-way group's comparison set that may be the group itself
 
 
 @dataclass(frozen=True)
@@ -126,7 +137,9 @@ def outcomes(row: Mapping, through: date) -> list[Outcome]:
 
     def make(horizon: str, status: str, hit: bool | None = None, rose: bool | None = None) -> Outcome:
         scored = status == SCORED
-        return Outcome(row.get("call_id"), kind, horizon, status, hit if scored else None, rose if scored else None, row)
+        return Outcome(
+            row.get("call_id"), kind, horizon, status, hit if scored else None, rose if scored else None, row
+        )
 
     if kind == "direction":
         d = row.get("dir")
@@ -177,7 +190,10 @@ class Group:
     clusters: int  # separate (symbol, ISO week) pairs behind n
     n_eff: float  # independent outcomes n is worth, at most `clusters`
     interval: Interval  # at n_eff, not n
-    always_long_rate: float | None  # direction outcomes only
+    bullish: int  # scored direction outcomes each way
+    bearish: int
+    chance_rate: float | None  # see module docstring
+    chance_note: str | None  # plain-words reason there is no chance rate
     calls: int
     pending: int
     unscored: int
@@ -227,9 +243,12 @@ def aggregate(
     """Hit rate per group, sorted by key, with the calls that are not in the rate counted beside it."""
     key = _keyfn(by)
     grouped: dict[tuple, list[Outcome]] = defaultdict(list)
+    pool: dict[str, list[Outcome]] = defaultdict(list)  # scored direction outcomes by horizon
     for o in _visible(rows, as_of):
         grouped[key(o)].append(o)
-    return [_group(k, grouped[k], min_n) for k in sorted(grouped, key=_sort_key)]
+        if o.rose is not None:
+            pool[o.horizon].append(o)
+    return [_group(k, grouped[k], pool, min_n) for k in sorted(grouped, key=_sort_key)]
 
 
 def _cluster(o: Outcome) -> tuple:
@@ -237,13 +256,14 @@ def _cluster(o: Outcome) -> tuple:
     return o.row.get("symbol"), posted and tuple(posted.isocalendar())[:2]
 
 
-def _group(key: tuple, members: list[Outcome], min_n: int) -> Group:
+def _group(key: tuple, members: list[Outcome], pool: Mapping[str, list[Outcome]], min_n: int) -> Group:
     scored = [o for o in members if o.status == SCORED]
     status = Counter(o.status for o in members)
     n, hits = len(scored), sum(o.hit for o in scored)
     sizes = Counter(map(_cluster, scored))
     n_eff = effective_n(sizes.values())
-    rose = [o.rose for o in scored if o.rose is not None]
+    bullish = sum(_is_bullish(o) for o in scored if o.rose is not None)
+    chance_rate, chance_note = _chance(scored, pool)
     return Group(
         key=key,
         n=n,
@@ -252,7 +272,10 @@ def _group(key: tuple, members: list[Outcome], min_n: int) -> Group:
         clusters=len(sizes),
         n_eff=n_eff,
         interval=wilson_rate(hits / n if n else 0.0, n_eff),
-        always_long_rate=sum(rose) / len(rose) if rose else None,
+        bullish=bullish,
+        bearish=sum(o.rose is not None for o in scored) - bullish,
+        chance_rate=chance_rate,
+        chance_note=chance_note,
         calls=len({o.call_id for o in scored}),
         pending=status[PENDING],
         unscored=status[UNSCORED],
@@ -260,6 +283,39 @@ def _group(key: tuple, members: list[Outcome], min_n: int) -> Group:
         never_touched=status[NEVER_TOUCHED],
         why_hidden=_why_hidden(members, len(sizes), min_n),
     )
+
+
+def _is_bullish(o: Outcome) -> bool:
+    return o.hit == o.rose
+
+
+def _one_way(os: Sequence[Outcome]) -> bool:
+    up = sum(map(_is_bullish, os))
+    return max(up, len(os) - up) >= ONE_WAY_SHARE * len(os)
+
+
+def _chance(scored: list[Outcome], pool: Mapping[str, list[Outcome]]) -> tuple[float | None, str | None]:
+    """(chance rate, None) or (None, why there is not one)."""
+    if not scored:
+        return None, None
+    directional = [o for o in scored if o.rose is not None]
+    if not directional:
+        return None, "price levels have no comparison rate here: these rows do not say how easy each level was to reach"
+    if len(directional) < len(scored):
+        return None, "this group mixes directional calls with price levels; add kind to the grouping"
+    per_horizon = Counter(o.horizon for o in directional)
+    compared = [o for h in per_horizon for o in pool[h]]
+    if _one_way(compared):
+        return (
+            None,
+            "nearly every call points the same way, so the hit rate only says how often these stocks rose or fell",
+        )
+    self_share = sum(m * m / len(pool[h]) for h, m in per_horizon.items()) / len(directional)
+    if _one_way(directional) and self_share > MAX_SELF_SHARE:
+        return None, f"{self_share:.0%} of the calls it would be compared with are its own"
+    rise = {h: sum(o.rose for o in pool[h]) / len(pool[h]) for h in per_horizon}
+    expected = sum(rise[o.horizon] if _is_bullish(o) else 1 - rise[o.horizon] for o in directional)
+    return expected / len(directional), None
 
 
 def _why_hidden(members: list[Outcome], clusters: int, min_n: int) -> str | None:
@@ -297,7 +353,11 @@ def badge(group: Group) -> str | None:
     if group.why_hidden or group.rate is None:
         return None
     lo, hi = round(group.interval.low * 100), round(group.interval.high * 100)
-    return f"{round(group.rate * 100)}% of {group.n} (likely {lo}–{hi}%, {group.n_eff:.0f} independent at most), {group.pending} pending"
+    chance = f"chance rate {group.chance_rate:.0%}" if group.chance_rate is not None else "no fair comparison"
+    return (
+        f"{round(group.rate * 100)}% of {group.n} (likely {lo}–{hi}%, {group.n_eff:.0f} independent at most), "
+        f"{group.pending} pending; {chance}"
+    )
 
 
 def time_split(rows: Sequence[Mapping], cutoff: date) -> tuple[list[Mapping], list[Mapping]]:

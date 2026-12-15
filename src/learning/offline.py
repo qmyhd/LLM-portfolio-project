@@ -22,7 +22,7 @@ from collections.abc import Sequence
 from datetime import date
 from pathlib import Path
 
-from src.learning.calls_record import aggregate, badge, time_split, verdict_counts
+from src.learning.calls_record import Group, aggregate, badge, data_through, time_split, verdict_counts
 from src.learning.markov import MarkovChain, compare, split_sequence
 
 CALLS_EXPORT_SQL = """
@@ -58,7 +58,7 @@ def calls_report(
     as_of: date | None = None,
     split: date | None = None,
 ) -> str:
-    lines = ["Verdicts by kind (nothing dropped):"]
+    lines = ["Verdicts by kind (every call as scored; not a hit rate, because early results land first):"]
     for kind, c in sorted(verdict_counts(rows).items()):
         lines.append(f"  {kind:<11} " + ", ".join(f"{v} {n}" for v, n in sorted(c.items())))
     parts = [("all", rows)]
@@ -68,15 +68,53 @@ def calls_report(
     for title, part in parts:
         lines.append("")
         lines.append(f"Hit rate by {', '.join(by)} ({title}{', as of ' + str(as_of) if as_of else ''}):")
-        lines.append(f"  {'group':<34} {'n':>5} {'hit%':>6} {'95% range':>13} {'always-long%':>13}  badge")
+        lines.append(
+            f"  {'group':<34} {'n':>5} {'eff n':>6} {'hit%':>6} {'95% range':>10} {'chance%':>8} {'pending':>8}  badge"
+        )
         for g in aggregate(part, by, as_of=as_of, min_n=min_n):
-            key = " / ".join("-" if v is None else str(v) for v in g.key)
-            rng = f"{g.interval.low * 100:4.0f}-{g.interval.high * 100:3.0f}%"
-            lines.append(
-                f"  {key:<34} {g.n:>5} {_pct(g.rate):>6} {rng:>13} {_pct(g.always_long_rate):>13}  "
-                f"{badge(g) or f'({g.why_hidden})'}"
-            )
+            lines += _group_lines(g)
+    lines += ["", *CALLS_LEGEND]
+    if not all(r.get("scored_through") for r in rows):
+        cut = as_of or data_through(rows)
+        lines.append(
+            f"- Some rows have no scored_through column, so prices were assumed to run to {cut or 'no known date'}. "
+            "Export again with --print-export-sql to use each stock's real last price date."
+        )
     return "\n".join(lines)
+
+
+CALLS_LEGEND = (
+    "How to read this:",
+    "- n counts results whose whole window has passed, right or wrong. Pending calls are not in the rate.",
+    "- eff n is how many independent results n is worth: notes on one stock in one week count about once. "
+    "The range uses eff n, and a badge needs enough separate stock-weeks.",
+    "- The true uncertainty is wider than the range: different stocks move with the market, and 1-month and "
+    "3-month windows from neighbouring weeks overlap. Neither is corrected for.",
+    "- chance% is what the same number of bullish and bearish calls would score if pinned at random on the "
+    "stocks called (rise rate for bullish, fall rate for bearish). It is an estimate, it can only differ much "
+    "from hit% when there are plenty of calls each way, and it is not a comparison with holding the stock.",
+)
+
+
+def _group_lines(g: Group) -> list[str]:
+    key = " / ".join("-" if v is None else str(v) for v in g.key)
+    rng = f"{g.interval.low * 100:.0f}-{g.interval.high * 100:.0f}%" if g.n else "n/a"
+    lines = [
+        f"  {key:<34} {g.n:>5} {g.n_eff:>6.0f} {_pct(g.rate):>6} {rng:>10} {_pct(g.chance_rate):>8} {g.pending:>8}  "
+        f"{badge(g) or f'({g.why_hidden})'}"
+    ]
+    if g.bullish or g.bearish:
+        lines.append(f"      {g.bullish} bullish, {g.bearish} bearish")
+    if g.chance_note:
+        lines.append(f"      no chance%: {g.chance_note}")
+    left_out = [
+        (g.unscored, "finished without a result (price gap or missing prices)"),
+        (g.flat, "ended exactly flat, so neither right nor wrong"),
+        (g.never_touched, "never reached the zone, so there is no month after it"),
+    ]
+    if any(n for n, _ in left_out):
+        lines.append("      not in the rate: " + "; ".join(f"{n} {why}" for n, why in left_out if n))
+    return lines
 
 
 def load_sequences(rows: Sequence[dict]) -> dict[str, list[str]]:

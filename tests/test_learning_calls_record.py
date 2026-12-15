@@ -157,7 +157,14 @@ def test_calls_posted_after_as_of_do_not_exist_yet():
 # ---- zones -----------------------------------------------------------------------------------
 def _zone(touch="2025-04-03", ret=0.04, verdict="right"):
     result = {"touchDate": touch, "m1": {"ret": ret}} if touch else {"lowest": 9.5, "lowestDate": "2025-05-01"}
-    return {"call_id": 1, "symbol": "X", "kind": "zone", "verdict": verdict, "posted_at": "2025-04-01", "result": result}
+    return {
+        "call_id": 1,
+        "symbol": "X",
+        "kind": "zone",
+        "verdict": verdict,
+        "posted_at": "2025-04-01",
+        "result": result,
+    }
 
 
 def test_zone_month_waits_for_the_longest_a_month_of_bars_can_take():
@@ -184,10 +191,11 @@ def test_aggregate_by_kind_and_horizon():
     groups = {g.key: g for g in aggregate(ROWS, as_of=LATE, min_n=2)}
     one_month = groups[("direction", "1 month")]
     assert (one_month.n, one_month.hits, one_month.calls) == (3, 2, 3)
-    assert one_month.always_long_rate == pytest.approx(1.0)  # every stock rose at 1 month
+    assert (one_month.bullish, one_month.bearish) == (2, 1)
+    assert one_month.chance_rate == pytest.approx(2 / 3)  # every stock rose at 1 month
     assert one_month.interval.low < one_month.rate < one_month.interval.high
     assert groups[("target", "6 months")].n == 2
-    assert groups[("target", "6 months")].always_long_rate is None
+    assert groups[("target", "6 months")].chance_rate is None
     # Checkpoints sort in time order, not alphabetically.
     dir_keys = [k[1] for k in groups if k[0] == "direction"]
     assert dir_keys == ["1 day", "1 week", "1 month", "3 months"]
@@ -263,13 +271,63 @@ def test_interval_covers_the_truth_when_calls_in_a_week_move_together():
         rows = []
         for week in range(30):
             ret = 0.05 if rng.random() < 0.55 else -0.05
-            rows += [_month(len(rows) + j, "NVDA", MONDAY + timedelta(weeks=week), ret) for j in range(rng.randint(1, 8))]
+            rows += [
+                _month(len(rows) + j, "NVDA", MONDAY + timedelta(weeks=week), ret) for j in range(rng.randint(1, 8))
+            ]
         (g,) = aggregate(rows, as_of=date(2027, 1, 1))
         naive = wilson(g.hits, g.n)
         naive_ok += naive.low <= 0.55 <= naive.high
         cluster_ok += g.interval.low <= 0.55 <= g.interval.high
     assert naive_ok / 300 < 0.80  # what "95%" used to mean on this data
     assert cluster_ok / 300 >= 0.92
+
+
+# ---- the comparison rate matches the group's own mix of bullish and bearish calls ---------------
+def _calls(d, rose, fell, start=0):
+    return [_month(start + i, f"S{start + i}", MONDAY, 0.05 if i < rose else -0.05, d) for i in range(rose + fell)]
+
+
+def test_chance_rate_uses_rises_for_bullish_and_falls_for_bearish_calls():
+    # 60 bullish + 40 bearish calls; 70 of the 100 stocks rose.
+    rows = _calls(1, 45, 15) + _calls(-1, 25, 15, start=60)
+    (g,) = aggregate(rows, as_of=LATE)
+    assert (g.bullish, g.bearish, g.rate) == (60, 40, 0.60)
+    assert g.chance_rate == pytest.approx(0.6 * 0.7 + 0.4 * 0.3)  # 54%, not the 70% that rose
+    assert g.chance_note is None and "chance rate 54%" in badge(g)
+
+
+def test_bearish_group_is_compared_with_falls_never_with_rises():
+    rows = _calls(1, 45, 15) + _calls(-1, 25, 15, start=60)
+    groups = {g.key: g for g in aggregate(rows, by=("dir",), as_of=LATE)}
+    assert groups[(-1,)].chance_rate == pytest.approx(0.30)
+    assert groups[(-1,)].rate == pytest.approx(15 / 40)
+
+
+def test_a_group_is_not_compared_with_itself():
+    # The first report's numbers: 481 bullish (57.2% right) and 85 bearish (38.8% right). Its
+    # "57.8% always-long" is the rise rate of all 566 calls, 85% of them the same bullish calls.
+    rows = _calls(1, 275, 206) + _calls(-1, 52, 33, start=481)
+    groups = {g.key: g for g in aggregate(rows, by=("dir",), as_of=LATE)}
+    bullish, bearish = groups[(1,)], groups[(-1,)]
+    assert bullish.rate == pytest.approx(0.572, abs=5e-4)
+    assert bullish.chance_rate is None and "85% of the calls" in bullish.chance_note
+    assert "no fair comparison" in badge(bullish)
+    assert bearish.chance_rate == pytest.approx(1 - 0.578, abs=5e-4)
+    (both,) = aggregate(rows, as_of=LATE)
+    assert both.rate == pytest.approx(0.544, abs=5e-4) and both.chance_rate == pytest.approx(0.554, abs=5e-4)
+
+
+def test_no_chance_rate_when_every_call_points_the_same_way():
+    (g,) = aggregate(_calls(1, 20, 10), as_of=LATE)
+    assert g.chance_rate is None and "how often these stocks rose" in g.chance_note
+
+
+def test_no_chance_rate_for_levels_or_for_mixed_kinds():
+    rows = _calls(1, 20, 10) + _calls(-1, 10, 10, start=30) + _first_passage("target", "right", "wrong")
+    by_kind = {g.key: g for g in aggregate(rows, by=("kind",), as_of=LATE)}
+    assert by_kind[("target",)].chance_rate is None and "price levels" in by_kind[("target",)].chance_note
+    (mixed,) = aggregate(rows, by=("channel",), as_of=LATE)
+    assert mixed.chance_rate is None and "add kind" in mixed.chance_note
 
 
 def test_badge_hidden_below_min_n():

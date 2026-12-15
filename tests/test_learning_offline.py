@@ -76,11 +76,51 @@ def test_calls_report_from_csv(tmp_path):
     _calls_csv(p)
     out = calls_report(read_csv(p), ["kind", "horizon"], min_n=20)
     assert "direction / 1 month" in out
+    assert "chance%" in out and "points the same way" in out  # all 30 calls are bullish
     assert "support" in out and "pending 1" in out  # pending calls are listed, never hidden
     assert "% of 30 (likely" in out
     by_channel = calls_report(read_csv(p), ["channel"], min_n=20)
     # 15 stock-weeks per channel is under min_n=20: listed, but no badge.
     assert "market-news" in by_channel and "too few to show" in by_channel
+
+
+def _level_rows(n_right, n_wrong, **extra):
+    return [
+        {
+            "call_id": i,
+            "symbol": f"S{i}",
+            "kind": "target",
+            "verdict": "right" if i < n_right else "wrong",
+            "posted_at": "2025-01-01",
+            "result": {"hitDate": f"2025-01-{10 + i}"} if i < n_right else {},
+            **extra,
+        }
+        for i in range(n_right + n_wrong)
+    ]
+
+
+def test_calls_report_says_what_it_cannot_support():
+    day59 = calls_report(_level_rows(10, 10), as_of=date(2025, 3, 1))
+    line = next(ln for ln in day59.splitlines() if "target / 6 months" in ln)
+    assert "n/a" in line and "nothing has played out yet" in line and "100.0" not in line
+    assert line.split()[4:6] == ["0", "0"] and " 20 " in line  # n, eff n, and 20 pending
+    assert "move with the market" in day59  # what the interval still leaves out
+    assert "no scored_through column" in day59
+    assert "no scored_through column" not in calls_report(_level_rows(10, 10, scored_through="2025-12-01"))
+
+
+def test_calls_report_lists_what_is_left_out_of_the_rate():
+    zone = {"kind": "zone", "symbol": "X", "posted_at": "2025-01-01"}
+    rows = [
+        {**zone, "call_id": 1, "verdict": "right", "result": {"touchDate": "2025-01-03", "m1": {"ret": 0.1}}},
+        {**zone, "call_id": 2, "verdict": "wrong", "result": {"touchDate": "2025-01-03", "m1": {"ret": 0.0}}},
+        {**zone, "call_id": 3, "verdict": "wrong", "result": {"lowest": 9}},
+        {**zone, "call_id": 4, "verdict": "pending", "result": {"lowest": 9}},
+    ]
+    out = calls_report(rows, as_of=date(2025, 12, 31))
+    assert "1 never reached the zone" in out
+    assert "1 ended exactly flat" in out
+    assert "1 finished without a result" in out
 
 
 def test_markov_report_from_csv(tmp_path):
