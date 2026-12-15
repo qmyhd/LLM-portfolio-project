@@ -5,7 +5,7 @@ import pandas as pd
 
 import pytest
 
-from src.yahoo_history import NoYahooData, Split, fetch_raw_daily_bars, fetch_splits, unadjust
+from src.yahoo_history import NoYahooData, Split, fetch_history, fetch_raw_daily_bars, fetch_splits, unadjust
 
 
 def _frame():
@@ -95,6 +95,19 @@ def test_bars_are_never_unadjusted_with_an_unknown_split_list():
     tk.history.side_effect = [_hist(), pd.DataFrame()]
     with patch("src.yahoo_history.yf.Ticker", return_value=tk), pytest.raises(NoYahooData):
         fetch_raw_daily_bars("X", date(2026, 1, 1), date(2026, 1, 10))
+
+
+def test_history_has_the_split_adjusted_closes_without_unusable_ones():
+    tk = MagicMock()
+    tk.history.return_value = _hist()
+    with patch("src.yahoo_history.yf.Ticker", return_value=tk):
+        h = fetch_history("X")
+    assert h.splits == [Split(date(2026, 1, 6), 0.1)]
+    assert h.closes == [(date(2026, 1, 5), 1.0), (date(2026, 1, 6), 1.1)]  # as Yahoo gives them, not un-adjusted
+    assert tk.history.call_args.kwargs == {"period": "max", "interval": "1d", "auto_adjust": False, "actions": True}
+    tk.history.return_value = _hist().assign(Close=[float("nan"), 1.1])
+    with patch("src.yahoo_history.yf.Ticker", return_value=tk):
+        assert fetch_history("X").closes == [(date(2026, 1, 6), 1.1)]
 
 
 def test_dots_become_dashes_for_yahoo_only():

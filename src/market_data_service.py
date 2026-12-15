@@ -46,7 +46,7 @@ _crypto_series_lock = threading.Lock()
 # Known crypto tickers that need -USD suffix for yfinance
 _CRYPTO_SYMBOLS = frozenset(
     {"XRP", "BTC", "ETH", "SOL", "ADA", "DOGE", "AVAX", "LINK", "DOT", "MATIC", "SHIB",
-     "PEPE", "TRUMP"}
+     "PEPE", "TRUMP", "HYPE", "LTC", "UNI"}
 )
 
 # Canonical identity for each crypto asset — single source of truth
@@ -66,6 +66,10 @@ CRYPTO_IDENTITY: dict[str, dict[str, str]] = {
     "SHIB":  {"quote_symbol": "SHIB-USD",  "tv_symbol": "COINBASE:SHIBUSD"},
     "PEPE":  {"quote_symbol": "PEPE-USD",  "tv_symbol": "CRYPTO:PEPEUSD"},
     "TRUMP": {"quote_symbol": "TRUMP-USD", "tv_symbol": "CRYPTO:TRUMPUSD"},
+    # Yahoo adds a number when several coins share a ticker. All three checked against Yahoo 12/15/2026.
+    "HYPE":  {"quote_symbol": "HYPE32196-USD", "tv_symbol": "KUCOIN:HYPEUSDT"},  # Hyperliquid
+    "LTC":   {"quote_symbol": "LTC-USD",   "tv_symbol": "COINBASE:LTCUSD"},  # Litecoin
+    "UNI":   {"quote_symbol": "UNI7083-USD", "tv_symbol": "COINBASE:UNIUSD"},  # Uniswap
 }
 
 

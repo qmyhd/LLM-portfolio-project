@@ -92,22 +92,63 @@ def test_a_move_of_a_third_or_a_half_is_never_withheld(factor):
 def test_checked_jump_is_shown_with_a_caution():
     bars = jump_at(walk(320), 300, 0.5)
     day = bars[300].d
-    v = compute_vitals(bars, walk(320, 2), UNI, check=SplitCheck(day + timedelta(days=1)))
+    v = compute_vitals(bars, walk(320, 2), UNI, check=SplitCheck(day + timedelta(days=1), real_moves=frozenset({day})))
     assert v["status"] == "ok" and v["rs"]["rating"] is not None and v["pastYear"]["ret"] < 0
-    assert v["cautions"] == [f"The price fell 50% on {day.isoformat()}. Yahoo lists no split for it, so it is treated as a real move."]
+    assert v["cautions"] == [f"The price fell 50% on {day.isoformat()}. Yahoo shows the same move and lists no split, so it is treated as real."]
+
+
+NIGHTLY = "and this clears after the next nightly split check."
+NO_TELLING = "The last split check could not tell which, so it needs a manual look."
+NO_PRICES = "Yahoo has no prices to check it against, so it needs a manual look."
+
+
+@pytest.mark.parametrize(
+    ("on", "through", "no_data", "ending"),
+    [
+        (None, None, False, NIGHTLY),
+        (299, 299, False, NIGHTLY),  # checked before the jump
+        (300, 300, False, NIGHTLY),  # the evening of the jump: Yahoo may be late, so tomorrow's decides
+        (301, 299, False, NIGHTLY),  # the check ran later, but our bars had not reached the jump
+        (301, 301, False, NO_TELLING),
+        (301, 301, True, NO_TELLING),
+        (None, None, True, NO_PRICES),
+        (299, 299, True, NO_PRICES),
+    ],
+)
+def test_withheld_says_what_happens_next(on, through, no_data, ending):
+    bars = jump_at(walk(320), 300, 0.5)
+    day = lambda i: None if i is None else bars[i].d  # noqa: E731
+    v = compute_vitals(bars, check=SplitCheck(day(on), bars_through=day(through), no_data=no_data))
+    assert v["status"] == "withheld" and v["reason"].endswith(ending)
+    assert sum(s in v["reason"] for s in (NIGHTLY, NO_TELLING, NO_PRICES)) == 1
+
+
+def test_a_cleared_move_stays_cleared_when_yahoo_later_has_no_data():
+    bars = jump_at(walk(320), 300, 0.5)
+    check = SplitCheck(END, real_moves=frozenset({bars[300].d}), bars_through=END, no_data=True)
+    assert compute_vitals(bars, check=check)["status"] == "ok"
 
 
 def test_a_check_must_be_later_than_the_jump():
     bars = jump_at(walk(320), 300, 0.5)
     for on in (None, bars[300].d, bars[299].d):
-        assert compute_vitals(bars, check=SplitCheck(on))["status"] == "withheld"
+        check = SplitCheck(on, real_moves=frozenset({bars[300].d}))
+        assert compute_vitals(bars, check=check)["status"] == "withheld"
+
+
+def test_a_check_clears_only_the_moves_yahoo_showed():
+    """Yahoo listing no split proves nothing: it may be a different company under our ticker."""
+    bars = jump_at(walk(320), 300, 0.1)
+    assert compute_vitals(bars, check=SplitCheck(END))["status"] == "withheld"
+    assert compute_vitals(bars, check=SplitCheck(END, real_moves=frozenset({bars[299].d})))["status"] == "withheld"
+    assert compute_vitals(bars, check=SplitCheck(END, real_moves=frozenset({bars[300].d})))["status"] == "ok"
 
 
 @pytest.mark.parametrize(("ratio", "days", "status"), [(2.0, 2, "withheld"), (2.0, 40, "ok"), (10.0, 2, "ok")])
 def test_a_listed_split_that_matches_the_jump_keeps_it_withheld(ratio, days, status):
     """Recorded, but on the wrong day for our bars: the adjusted prices still jump."""
     bars = jump_at(walk(320), 300, 2.0)
-    check = SplitCheck(END, (Split(bars[300].d + timedelta(days=days), ratio),))
+    check = SplitCheck(END, (Split(bars[300].d + timedelta(days=days), ratio),), frozenset({bars[300].d}))
     assert compute_vitals(bars, check=check)["status"] == status
 
 
@@ -216,7 +257,7 @@ def gapped(change, seed=2):
 @pytest.mark.parametrize("change", [0.23, 0.70, 1.45, 5.0])
 def test_big_change_across_a_gap_is_not_comparable(change):
     bars = gapped(change)
-    for check in (SplitCheck(), SplitCheck(END)):  # only a recorded split explains it, not a check
+    for check in (SplitCheck(), SplitCheck(END, real_moves=frozenset({bars[-80].d}))):  # only a recorded split explains it, not a check
         v = compute_vitals(bars, walk(600, 3), UNI, check=check)
         assert v["status"] == "ok"
         assert v["pastYear"] == {"ret": None, "spyRet": None, "vsMarket": None}
@@ -389,7 +430,8 @@ def test_universe_excludes_split_like_crypto_stale_and_nan():
         "BLIP": closes(walk(290, 10)),
     }
     uni["BLIP"][200] = (uni["BLIP"][200][0], uni["BLIP"][200][1] * 10)
-    got = universe_scores_from(uni, {}, {"CHECKED": END, "GAP": END})
+    moved = SplitCheck(END, real_moves=frozenset({uni["CHECKED"][250][0], uni["GAP"][-80][0]}))
+    got = universe_scores_from(uni, {}, {"CHECKED": moved, "GAP": moved, "SPLIT": SplitCheck(END)})
     assert set(got) == {"SPY", "GOOD", "ONEBAD", "CHECKED", "BLIP"}
     assert "CHECKED" not in universe_scores_from(uni, {}, {})
     # the same gap with its 4-for-1 split on record is comparable again
@@ -431,7 +473,7 @@ def test_route_is_unavailable_without_split_data(monkeypatch, missing):
         if "to_regclass" in sql:
             assert "public.stock_splits" in sql and "public.split_checks" in sql
             return [SimpleNamespace(_mapping={"ok": missing == "rows"})]
-        assert missing == "rows" and "FROM split_checks" in sql, f"must not read further: {sql}"
+        assert missing == "rows" and "FROM split_checks WHERE checked_at IS NOT NULL" in sql, f"must not read further: {sql}"
         return [SimpleNamespace(_mapping={"ok": False})]
 
     monkeypatch.setattr(data, "execute_sql", fake)
@@ -448,11 +490,16 @@ def test_split_check_is_read_as_a_market_date(monkeypatch):
     from src.market import data
 
     monkeypatch.setattr(data, "load_splits", lambda s: [Split(date(2026, 1, 5), 2.0)])
-    row = SimpleNamespace(_mapping={"checked_at": datetime(2026, 12, 12, 3, 0, tzinfo=UTC)})  # 10 PM ET on the 11th
+    row = SimpleNamespace(_mapping={"checked_at": datetime(2026, 12, 12, 3, 0, tzinfo=UTC), "real_moves": [date(2026, 5, 6)],
+                                    "bars_through": date(2026, 12, 10), "no_data_at": None})  # 10 PM ET on the 11th
     monkeypatch.setattr(data, "execute_sql", lambda *a, **k: [row])
-    assert data.load_split_check("X") == SplitCheck(date(2026, 12, 11), (Split(date(2026, 1, 5), 2.0),))
+    assert data.load_split_check("X") == SplitCheck(
+        date(2026, 12, 11), (Split(date(2026, 1, 5), 2.0),), frozenset({date(2026, 5, 6)}), date(2026, 12, 10), False)
+    row = SimpleNamespace(_mapping={"checked_at": None, "real_moves": [], "bars_through": None,
+                                    "no_data_at": datetime(2026, 12, 12, tzinfo=UTC)})
+    assert data.load_split_check("X") == SplitCheck(None, (Split(date(2026, 1, 5), 2.0),), no_data=True)
     monkeypatch.setattr(data, "execute_sql", lambda *a, **k: [])
-    assert data.load_split_check("X").on is None
+    assert data.load_split_check("X") == SplitCheck(None, (Split(date(2026, 1, 5), 2.0),))
 
 
 def test_spy_page_has_no_comparison_with_itself(monkeypatch):

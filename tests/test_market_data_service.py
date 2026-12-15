@@ -336,3 +336,35 @@ class TestCryptoIdentity:
         from src.market_data_service import CRYPTO_IDENTITY
         for sym, info in CRYPTO_IDENTITY.items():
             assert ":" in info["tv_symbol"], f"{sym} tv_symbol must be EXCHANGE:SYMBOL format"
+
+
+class TestHypeLtcUni:
+    """Coins the owner has traded. Their Yahoo symbols could not be checked, so a missing or wrong
+    quote must leave the broker's price in charge."""
+
+    COINS = (("HYPE", "HYPE32196-USD"), ("LTC", "LTC-USD"), ("UNI", "UNI7083-USD"))
+
+    def test_listed_with_their_yahoo_symbols(self):
+        from src.market_data_service import _CRYPTO_SYMBOLS, _yf_symbol
+        for sym, yahoo in self.COINS:
+            assert sym in _CRYPTO_SYMBOLS and _yf_symbol(sym) == yahoo
+
+    def test_a_coin_yahoo_does_not_know_is_omitted_without_spoiling_the_others(self):
+        from src.market_data_service import _fetch_quotes_batch
+        good = MagicMock(info={"regularMarketPrice": 80.0, "regularMarketPreviousClose": 100.0})
+        fake = MagicMock(tickers={"HYPE32196-USD": MagicMock(info={}), "LTC-USD": good})  # UNI's key is missing
+        with patch("yfinance.Tickers", return_value=fake):
+            out = _fetch_quotes_batch(["HYPE", "LTC", "UNI"])
+        assert set(out) == {"LTC"} and out["LTC"]["price"] == 80.0
+
+    def test_broker_price_wins_over_an_empty_or_wrong_quote(self):
+        from app.portfolio_total import fetch_price_inputs, pick_price
+        for quotes in ({}, {s: {"price": 0.0001, "previousClose": 1.0} for s, _ in self.COINS}):
+            stored = MagicMock(return_value={})
+            prices, _, got = fetch_price_inputs(
+                [s for s, _ in self.COINS], latest_closes=stored, previous_closes=stored, realtime_quotes=lambda s: quotes
+            )
+            stored.assert_not_called()  # never the bars of LTC Properties
+            for sym, _ in self.COINS:
+                quote = got.get(sym)
+                assert pick_price(sym, 10.0, 25.0, prices.get(sym), quote and quote["price"]) == (25.0, "snaptrade")

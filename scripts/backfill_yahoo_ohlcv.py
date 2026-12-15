@@ -5,7 +5,9 @@ Databento stays canonical: rows insert with ON CONFLICT (symbol, date) DO
 NOTHING, so Yahoo only fills dates with no row. Splits are upserted into
 stock_splits for every symbol touched.
 
-Crypto symbols are never touched: Yahoo maps SOL, BTC, LINK... to unrelated equities.
+Crypto is left out in every mode, by name and by the asset type of its position, and the run
+prints which: Yahoo maps SOL, BTC, LTC... to unrelated equities. A coin that is on neither
+list (sold, and not in _CRYPTO_SYMBOLS) is not recognised; add it there.
 
 Usage:
     python scripts/backfill_yahoo_ohlcv.py --symbols RKLB,SPY            # dry run
@@ -23,11 +25,14 @@ more than 30% in a day inside the window.
 --splits-only writes no bars. It covers every symbol in ohlcv_daily unless --symbols or
 --all-traded narrows it.
 
-In both of those modes:
+Full-history mode (neither of those) ends with a BACKFILL line that names the symbols Yahoo has
+no data for. It exits 1 when they pass 10% of the symbols, or when any symbol failed.
+
+In --recent-days and --splits-only:
   - a split is written only when the bars we store bear it out (see split_support); the others
     are printed as "unconfirmed";
-  - each symbol Yahoo answered for gets a split_checks row, which is what unlocks vitals;
-  - crypto positions are left out by asset type as well as by name;
+  - each symbol Yahoo answered for gets a split_checks row, which is what unlocks vitals; one it
+    has no data for is only marked as such;
   - a symbol that fails is skipped. The last line counts the outcomes, and the run exits 1 when
     failures plus symbols Yahoo has no data for pass 10%.
 """
@@ -38,7 +43,7 @@ import math
 import sys
 from bisect import bisect_left
 from collections.abc import Iterable
-from datetime import date, datetime, time, timedelta
+from datetime import date, datetime, timedelta
 
 import pandas as pd
 
@@ -49,8 +54,15 @@ from sqlalchemy import text
 from src.db import execute_sql, transaction
 from src.market_data_service import _CRYPTO_SYMBOLS
 from src.market.quality import BIG_JUMP, near_split, size_of
-from src.trade_story.prices import ET, MAX_REF_GAP_DAYS
-from src.yahoo_history import NoYahooData, Split, fetch_raw_daily_bars, fetch_splits, last_completed_session_date
+from src.trade_story.prices import ET, MAX_REF_GAP_DAYS, adjust_factor
+from src.yahoo_history import (
+    NoYahooData,
+    Split,
+    fetch_history,
+    fetch_raw_daily_bars,
+    fetch_splits,
+    last_completed_session_date,
+)
 
 log = logging.getLogger("backfill_yahoo_ohlcv")
 
@@ -60,8 +72,8 @@ SPLIT_CHECK_MOVE = 0.30
 # leveraged fund can move 20% on its split day), confirms it.
 SPLIT_SESSIONS = 2
 SPLIT_MATCH = 1.20
-# Stored dates can run a session early (see migration 081), over a weekend at most.
-PENDING_SLACK_DAYS = 4
+# Two feeds' closes for the same session differ by a percent or so; 10% still tells moves apart.
+REAL_MATCH = 1.10
 MAX_BAD_SHARE = 0.10
 
 
@@ -71,7 +83,7 @@ def traded_symbols() -> list[str]:
         "AND symbol IS NOT NULL",
         fetch_results=True,
     )
-    syms = {r._mapping["symbol"] for r in rows or []} - _CRYPTO_SYMBOLS
+    syms = {r._mapping["symbol"] for r in rows or []}
     syms.add("SPY")
     return sorted(syms)
 
@@ -94,9 +106,9 @@ def position_symbols() -> tuple[set[str], set[str]]:
 
 
 def stored_symbols() -> list[str]:
-    """Every symbol with a bar in ohlcv_daily, minus crypto."""
+    """Every symbol with a bar in ohlcv_daily."""
     rows = execute_sql("SELECT DISTINCT symbol FROM ohlcv_daily", fetch_results=True)
-    return sorted({r._mapping["symbol"] for r in rows or []} - _CRYPTO_SYMBOLS)
+    return sorted({r._mapping["symbol"] for r in rows or []})
 
 
 def moved_symbols(start: date) -> set[str]:
@@ -185,8 +197,14 @@ UPSERT_SPLIT_SQL = (
     "ON CONFLICT (symbol, ex_date) DO UPDATE SET ratio = EXCLUDED.ratio"
 )
 UPSERT_CHECK_SQL = (
-    "INSERT INTO split_checks (symbol, checked_at, listed_splits) VALUES (:symbol, :at, :listed) "
-    "ON CONFLICT (symbol) DO UPDATE SET checked_at = EXCLUDED.checked_at, listed_splits = EXCLUDED.listed_splits"
+    "INSERT INTO split_checks (symbol, checked_at, bars_through, listed_splits, real_moves) "
+    "VALUES (:symbol, :at, :through, :listed, CAST(:moves AS date[])) "
+    "ON CONFLICT (symbol) DO UPDATE SET checked_at = EXCLUDED.checked_at, bars_through = EXCLUDED.bars_through, "
+    "listed_splits = EXCLUDED.listed_splits, real_moves = EXCLUDED.real_moves, no_data_at = NULL"
+)
+MARK_NO_DATA_SQL = (
+    "INSERT INTO split_checks (symbol, no_data_at) VALUES (:symbol, :at) "
+    "ON CONFLICT (symbol) DO UPDATE SET no_data_at = EXCLUDED.no_data_at"
 )
 
 
@@ -270,15 +288,31 @@ def split_support(closes: list[tuple[date, float]], split: Split) -> str:
     return "unconfirmed"
 
 
-def check_reaches(closes: list[tuple[date, float]], doubtful: list[Split], pending: list[Split]) -> datetime:
-    """How far this check can say "Yahoo lists no split for that jump": now, unless a listed split
-    we did not record may be the one. Then it stops on the day of the jump that split resembles,
-    or a few days before a split our bars have not reached. Vitals clear only earlier jumps."""
-    stops = [p.ex_date - timedelta(days=PENDING_SLACK_DAYS) for p in pending]
-    for (_, c0), (d, c1) in zip(closes, closes[1:], strict=False):
-        stops += [min(d, s.ex_date) for s in doubtful if size_of(c1 / c0) >= BIG_JUMP and near_split(s, d, c1 / c0)]
-    now = datetime.now(ET)
-    return min([now, *(datetime.combine(d, time.min, ET) for d in stops)])
+def real_moves(
+    closes: list[tuple[date, float]], yahoo: list[tuple[date, float]], recorded: list[Split], doubtful: list[Split]
+) -> list[date]:
+    """Dates of the one-day moves of BIG_JUMP or more in our closes, adjusted for `recorded`, that
+    Yahoo's split-adjusted closes show too: the same way, within REAL_MATCH in size and
+    SPLIT_SESSIONS in time. A move that resembles a `doubtful` split (listed by Yahoo, not borne
+    out by our bars) is left out; the others are not affected by it."""
+    ours = [(d, c * adjust_factor(recorded, d)) for d, c in closes]
+    ydates = [d for d, _ in yahoo]
+    out = []
+    for (d0, c0), (d, c) in zip(ours, ours[1:], strict=False):
+        move = c / c0
+        if size_of(move) < BIG_JUMP or (d - d0).days > MAX_REF_GAP_DAYS:
+            continue
+        if any(near_split(s, d, move) for s in doubtful):
+            continue
+        k = bisect_left(ydates, d)
+        for i in range(max(1, k - SPLIT_SESSIONS), min(len(yahoo), k + SPLIT_SESSIONS + 1)):
+            (y0, p0), (y, p) = yahoo[i - 1], yahoo[i]
+            if max((y - y0).days, abs((y - d).days)) > MAX_REF_GAP_DAYS:
+                continue
+            if size_of(move / (p / p0)) <= REAL_MATCH:
+                out.append(d)
+                break
+    return out
 
 
 def refresh_splits(symbol: str, apply: bool, new_closes: list[tuple[date, float]] = ()) -> dict:
@@ -288,7 +322,7 @@ def refresh_splits(symbol: str, apply: bool, new_closes: list[tuple[date, float]
     known = stored_splits(symbol)
     if known is None:
         return {"symbol": symbol, "splits_skipped": "no stock_splits table"}
-    listed = fetch_splits(symbol)
+    listed, yahoo_closes = fetch_history(symbol)
     closes = sorted({**dict(new_closes), **dict(stored_closes(symbol))}.items())
     by: dict[str, list[Split]] = {"confirmed": [], "unconfirmed": [], "pending": [], "ignored": []}
     for s in listed:
@@ -302,14 +336,24 @@ def refresh_splits(symbol: str, apply: bool, new_closes: list[tuple[date, float]
             if by["confirmed"]:
                 _write_splits(conn, symbol, by["confirmed"])
             if with_checks:
-                at = check_reaches(closes, by["unconfirmed"], by["pending"])
-                conn.execute(text(UPSERT_CHECK_SQL), {"symbol": symbol, "at": at, "listed": len(listed)})
+                conn.execute(text(UPSERT_CHECK_SQL), {
+                    "symbol": symbol, "at": datetime.now(ET), "listed": len(listed),
+                    "through": closes[-1][0] if closes else None,
+                    "moves": real_moves(closes, yahoo_closes, by["confirmed"], unconfirmed),
+                })
     return {
         "symbol": symbol,
         "splits": [(str(s.ex_date), s.ratio) for s in listed],
         "unconfirmed": [(str(s.ex_date), s.ratio) for s in unconfirmed],
         "splits_to_write": sum(s.ex_date not in known for s in by["confirmed"]),
     }
+
+
+def mark_no_data(symbol: str) -> None:
+    """Tell the stock page that Yahoo had nothing for `symbol`. Not a check: any earlier one stands."""
+    if checks_table_exists():
+        with transaction() as conn:
+            conn.execute(text(MARK_NO_DATA_SQL), {"symbol": symbol, "at": datetime.now(ET)})
 
 
 def _fetch_new(symbol: str, start: date, end: date) -> tuple[dict, pd.DataFrame]:
@@ -371,14 +415,27 @@ def process(symbol: str, start: date, end: date, apply: bool, only_missing_since
     return result
 
 
+def _written(n: int, apply: bool) -> str:
+    return str(n) if apply else f"0 (dry run, {n} to write)"
+
+
+def backfill_line(results: list[dict], no_data: list[str], failed: list[str], apply: bool) -> str:
+    """The last line of a full-history run."""
+    skipped = sum("skipped" in r for r in results)
+    names = f" ({', '.join(no_data)})" if no_data else ""
+    bars = sum(r.get("inserted", r.get("to_insert", 0)) for r in results)
+    splits = sum(r.get("splits_to_write", 0) for r in results)
+    return (f"BACKFILL: fetched {len(results) - skipped}, skipped {skipped}, no data {len(no_data)}{names}, "
+            f"failed {len(failed)}, bars written {_written(bars, apply)}, splits written {_written(splits, apply)}")
+
+
 def summary_line(results: list[dict], no_data: list[str], failed: list[str], apply: bool) -> str:
     """The run's last line. scripts/nightly_pipeline.py reads it."""
     checked = [r for r in results if "splits" in r]
     unconfirmed = sum(len(r["unconfirmed"]) for r in checked)
     written = sum(r["splits_to_write"] for r in checked)
-    tail = str(written) if apply else f"0 (dry run, {written} to write)"
     return (f"SPLIT CHECK: checked {len(checked)}, no data {len(no_data)}, failed {len(failed)}, "
-            f"unconfirmed {unconfirmed}, written {tail}")
+            f"unconfirmed {unconfirmed}, written {_written(written, apply)}")
 
 
 def main() -> int:
@@ -413,13 +470,7 @@ def main() -> int:
         if args.all_traded
         else stored_symbols()
     )
-    crypto = [s for s in symbols if s in _CRYPTO_SYMBOLS]
-    if crypto:
-        log.warning("skipping crypto symbols (Yahoo maps them to other assets): %s", ", ".join(crypto))
-        symbols = [s for s in symbols if s not in _CRYPTO_SYMBOLS]
     checks_splits = args.splits_only or args.recent_days is not None
-    held: set[str] = set()
-    coins: set[str] = set()
     if args.splits_only:
         if stored_splits("SPY") is None:
             print("stock_splits does not exist: apply migration 082 first. Nothing written.")
@@ -427,9 +478,12 @@ def main() -> int:
         if not checks_table_exists():
             print("split_checks does not exist: apply migration 083 first. Nothing written.")
             return 1
-    if checks_splits:
-        held, coins = position_symbols()
-        symbols = [s for s in symbols if s not in coins]
+    held, coins = position_symbols()
+    coins |= _CRYPTO_SYMBOLS
+    left_out = sorted(coins.intersection(symbols))
+    if left_out:
+        print(f"left out as crypto: {', '.join(left_out)}")
+    symbols = [s for s in symbols if s not in coins]
     calendar = None
     splits_for = set(symbols) if args.splits_only else set()  # splits, no bars
     if args.recent_days is not None:
@@ -453,21 +507,30 @@ def main() -> int:
                 r = process(sym, start, end, args.apply, args.only_missing_since)
         except NoYahooData as e:
             log.error("%s: %s", sym, e)
-            (no_data if checks_splits else failed).append(sym)
+            no_data.append(sym)
+            if checks_splits and args.apply:
+                try:
+                    mark_no_data(sym)
+                except Exception as err:  # noqa: BLE001 - the run goes on
+                    log.error("%s: could not mark as no data: %s", sym, err)
             continue
         except Exception as e:  # noqa: BLE001 - keep going per symbol
             log.error("%s failed: %s", sym, e)
             failed.append(sym)
             continue
         print(r)
-        results.append(r)
+        if not checks_splits and r.get("yahoo_bars") == 0:
+            no_data.append(sym)
+        else:
+            results.append(r)
     if no_data:
         print(f"NO DATA symbols: {', '.join(no_data)}")
     if failed:
         print(f"FAILED symbols: {', '.join(failed)}")
-    if not checks_splits:
-        return 1 if failed else 0
-    print(summary_line(results, no_data, failed, args.apply))
+    line = summary_line if checks_splits else backfill_line
+    print(line(results, no_data, failed, args.apply))
+    if failed and not checks_splits:
+        return 1
     return 1 if len(failed) + len(no_data) > MAX_BAD_SHARE * len(symbols) else 0
 
 
