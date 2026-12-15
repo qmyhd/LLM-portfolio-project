@@ -11,7 +11,7 @@ from functools import wraps
 from pathlib import Path
 
 from sqlalchemy import create_engine, event, text
-from sqlalchemy.exc import DisconnectionError, SQLAlchemyError
+from sqlalchemy.exc import DBAPIError, DisconnectionError, InterfaceError, OperationalError, SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncEngine, create_async_engine
 from sqlalchemy.engine import CursorResult, Row
 from typing import Any, Dict, List, Optional, Union, overload, Literal
@@ -404,7 +404,17 @@ def save_parsed_ideas_atomic(
 def retry_on_connection_error(max_retries=3, delay=1):
     """
     Decorator to retry database operations on connection errors.
+
+    Only connection-level failures are retried: DisconnectionError, OperationalError,
+    InterfaceError, or any DBAPI error that invalidated the connection. A statement error
+    (syntax, missing table, constraint) fails the same way every time, so it is raised at
+    once instead of after two sleeps.
     """
+
+    def _is_connection_error(e: SQLAlchemyError) -> bool:
+        return isinstance(e, (DisconnectionError, OperationalError, InterfaceError)) or (
+            isinstance(e, DBAPIError) and bool(getattr(e, "connection_invalidated", False))
+        )
 
     def decorator(func):
         @wraps(func)
@@ -415,6 +425,8 @@ def retry_on_connection_error(max_retries=3, delay=1):
                 try:
                     return func(*args, **kwargs)
                 except (DisconnectionError, SQLAlchemyError) as e:
+                    if not _is_connection_error(e):
+                        raise
                     last_exception = e
                     if attempt < max_retries - 1:
                         logger.warning(
