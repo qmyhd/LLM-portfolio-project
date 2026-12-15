@@ -23,15 +23,22 @@ more than 30% in a day inside the window.
 --splits-only writes no bars. It covers every symbol in ohlcv_daily unless --symbols or
 --all-traded narrows it.
 
-In both of those modes a symbol that fails is logged and skipped; the run fails only when
-every symbol does.
+In both of those modes:
+  - a split is written only when the bars we store bear it out (see split_support); the others
+    are printed as "unconfirmed";
+  - each symbol Yahoo answered for gets a split_checks row, which is what unlocks vitals;
+  - crypto positions are left out by asset type as well as by name;
+  - a symbol that fails is skipped. The last line counts the outcomes, and the run exits 1 when
+    failures plus symbols Yahoo has no data for pass 10%.
 """
 
 import argparse
 import logging
 import math
 import sys
-from datetime import date, datetime, timedelta
+from bisect import bisect_left
+from collections.abc import Iterable
+from datetime import date, datetime, time, timedelta
 
 import pandas as pd
 
@@ -41,12 +48,21 @@ from sqlalchemy import text
 
 from src.db import execute_sql, transaction
 from src.market_data_service import _CRYPTO_SYMBOLS
-from src.yahoo_history import fetch_raw_daily_bars, fetch_splits, last_completed_session_date
+from src.market.quality import BIG_JUMP, near_split, size_of
+from src.trade_story.prices import ET, MAX_REF_GAP_DAYS
+from src.yahoo_history import NoYahooData, Split, fetch_raw_daily_bars, fetch_splits, last_completed_session_date
 
 log = logging.getLogger("backfill_yahoo_ohlcv")
 
 # Lower than the smallest common split (3-for-2 is -33%); a false alarm costs one Yahoo call.
 SPLIT_CHECK_MOVE = 0.30
+# A stored jump this many sessions from a listed split's date, and this close to its ratio (a
+# leveraged fund can move 20% on its split day), confirms it.
+SPLIT_SESSIONS = 2
+SPLIT_MATCH = 1.20
+# Stored dates can run a session early (see migration 081), over a weekend at most.
+PENDING_SLACK_DAYS = 4
+MAX_BAD_SHARE = 0.10
 
 
 def traded_symbols() -> list[str]:
@@ -60,13 +76,21 @@ def traded_symbols() -> list[str]:
     return sorted(syms)
 
 
-def held_symbols() -> set[str]:
-    """Symbols of open positions (one may have no `orders` row), minus crypto."""
+def position_symbols() -> tuple[set[str], set[str]]:
+    """(symbols of open positions, symbols that are crypto). A position may have no `orders` row.
+    Crypto goes by the position's asset type, open or closed, as well as by the name list: LTC
+    the coin would otherwise be looked up as LTC Properties."""
     rows = execute_sql(
-        "SELECT DISTINCT symbol FROM positions WHERE quantity <> 0 AND symbol IS NOT NULL",
-        fetch_results=True,
+        "SELECT symbol, asset_type, quantity FROM positions WHERE symbol IS NOT NULL", fetch_results=True
     )
-    return {r._mapping["symbol"] for r in rows or []} - _CRYPTO_SYMBOLS
+    held, crypto = set(), set()
+    for r in rows or []:
+        m = r._mapping
+        if m["symbol"] in _CRYPTO_SYMBOLS or (m["asset_type"] or "").lower().startswith("crypto"):
+            crypto.add(m["symbol"])
+        elif m["quantity"]:
+            held.add(m["symbol"])
+    return held - crypto, crypto
 
 
 def stored_symbols() -> list[str]:
@@ -94,6 +118,20 @@ def moved_symbols(start: date) -> set[str]:
             moved.add(prev_sym)
         prev_sym, prev = m["symbol"], close
     return moved - _CRYPTO_SYMBOLS
+
+
+def usable_closes(rows: Iterable[tuple[date, float]]) -> list[tuple[date, float]]:
+    return [(d, float(c)) for d, c in rows if math.isfinite(float(c)) and float(c) > 0]
+
+
+def stored_closes(symbol: str) -> list[tuple[date, float]]:
+    """Raw closes as stored, oldest first, without NaN or non-positive ones."""
+    rows = execute_sql(
+        "SELECT date, close FROM ohlcv_daily WHERE symbol = :s AND close IS NOT NULL ORDER BY date",
+        params={"s": symbol},
+        fetch_results=True,
+    )
+    return usable_closes((r._mapping["date"], r._mapping["close"]) for r in rows or [])
 
 
 def existing_dates(symbol: str, start: date) -> set[date]:
@@ -131,6 +169,11 @@ def stored_splits(symbol: str) -> set[date] | None:
     return {r._mapping["ex_date"] for r in rows or []}
 
 
+def checks_table_exists() -> bool:
+    rows = execute_sql("SELECT to_regclass('public.split_checks') IS NOT NULL AS ok", fetch_results=True)
+    return bool(rows and rows[0]._mapping["ok"])
+
+
 INSERT_BAR_SQL = (
     "INSERT INTO ohlcv_daily (symbol, date, open, high, low, close, volume, source) "
     "VALUES (:symbol, :date, :open, :high, :low, :close, :volume, 'yahoo') "
@@ -140,6 +183,10 @@ UPSERT_SPLIT_SQL = (
     "INSERT INTO stock_splits (symbol, ex_date, ratio, source) "
     "VALUES (:symbol, :ex, :ratio, 'yahoo') "
     "ON CONFLICT (symbol, ex_date) DO UPDATE SET ratio = EXCLUDED.ratio"
+)
+UPSERT_CHECK_SQL = (
+    "INSERT INTO split_checks (symbol, checked_at, listed_splits) VALUES (:symbol, :at, :listed) "
+    "ON CONFLICT (symbol) DO UPDATE SET checked_at = EXCLUDED.checked_at, listed_splits = EXCLUDED.listed_splits"
 )
 
 
@@ -172,8 +219,12 @@ def bar_rows(symbol: str, bars) -> list[dict]:
 
 def trading_calendar(start: date, end: date) -> list[date]:
     """SPY's sessions in [start, end]: what Yahoo returns now, plus what is stored."""
-    yahoo = fetch_raw_daily_bars("SPY", start, end)
-    days = set(yahoo["date"]) if not yahoo.empty else set()
+    try:
+        yahoo = fetch_raw_daily_bars("SPY", start, end)
+        days = set(yahoo["date"]) if not yahoo.empty else set()
+    except Exception as e:  # noqa: BLE001 - carry on, so the last line reports how bad it is
+        log.warning("no SPY calendar from Yahoo (%s); using stored SPY days", e)
+        days = set()
     days |= {d for d in existing_dates("SPY", start) if d <= end}
     return sorted(days)
 
@@ -191,58 +242,124 @@ def _write_splits(conn, symbol: str, splits) -> None:
     )
 
 
-def refresh_splits(symbol: str, apply: bool) -> dict:
-    """Record the splits Yahoo lists for `symbol`; no bars are read or written."""
+def split_support(closes: list[tuple[date, float]], split: Split) -> str:
+    """Do the raw closes we store (oldest first) bear out a split Yahoo lists? Yahoo may use our
+    symbol for something else, so its word alone is not enough.
+
+    'ignored'     it is not after the first stored bar, so it touches none of our prices
+    'pending'     there is no bar on or after its date yet
+    'confirmed'   a one-day jump within SPLIT_SESSIONS of its date is nearer to the ratio than to
+                  no change and within SPLIT_MATCH of it, or days are missing there and the
+                  change across them is nearer to the ratio than to no change
+    'unconfirmed' none of these"""
+    dates = [d for d, _ in closes]
+    if not dates or split.ex_date <= dates[0]:
+        return "ignored"
+    k = bisect_left(dates, split.ex_date)
+    if k == len(dates):
+        return "pending"
+    for i in range(max(1, k - SPLIT_SESSIONS), min(len(dates), k + SPLIT_SESSIONS + 1)):
+        change = math.log(closes[i][1] / closes[i - 1][1])
+        off = abs(change + math.log(split.ratio))  # a 2-for-1 split halves the price
+        if off >= abs(change):
+            continue
+        hole = (dates[i] - dates[i - 1]).days > MAX_REF_GAP_DAYS
+        near = abs((dates[i] - split.ex_date).days) <= MAX_REF_GAP_DAYS
+        if hole or (near and off <= math.log(SPLIT_MATCH)):
+            return "confirmed"
+    return "unconfirmed"
+
+
+def check_reaches(closes: list[tuple[date, float]], doubtful: list[Split], pending: list[Split]) -> datetime:
+    """How far this check can say "Yahoo lists no split for that jump": now, unless a listed split
+    we did not record may be the one. Then it stops on the day of the jump that split resembles,
+    or a few days before a split our bars have not reached. Vitals clear only earlier jumps."""
+    stops = [p.ex_date - timedelta(days=PENDING_SLACK_DAYS) for p in pending]
+    for (_, c0), (d, c1) in zip(closes, closes[1:], strict=False):
+        stops += [min(d, s.ex_date) for s in doubtful if size_of(c1 / c0) >= BIG_JUMP and near_split(s, d, c1 / c0)]
+    now = datetime.now(ET)
+    return min([now, *(datetime.combine(d, time.min, ET) for d in stops)])
+
+
+def refresh_splits(symbol: str, apply: bool, new_closes: list[tuple[date, float]] = ()) -> dict:
+    """Record the splits Yahoo lists for `symbol` that our stored bars bear out, and that it was
+    checked. `new_closes` are bars this run adds (a dry run has not stored them). Raises
+    NoYahooData, and writes nothing, when Yahoo returns no history."""
     known = stored_splits(symbol)
     if known is None:
         return {"symbol": symbol, "splits_skipped": "no stock_splits table"}
-    splits = fetch_splits(symbol)
-    if apply and splits:
+    listed = fetch_splits(symbol)
+    closes = sorted({**dict(new_closes), **dict(stored_closes(symbol))}.items())
+    by: dict[str, list[Split]] = {"confirmed": [], "unconfirmed": [], "pending": [], "ignored": []}
+    for s in listed:
+        by[split_support(closes, s)].append(s)
+    unconfirmed = by["unconfirmed"] + by["pending"]
+    for s in unconfirmed:
+        print(f"unconfirmed: {symbol} {s.ex_date} ratio {s.ratio}")
+    if apply:
+        with_checks = checks_table_exists()
         with transaction() as conn:
-            _write_splits(conn, symbol, splits)
+            if by["confirmed"]:
+                _write_splits(conn, symbol, by["confirmed"])
+            if with_checks:
+                at = check_reaches(closes, by["unconfirmed"], by["pending"])
+                conn.execute(text(UPSERT_CHECK_SQL), {"symbol": symbol, "at": at, "listed": len(listed)})
     return {
         "symbol": symbol,
-        "splits": [(str(s.ex_date), s.ratio) for s in splits],
-        "splits_to_write": sum(s.ex_date not in known for s in splits),
+        "splits": [(str(s.ex_date), s.ratio) for s in listed],
+        "unconfirmed": [(str(s.ex_date), s.ratio) for s in unconfirmed],
+        "splits_to_write": sum(s.ex_date not in known for s in by["confirmed"]),
     }
 
 
-def process_recent(symbol: str, calendar: list[date], start: date, end: date, apply: bool) -> dict:
-    """Nightly mode: fetch only from the first missing day in the window, never full history.
-    Splits are refreshed even when there are no bars to fetch."""
-    missing = recent_gaps(symbol, calendar, start)
-    if not missing:
-        return {"skipped": "complete", "to_insert": 0, **refresh_splits(symbol, apply)}
-    r = process(symbol, missing[0], end, apply, None)
-    if r.get("yahoo_bars") == 0:
-        log.info("%s: Yahoo returned no bars for %s..%s; skipped", symbol, missing[0], end)
-        r = {**r, **refresh_splits(symbol, apply), "skipped": "no yahoo data"}
-    r["missing"] = len(missing)
-    return r
-
-
-def process(symbol: str, start: date, end: date, apply: bool, only_missing_since: int | None) -> dict:
-    if only_missing_since is not None:
-        last = last_bar(symbol)
-        if last and last >= date.today() - timedelta(days=only_missing_since):
-            return {"symbol": symbol, "skipped": "recent", "to_insert": 0, "splits": []}
+def _fetch_new(symbol: str, start: date, end: date) -> tuple[dict, pd.DataFrame]:
+    """(what Yahoo has that we do not, for printing; those bars)."""
     bars = fetch_raw_daily_bars(symbol, start, end)
     if bars.empty:
-        return {"symbol": symbol, "yahoo_bars": 0, "to_insert": 0, "splits": [], "splits_to_write": 0}
-    have = existing_dates(symbol, start)
-    new = bars[~bars["date"].isin(have)]
-    splits = fetch_splits(symbol)
-    known = stored_splits(symbol)
-    new_splits = [s for s in splits if known is None or s.ex_date not in known]
-    result = {
+        return {"symbol": symbol, "yahoo_bars": 0, "to_insert": 0}, bars
+    new = bars[~bars["date"].isin(existing_dates(symbol, start))]
+    return {
         "symbol": symbol,
         "yahoo_bars": len(bars),
         "to_insert": len(new),
         "first": str(new["date"].min()) if len(new) else None,
         "last": str(new["date"].max()) if len(new) else None,
-        "splits": [(str(s.ex_date), s.ratio) for s in splits],
-        "splits_to_write": len(new_splits),
-    }
+    }, new
+
+
+def process_recent(symbol: str, calendar: list[date], start: date, end: date, apply: bool) -> dict:
+    """Nightly mode: fetch only from the first missing day in the window, never full history.
+    Splits are checked even when there are no bars to fetch."""
+    missing = recent_gaps(symbol, calendar, start)
+    if not missing:
+        return {"skipped": "complete", "to_insert": 0, **refresh_splits(symbol, apply)}
+    result, new = _fetch_new(symbol, missing[0], end)
+    if result["yahoo_bars"] == 0:
+        log.info("%s: Yahoo returned no bars for %s..%s; skipped", symbol, missing[0], end)
+        result["skipped"] = "no yahoo data"
+    rows = bar_rows(symbol, new)
+    if apply and rows:
+        with transaction() as conn:
+            conn.execute(text(INSERT_BAR_SQL), rows)
+        result["inserted"] = len(rows)
+    result.update(refresh_splits(symbol, apply, usable_closes((r["date"], r["close"]) for r in rows)))
+    result["missing"] = len(missing)
+    return result
+
+
+def process(symbol: str, start: date, end: date, apply: bool, only_missing_since: int | None) -> dict:
+    """Full-history mode: every bar and every split Yahoo lists."""
+    if only_missing_since is not None:
+        last = last_bar(symbol)
+        if last and last >= date.today() - timedelta(days=only_missing_since):
+            return {"symbol": symbol, "skipped": "recent", "to_insert": 0, "splits": []}
+    result, new = _fetch_new(symbol, start, end)
+    if result["yahoo_bars"] == 0:
+        return {**result, "splits": [], "splits_to_write": 0}
+    splits = fetch_splits(symbol)
+    known = stored_splits(symbol)
+    result["splits"] = [(str(s.ex_date), s.ratio) for s in splits]
+    result["splits_to_write"] = sum(known is None or s.ex_date not in known for s in splits)
     if apply:
         rows = bar_rows(symbol, new)
         with transaction() as conn:
@@ -252,6 +369,16 @@ def process(symbol: str, start: date, end: date, apply: bool, only_missing_since
                 _write_splits(conn, symbol, splits)
         result["inserted"] = len(rows)
     return result
+
+
+def summary_line(results: list[dict], no_data: list[str], failed: list[str], apply: bool) -> str:
+    """The run's last line. scripts/nightly_pipeline.py reads it."""
+    checked = [r for r in results if "splits" in r]
+    unconfirmed = sum(len(r["unconfirmed"]) for r in checked)
+    written = sum(r["splits_to_write"] for r in checked)
+    tail = str(written) if apply else f"0 (dry run, {written} to write)"
+    return (f"SPLIT CHECK: checked {len(checked)}, no data {len(no_data)}, failed {len(failed)}, "
+            f"unconfirmed {unconfirmed}, written {tail}")
 
 
 def main() -> int:
@@ -290,9 +417,19 @@ def main() -> int:
     if crypto:
         log.warning("skipping crypto symbols (Yahoo maps them to other assets): %s", ", ".join(crypto))
         symbols = [s for s in symbols if s not in _CRYPTO_SYMBOLS]
-    if args.splits_only and args.apply and stored_splits("SPY") is None:
-        print("stock_splits does not exist: apply migration 082 first. Nothing written.")
-        return 1
+    checks_splits = args.splits_only or args.recent_days is not None
+    held: set[str] = set()
+    coins: set[str] = set()
+    if args.splits_only:
+        if stored_splits("SPY") is None:
+            print("stock_splits does not exist: apply migration 082 first. Nothing written.")
+            return 1
+        if not checks_table_exists():
+            print("split_checks does not exist: apply migration 083 first. Nothing written.")
+            return 1
+    if checks_splits:
+        held, coins = position_symbols()
+        symbols = [s for s in symbols if s not in coins]
     calendar = None
     splits_for = set(symbols) if args.splits_only else set()  # splits, no bars
     if args.recent_days is not None:
@@ -300,12 +437,12 @@ def main() -> int:
         calendar = trading_calendar(start, end)
         if args.all_traded:
             moved = moved_symbols(start)
-            splits_for = (held_symbols() | moved) - set(symbols)
+            splits_for = (held | moved) - coins - set(symbols)
             # movers first: they are the likely splits, should the nightly step run out of time
             symbols = sorted({*symbols, *splits_for}, key=lambda s: (s not in moved, s))
     mode = "APPLY" if args.apply else "DRY RUN"
     print(f"{mode}: {len(symbols)} symbols, {start}..{end}")
-    failed = []
+    results, no_data, failed = [], [], []
     for sym in symbols:
         try:
             if sym in splits_for:
@@ -314,16 +451,24 @@ def main() -> int:
                 r = process_recent(sym, calendar, start, end, args.apply)
             else:
                 r = process(sym, start, end, args.apply, args.only_missing_since)
+        except NoYahooData as e:
+            log.error("%s: %s", sym, e)
+            (no_data if checks_splits else failed).append(sym)
+            continue
         except Exception as e:  # noqa: BLE001 - keep going per symbol
             log.error("%s failed: %s", sym, e)
             failed.append(sym)
             continue
         print(r)
+        results.append(r)
+    if no_data:
+        print(f"NO DATA symbols: {', '.join(no_data)}")
     if failed:
         print(f"FAILED symbols: {', '.join(failed)}")
-        tolerant = args.splits_only or calendar is not None
-        return 0 if tolerant and len(failed) < len(symbols) else 1
-    return 0
+    if not checks_splits:
+        return 1 if failed else 0
+    print(summary_line(results, no_data, failed, args.apply))
+    return 1 if len(failed) + len(no_data) > MAX_BAD_SHARE * len(symbols) else 0
 
 
 if __name__ == "__main__":

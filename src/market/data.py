@@ -6,15 +6,15 @@ import math
 import threading
 import time
 from collections import defaultdict
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta
 
 from src.db import execute_sql
 from src.market_data_service import _CRYPTO_SYMBOLS
-from src.trade_story.prices import adjust_factor, load_splits
+from src.trade_story.prices import ET, adjust_factor, load_splits
 from src.yahoo_history import Split
 
 from .bars import MBar, clean_bars
-from .quality import comparable_from, is_stale, usable_from
+from .quality import SplitCheck, bad_prices, comparable_from, is_stale, usable_from
 from .rs import rs_score
 
 UNIVERSE_TTL = 6 * 3600.0
@@ -25,13 +25,32 @@ _uni: tuple[float, dict[str, float]] | None = None
 
 
 def splits_loaded() -> bool:
-    """False when stock_splits is missing (migration 082) or still empty (its backfill has not
-    run). Neither means "no splits", so no vitals may be computed."""
-    exists = execute_sql("SELECT to_regclass('public.stock_splits') IS NOT NULL AS ok", {}, fetch_results=True)
+    """False until some symbol's splits have been read from Yahoo: stock_splits (migration 082)
+    or split_checks (083) is missing, or split_checks is empty. Rows in stock_splits alone prove
+    nothing, and none of these means "no splits", so no vitals may be computed."""
+    exists = execute_sql(
+        "SELECT to_regclass('public.stock_splits') IS NOT NULL "
+        "AND to_regclass('public.split_checks') IS NOT NULL AS ok",
+        {},
+        fetch_results=True,
+    )
     if not exists or not exists[0]._mapping["ok"]:
         return False
-    rows = execute_sql("SELECT EXISTS (SELECT 1 FROM stock_splits) AS ok", {}, fetch_results=True)
+    rows = execute_sql("SELECT EXISTS (SELECT 1 FROM split_checks) AS ok", {}, fetch_results=True)
     return bool(rows and rows[0]._mapping["ok"])
+
+
+def _market_date(checked_at: datetime) -> date:
+    return checked_at.astimezone(ET).date()
+
+
+def load_split_check(symbol: str) -> SplitCheck:
+    """The symbol's splits on record and how far its last Yahoo check reaches."""
+    rows = execute_sql(
+        "SELECT checked_at FROM split_checks WHERE symbol = :symbol", {"symbol": symbol}, fetch_results=True
+    )
+    on = _market_date(rows[0]._mapping["checked_at"]) if rows else None
+    return SplitCheck(on, tuple(load_splits(symbol)))
 
 
 def load_bars(symbol: str) -> list[MBar]:
@@ -60,17 +79,19 @@ def load_bars(symbol: str) -> list[MBar]:
 
 
 def universe_scores_from(
-    closes: dict[str, list[tuple[date, float]]], splits: dict[str, list[Split]]
+    closes: dict[str, list[tuple[date, float]]], splits: dict[str, list[Split]], checks: dict[str, date]
 ) -> dict[str, float]:
     """RS score per symbol. Left out: crypto, symbols that stopped updating, symbols with no bar
     near an anchor date, and symbols whose past year holds a jump that looks like an unrecorded
-    split. Pure; `load_universe_scores` feeds it."""
+    split or a big change across a hole. `checks`: market date of each symbol's Yahoo check. Pure; `load_universe_scores` feeds it."""
     series = {}
     for sym, raw in closes.items():
         if sym.upper() in _CRYPTO_SYMBOLS:
             continue
         sp = splits.get(sym, [])
         s = [(d, c * adjust_factor(sp, d)) for d, c in raw if math.isfinite(c) and c > 0]
+        bad = {j.i for j in bad_prices(s)}
+        s = [x for i, x in enumerate(s) if i not in bad]
         if s:
             series[sym] = s
     sessions = [d for d, _ in series["SPY"]] if "SPY" in series else sorted({d for s in series.values() for d, _ in s})
@@ -78,17 +99,19 @@ def universe_scores_from(
     for sym, s in series.items():
         if is_stale(s[-1][0], sessions):
             continue
-        if usable_from(s)[1]:
+        start, blocked = usable_from(s, SplitCheck(checks.get(sym), tuple(splits.get(sym, []))))
+        if blocked:
             continue
-        start = comparable_from(s)
-        sc = rs_score([d for d, _ in s[start:]], [c for _, c in s[start:]])
+        s = s[start:]
+        s = s[comparable_from(s):]
+        sc = rs_score([d for d, _ in s], [c for _, c in s])
         if sc is not None:
             scores[sym] = sc
     return scores
 
 
 def _query_universe_scores() -> dict[str, float]:
-    """One close query + one splits query."""
+    """One query each for closes, splits and split checks."""
     since = date.today() - timedelta(days=UNIVERSE_DAYS)
     rows = execute_sql(
         "SELECT symbol, date, close FROM ohlcv_daily WHERE date >= :since AND close IS NOT NULL "
@@ -105,7 +128,11 @@ def _query_universe_scores() -> dict[str, float]:
     for r in sp_rows:
         m = r._mapping
         splits[m["symbol"]].append(Split(m["ex_date"], float(m["ratio"])))
-    return universe_scores_from(closes, splits)
+    checks = {
+        r._mapping["symbol"]: _market_date(r._mapping["checked_at"])
+        for r in execute_sql("SELECT symbol, checked_at FROM split_checks", {}, fetch_results=True)
+    }
+    return universe_scores_from(closes, splits, checks)
 
 
 def load_universe_scores(force: bool = False) -> dict[str, float]:

@@ -2,14 +2,28 @@
 
 from __future__ import annotations
 
-from datetime import date
+from datetime import date, timedelta
+
+from src.trade_story.prices import MAX_REF_GAP_DAYS
 
 from . import indicators as ix
 from .bars import MBar, clean_bars
 from .earnings import countdown
 from .patterns import strat_tags, three_line_strike
 from .pullbacks import HORIZON, dot_stats
-from .quality import YEAR, Jump, closes_of, comparable_from, find_jumps, is_stale, run_starts, usable_from
+from .quality import (
+    UNCHECKED,
+    YEAR,
+    Jump,
+    SplitCheck,
+    bad_prices,
+    closes_of,
+    comparable_from,
+    find_jumps,
+    is_stale,
+    run_starts,
+    usable_from,
+)
 from .rs import rs_rank, rs_rating, rs_score
 from .stretch import stretch, stretch_label
 from .trend import trend
@@ -61,33 +75,49 @@ def _short(n: int) -> dict:
 def _withheld(n: int, j: Jump) -> dict:
     return {
         "enough": False, "status": "withheld", "bars": n,
-        "reason": f"Vitals are held back: the price {_change(j)} on {j.on.isoformat()}, which looks like a {j.split} "
-                  "missing from our split data, so the numbers could be badly wrong.",
+        "reason": f"Vitals are held back: the price {_change(j)} on {j.on.isoformat()}, which looks like {j.split}. "
+                  "It is either a split we have not recorded or a real move, and this clears after the next "
+                  "nightly split check.",
     }
 
 
-def _cautions(bars: list[MBar], recent: list[MBar], stale: bool) -> list[str]:
-    """Plain sentences for: old prices, a hole in the past year, a very large move. Usually none."""
+def _cautions(
+    bars: list[MBar], recent: list[MBar], stale: bool, bad: list[Jump], check: SplitCheck, year_known: bool
+) -> list[str]:
+    """Plain sentences for: old prices, a hole in the past year, a bad price, a very large move.
+    Usually none."""
     last, out = bars[-1].d, []
-    jumps = [j for j in find_jumps(closes_of(bars)) if j.on > last - YEAR]
+    jumps = [j for j in find_jumps(closes_of(bars), check) if j.on > last - YEAR - timedelta(days=MAX_REF_GAP_DAYS)]
     if stale:
         out.append(
             f"Prices stop at {last.isoformat()}, so these numbers describe that day. RS, the market "
             "comparison and new pullback dots are left out."
         )
-    if len(recent) < len(bars) and recent[0].d > last - YEAR:
+    jumped = None if year_known else next((j for j in reversed(jumps) if j.hole), None)
+    if jumped:
+        out.append(
+            f"No prices are stored between {jumped.before.isoformat()} and {jumped.on.isoformat()}, and the price "
+            f"{_change(jumped)} across that gap, which could hide a split. RS, the past year and averages that "
+            "reach across it are left out."
+        )
+    if len(recent) < len(bars) and recent[0].d > last - YEAR and not (jumped and jumped.on == recent[0].d):
         out.append(
             f"No prices are stored between {bars[-len(recent) - 1].d.isoformat()} and {recent[0].d.isoformat()}. "
             "Averages, RS and returns that need prices from that gap are left out."
         )
-    if any(j.hole for j in jumps):
-        out.append("The price change across the gap could be a split, so RS and the past year are left out too.")
+    bad = [j for j in bad if j.on > last - YEAR]
+    if bad:
+        out.append(
+            f"The price {_change(bad[-1])} on {bad[-1].on.isoformat()} and was back the next session, so that day "
+            "is left out as a bad price."
+        )
     big = [j for j in jumps if not j.hole]
     if big:
-        out.append(
-            f"The price {_change(big[-1])} on {big[-1].on.isoformat()}. If that was a split and not a real move, "
-            "the numbers here are wrong."
-        )
+        j = next((j for j in reversed(big) if not j.checked), big[-1])
+        out.append(f"The price {_change(j)} on {j.on.isoformat()}. " + (
+            "Yahoo lists no split for it, so it is treated as a real move." if j.checked
+            else "If that was a split and not a real move, the numbers here are wrong."
+        ))
     return out
 
 
@@ -107,18 +137,22 @@ def compute_vitals(
     universe_scores: list[float] | None = None,
     next_earnings: date | None = None,
     today: date | None = None,
+    check: SplitCheck = UNCHECKED,
 ) -> dict:
     """All vitals for one symbol, oldest bar first. `universe_scores` are the RS scores of the
     OTHER names; `spy` is None on SPY's own page. `enough` is False, with a `status` and a
     one-sentence `reason` and no numbers, under MIN_BARS bars or when the past year holds a jump
-    that looks like an unrecorded split.
+    that looks like an unrecorded split and `check` (the symbol's last Yahoo check) does not clear it.
 
     Moving numbers (averages, ATR, trend, volume, patterns, 52-week high) use only the bars
     since the last hole; year-long comparisons find their start by calendar date."""
     bars = clean_bars(bars)
     if len(bars) < MIN_BARS:
         return _short(len(bars))
-    start, blocked = usable_from(closes_of(bars))
+    bad = bad_prices(closes_of(bars))
+    dropped = {j.i for j in bad}
+    bars = [b for i, b in enumerate(bars) if i not in dropped]
+    start, blocked = usable_from(closes_of(bars), check)
     if blocked:
         return _withheld(len(bars), blocked)
     bars = bars[start:]
@@ -136,6 +170,7 @@ def compute_vitals(
     spy = [b for b in spy if b.d <= last.d]
     if stale or (spy and usable_from(closes_of(spy))[1]):
         spy = []
+    spy = spy[comparable_from(closes_of(spy)):]
     smas = {n: ix.sma_at(closes, n, len(closes) - 1) for n in (10, 20, 50, 200)}
     atr = ix.atr_series(recent)[-1]
     t = trend(recent)
@@ -159,7 +194,7 @@ def compute_vitals(
         "status": "ok",
         "reason": None,
         "stale": stale,
-        "cautions": _cautions(bars, recent, stale),
+        "cautions": _cautions(bars, recent, stale, bad, check, ret1y is not None),
         "asOf": last.d.isoformat(),
         "bars": len(bars),
         "close": c,

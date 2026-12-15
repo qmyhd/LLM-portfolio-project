@@ -18,6 +18,17 @@ from src.market_data_service import _yf_symbol
 
 Split = NamedTuple("Split", [("ex_date", date), ("ratio", float)])
 
+
+class NoYahooData(Exception):
+    """Yahoo returned no price history, which is also what yfinance returns on most errors. It
+    says nothing about splits."""
+
+
+def _yahoo_symbol(symbol: str) -> str:
+    """Our symbol as Yahoo spells it: share classes use a dash (BRK.B is BRK-B there)."""
+    return _yf_symbol(symbol).replace(".", "-")
+
+
 COLUMNS = ["symbol", "date", "open", "high", "low", "close", "volume"]
 _PRICE_COLS = ["open", "high", "low", "close"]
 
@@ -31,7 +42,7 @@ def _local_dates(index: pd.DatetimeIndex) -> list[date]:
 
 def _splits_from_history(hist: pd.DataFrame) -> list[Split]:
     if hist is None or hist.empty or "Stock Splits" not in hist.columns:
-        return []
+        raise NoYahooData("Yahoo returned no price history")
     col = hist["Stock Splits"]
     dates = _local_dates(hist.index)
     return [
@@ -42,8 +53,9 @@ def _splits_from_history(hist: pd.DataFrame) -> list[Split]:
 
 
 def fetch_splits(symbol: str) -> list[Split]:
-    """All splits Yahoo knows for ``symbol`` (ratio = new shares per old)."""
-    hist = yf.Ticker(_yf_symbol(symbol)).history(
+    """All splits Yahoo knows for ``symbol`` (ratio = new shares per old). An empty list means
+    Yahoo has a history with no splits in it; no history at all raises ``NoYahooData``."""
+    hist = yf.Ticker(_yahoo_symbol(symbol)).history(
         period="max", interval="1d", auto_adjust=False, actions=True
     )
     return _splits_from_history(hist)
@@ -89,7 +101,7 @@ def fetch_raw_daily_bars(
     end = min(end, last_completed_session_date(now))
     if end < start:
         return pd.DataFrame(columns=COLUMNS)
-    ticker = yf.Ticker(_yf_symbol(symbol))
+    ticker = yf.Ticker(_yahoo_symbol(symbol))
     hist = ticker.history(
         start=start.isoformat(),
         end=(end + timedelta(days=1)).isoformat(),

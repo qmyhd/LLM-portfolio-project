@@ -24,6 +24,7 @@ Use: sudo systemctl start nightly-pipeline.service
 import json
 import logging
 import os
+import re
 import subprocess
 import sys
 from datetime import date, datetime, timedelta
@@ -303,6 +304,21 @@ def log_stale_held_symbols(today: date) -> int | None:
         return None
 
 
+def _log_split_check(raw: str) -> bool:
+    """Log the last "SPLIT CHECK:" line of backfill_yahoo_ohlcv.py; True (and a WARNING) if any
+    symbol failed or had no data, or the line is missing."""
+    line = next((s for s in reversed(raw.splitlines()) if s.startswith("SPLIT CHECK:")), None)
+    if line is None:
+        logger.warning("⚠️ Yahoo gap-fill ended without its SPLIT CHECK line")
+        return True
+    counts = [int(n) for n in re.findall(r"(?:no data|failed) (\d+)", line)]
+    if sum(counts):
+        logger.warning("⚠️ %s", line)
+        return True
+    logger.info(line)
+    return False
+
+
 def main():
     """Run the nightly pipeline."""
     start_time = datetime.now()
@@ -347,11 +363,14 @@ def main():
     # Step 1b-2: Yahoo gap-fill (non-critical; Databento stays canonical)
     logger.info("\n📊 Step 1b-2: Yahoo Gap-Fill")
     try:
+        yahoo_output: list[str] = []
         results["yahoo_gapfill"] = run_script(
             "scripts/backfill_yahoo_ohlcv.py",
             args=["--all-traded", "--recent-days", "10", "--apply"],
             timeout=600,  # one Yahoo split check per traded, held or sharply moved symbol
+            output=yahoo_output,
         )
+        _log_split_check("".join(yahoo_output))
     except Exception as e:
         logger.warning(f"Yahoo gap-fill exception (non-critical): {e}")
         results["yahoo_gapfill"] = False

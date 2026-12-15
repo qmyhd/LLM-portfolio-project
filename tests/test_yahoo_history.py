@@ -3,7 +3,9 @@ from unittest.mock import MagicMock, patch
 
 import pandas as pd
 
-from src.yahoo_history import Split, fetch_raw_daily_bars, fetch_splits, unadjust
+import pytest
+
+from src.yahoo_history import NoYahooData, Split, fetch_raw_daily_bars, fetch_splits, unadjust
 
 
 def _frame():
@@ -69,12 +71,36 @@ def test_fetch_raw_daily_bars_normalises_dates_and_unadjusts():
     assert list(df.columns) == ["symbol", "date", "open", "high", "low", "close", "volume"]
 
 
-def test_fetch_splits_reads_column_and_empty():
+def test_fetch_splits_reads_column():
     tk = MagicMock()
     tk.history.return_value = _hist()
     with patch("src.yahoo_history.yf.Ticker", return_value=tk):
         assert fetch_splits("X") == [Split(date(2026, 1, 6), 0.1)]
-    tk.history.return_value = pd.DataFrame()
+    tk.history.return_value = _hist().assign(**{"Stock Splits": 0.0})
     with patch("src.yahoo_history.yf.Ticker", return_value=tk):
-        assert fetch_splits("X") == []
-    assert fetch_raw_daily_bars  # imported
+        assert fetch_splits("X") == []  # a real history with no splits in it
+
+
+@pytest.mark.parametrize("hist", [None, pd.DataFrame(), _hist().drop(columns="Stock Splits")])
+def test_no_history_is_an_error_not_no_splits(hist):
+    """yfinance returns an empty frame on most errors."""
+    tk = MagicMock()
+    tk.history.return_value = hist
+    with patch("src.yahoo_history.yf.Ticker", return_value=tk), pytest.raises(NoYahooData):
+        fetch_splits("X")
+
+
+def test_bars_are_never_unadjusted_with_an_unknown_split_list():
+    tk = MagicMock()
+    tk.history.side_effect = [_hist(), pd.DataFrame()]
+    with patch("src.yahoo_history.yf.Ticker", return_value=tk), pytest.raises(NoYahooData):
+        fetch_raw_daily_bars("X", date(2026, 1, 1), date(2026, 1, 10))
+
+
+def test_dots_become_dashes_for_yahoo_only():
+    tk = MagicMock()
+    tk.history.return_value = _hist()
+    with patch("src.yahoo_history.yf.Ticker", return_value=tk) as T:
+        df = fetch_raw_daily_bars("BRK.B", date(2026, 1, 1), date(2026, 1, 10))
+    assert {c.args for c in T.call_args_list} == {("BRK-B",)}
+    assert set(df["symbol"]) == {"BRK.B"}

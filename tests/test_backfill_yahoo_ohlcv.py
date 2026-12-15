@@ -10,7 +10,7 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "scripts"))
 import backfill_yahoo_ohlcv as bk  # noqa: E402
-from src.yahoo_history import Split, fetch_raw_daily_bars, last_completed_session_date  # noqa: E402
+from src.yahoo_history import NoYahooData, Split, fetch_raw_daily_bars, last_completed_session_date  # noqa: E402
 
 ET = ZoneInfo("America/New_York")
 
@@ -178,7 +178,7 @@ def test_recent_days_mode_never_fails_on_an_empty_symbol(monkeypatch, capsys):
     monkeypatch.setattr(sys, "argv", ["x", "--all-traded", "--recent-days", "10", "--apply"])
     monkeypatch.setattr(bk._script_env, "bootstrap", lambda: None)
     monkeypatch.setattr(bk, "traded_symbols", lambda: ["GONE", "RKLB", "SPY"])
-    monkeypatch.setattr(bk, "held_symbols", set)
+    monkeypatch.setattr(bk, "position_symbols", lambda: (set(), set()))
     monkeypatch.setattr(bk, "moved_symbols", lambda start: set())
     monkeypatch.setattr(bk, "trading_calendar", lambda start, end: _days(9, 10))
     monkeypatch.setattr(bk, "last_completed_session_date", lambda: date(2026, 11, 10))
@@ -201,59 +201,191 @@ def test_trading_calendar_is_spy_from_yahoo_and_stored():
         assert bk.trading_calendar(date(2026, 11, 9), date(2026, 11, 11)) == _days(9, 10, 11)
 
 
-# --- split refresh (vitals review, finding 1a) -------------------------------------------
+# --- split checks (vitals review 1a; round 2 N3, N4) --------------------------------------
+NOV = [date(2026, 11, d) for d in (2, 3, 4, 5, 6, 9, 10, 11, 12, 13)]
+
+
 def _row(**kw):
     return MagicMock(_mapping=kw)
 
 
-def _split_writes(conn):
-    return [c.args[1] for c in conn.execute.call_args_list if "stock_splits" in str(c.args[0])]
+def closes(*values, days=NOV):
+    return list(zip(days, values, strict=False))
 
 
-def test_recent_mode_records_a_split_when_no_bars_are_missing(env):
+def halved_at(i, n=10):
+    return closes(*[100.0] * i, *[50.0] * (n - i))
+
+
+def writes(conn, table):
+    return [c.args[1] for c in conn.execute.call_args_list if f"INTO {table}" in str(c.args[0])]
+
+
+@pytest.fixture
+def db(env):
+    """The tables exist, nothing is recorded, and stored prices halve on 2026-11-06."""
     conn, fb, _ = env
-    with patch.object(bk, "existing_dates", return_value=set(_days(9, 10))), \
-         patch.object(bk, "stored_splits", return_value=set()):
-        r = bk.process_recent("X", _days(9, 10), date(2026, 11, 9), date(2026, 11, 10), True)
+    with patch.object(bk, "stored_splits", return_value=set()), \
+         patch.object(bk, "checks_table_exists", return_value=True), \
+         patch.object(bk, "stored_closes", return_value=halved_at(4)) as sc, \
+         patch.object(bk, "fetch_splits", return_value=[Split(NOV[4], 2.0)]) as fs:
+        yield conn, fb, sc, fs
+
+
+def test_recent_mode_records_a_split_when_no_bars_are_missing(db):
+    conn, fb, _, _ = db
+    with patch.object(bk, "existing_dates", return_value=set(NOV)):
+        r = bk.process_recent("X", NOV, NOV[0], NOV[-1], True)
     fb.assert_not_called()
     assert r["skipped"] == "complete" and r["splits_to_write"] == 1
-    assert _split_writes(conn) == [[{"symbol": "X", "ex": date(2026, 1, 6), "ratio": 0.1}]]
+    assert writes(conn, "stock_splits") == [[{"symbol": "X", "ex": NOV[4], "ratio": 2.0}]]
+    assert not writes(conn, "ohlcv_daily")
+    [check] = writes(conn, "split_checks")
+    assert check["symbol"] == "X" and check["listed"] == 1
+    assert abs((datetime.now(ET) - check["at"]).total_seconds()) < 60
 
 
-def test_recent_mode_records_a_split_when_yahoo_has_no_bars_yet(env):
-    conn, fb, _ = env
+def test_recent_mode_records_a_split_when_yahoo_has_no_bars_yet(db):
+    conn, fb, _, _ = db
     fb.return_value = pd.DataFrame(columns=["symbol", "date", "open", "high", "low", "close", "volume"])
-    with patch.object(bk, "stored_splits", return_value=set()):
-        r = bk.process_recent("X", _days(9, 10), date(2026, 11, 9), date(2026, 11, 10), True)
+    r = bk.process_recent("X", NOV, NOV[0], NOV[-1], True)
     assert r["skipped"] == "no yahoo data" and r["splits_to_write"] == 1
-    assert len(_split_writes(conn)) == 1
+    assert len(writes(conn, "stock_splits")) == 1
 
 
-def test_refresh_splits_dry_run_writes_nothing(env):
-    conn, _, _ = env
-    with patch.object(bk, "stored_splits", return_value=set()):
-        r = bk.refresh_splits("X", False)
-    assert r == {"symbol": "X", "splits": [("2026-01-06", 0.1)], "splits_to_write": 1}
+@pytest.mark.parametrize("apply", [False, True])
+def test_bars_filled_by_the_same_run_can_confirm_a_split(db, apply):
+    conn, fb, sc, _ = db
+    sc.return_value = closes(100.0, 100.0, 100.0, 100.0)
+    fb.return_value = pd.DataFrame({"symbol": "X", "date": NOV[4:6], "open": 50.0, "high": 50.0, "low": 50.0,
+                                    "close": 50.0, "volume": 1.0})
+    with patch.object(bk, "existing_dates", return_value=set(NOV[:4])):
+        r = bk.process_recent("X", NOV[:6], NOV[0], NOV[5], apply)
+    assert r["splits_to_write"] == 1 and r["unconfirmed"] == [] and r["to_insert"] == 2
+    assert bool(conn.execute.call_args_list) is apply
+
+
+def test_dry_runs_write_nothing(db):
+    conn, fb, _, _ = db
+    assert bk.refresh_splits("X", False)["splits_to_write"] == 1
+    bk.process_recent("X", NOV, NOV[0], NOV[-1], False)
+    fb.return_value = pd.DataFrame(columns=["symbol", "date", "open", "high", "low", "close", "volume"])
+    bk.process_recent("X", NOV, NOV[0], NOV[-1], False)
     conn.execute.assert_not_called()
 
 
-def test_refresh_splits_without_the_table_does_not_call_yahoo(env):
-    conn, _, _ = env
-    r = bk.refresh_splits("X", True)  # env: stored_splits returns None
+def test_empty_yahoo_history_writes_nothing_not_even_a_check(db):
+    conn, _, _, fs = db
+    fs.side_effect = NoYahooData("empty")
+    with pytest.raises(NoYahooData):
+        bk.refresh_splits("X", True)
+    conn.execute.assert_not_called()
+
+
+def test_a_history_without_splits_is_a_check(db):
+    conn, _, _, fs = db
+    fs.return_value = []
+    bk.refresh_splits("X", True)
+    assert not writes(conn, "stock_splits") and writes(conn, "split_checks")[0]["listed"] == 0
+
+
+def test_without_the_splits_table_yahoo_is_not_called(db):
+    conn, _, _, fs = db
+    with patch.object(bk, "stored_splits", return_value=None):
+        r = bk.refresh_splits("X", True)
     assert r["splits_skipped"] and "splits" not in r
-    bk.fetch_splits.assert_not_called()
+    fs.assert_not_called()
     conn.execute.assert_not_called()
 
 
-def test_held_symbols_are_open_positions_without_crypto():
-    with patch.object(bk, "execute_sql", return_value=[_row(symbol="NVDA"), _row(symbol="BTC")]) as ex:
-        assert bk.held_symbols() == {"NVDA"}
-    assert "positions" in ex.call_args.args[0] and "quantity" in ex.call_args.args[0]
+def test_without_the_checks_table_splits_are_still_recorded(db):
+    conn, _, _, _ = db
+    with patch.object(bk, "checks_table_exists", return_value=False):
+        bk.refresh_splits("X", True)
+    assert writes(conn, "stock_splits") and not writes(conn, "split_checks")
+
+
+def test_an_unconfirmed_split_is_printed_and_never_written(db, capsys):
+    conn, _, sc, _ = db
+    sc.return_value = closes(*[100.0] * 10)  # e.g. LTC the coin against Yahoo's LTC Properties
+    r = bk.refresh_splits("LTC", True)
+    assert r["unconfirmed"] == [(str(NOV[4]), 2.0)] and r["splits_to_write"] == 0
+    assert not writes(conn, "stock_splits")
+    assert "unconfirmed: LTC 2026-11-06 ratio 2.0" in capsys.readouterr().out
+
+
+HOLE = [date(2026, 5, d) for d in (4, 5, 6)] + NOV
+
+
+@pytest.mark.parametrize(
+    ("stored", "split", "want"),
+    [
+        (halved_at(4), Split(NOV[4], 2.0), "confirmed"),
+        (halved_at(4), Split(NOV[6], 2.0), "confirmed"),  # two sessions late
+        (halved_at(4), Split(NOV[2], 2.0), "confirmed"),  # two sessions early
+        (halved_at(4), Split(NOV[7], 2.0), "unconfirmed"),  # three
+        (halved_at(4), Split(NOV[4], 10.0), "unconfirmed"),  # wrong size
+        (halved_at(4), Split(NOV[4], 0.5), "unconfirmed"),  # wrong way
+        (closes(10.0, 10.0, 10.0, 200.0, 200.0), Split(NOV[3], 0.05), "confirmed"),  # 1-for-20 reverse
+        (closes(*[100.0] * 4, *[66.0] * 6), Split(NOV[4], 1.5), "confirmed"),
+        (closes(*[100.0] * 10), Split(NOV[4], 1.5), "unconfirmed"),
+        (halved_at(4), Split(NOV[0], 3.0), "ignored"),  # on the first stored bar
+        (halved_at(4), Split(date(2020, 1, 1), 3.0), "ignored"),
+        (halved_at(4), Split(date(2026, 11, 20), 3.0), "pending"),  # no bar after it yet
+        ([], Split(NOV[4], 2.0), "ignored"),
+        # 100 before a six-month hole, then 35: nearer to a quarter than to no change; 80 is not
+        (closes(100.0, 100.0, 100.0, *[35.0] * 10, days=HOLE), Split(date(2026, 8, 3), 4.0), "confirmed"),
+        (closes(100.0, 100.0, 100.0, *[80.0] * 10, days=HOLE), Split(date(2026, 8, 3), 4.0), "unconfirmed"),
+    ],
+)
+def test_split_support(stored, split, want):
+    assert bk.split_support(stored, split) == want
+
+
+def test_a_check_does_not_cover_a_jump_an_unconfirmed_split_may_explain(db):
+    """Yahoo dates the same 2-for-1 five sessions after our prices halved: too far apart to record,
+    too alike to call the jump real."""
+    conn, _, _, fs = db
+    fs.return_value = [Split(NOV[9], 2.0)]
+    bk.refresh_splits("X", True)
+    at = writes(conn, "split_checks")[0]["at"]
+    assert not writes(conn, "stock_splits")
+    assert at.astimezone(ET).date() == NOV[4]  # vitals clears only jumps before this day
+
+
+def test_a_check_stops_short_of_a_split_with_no_bars_yet(db):
+    conn, _, sc, fs = db
+    sc.return_value = closes(*[100.0] * 10)
+    fs.return_value = [Split(date(2026, 11, 16), 2.0)]
+    bk.refresh_splits("X", True)
+    assert writes(conn, "split_checks")[0]["at"].astimezone(ET).date() == date(2026, 11, 12)
+
+
+def test_an_unrelated_unconfirmed_split_does_not_hold_the_check_back(db):
+    conn, _, _, fs = db
+    fs.return_value = [Split(NOV[6], 10.0)]
+    bk.refresh_splits("X", True)
+    assert (datetime.now(ET) - writes(conn, "split_checks")[0]["at"]).total_seconds() < 60
+
+
+def test_full_history_mode_still_writes_what_yahoo_lists(db):
+    conn, _, sc, _ = db
+    sc.return_value = closes(*[100.0] * 10)
+    bk.process("X", NOV[0], NOV[-1], True, None)
+    assert writes(conn, "stock_splits") and not writes(conn, "split_checks")
+
+
+def test_positions_are_split_into_held_and_crypto_by_type_and_name():
+    rows = [_row(symbol="NVDA", asset_type="Common Stock", quantity=3), _row(symbol="BTC", asset_type=None, quantity=1),
+            _row(symbol="LTC", asset_type="Cryptocurrency", quantity=2), _row(symbol="UNI", asset_type="crypto", quantity=0),
+            _row(symbol="SOLD", asset_type="Common Stock", quantity=0), _row(symbol="SHRT", asset_type=None, quantity=-5)]
+    with patch.object(bk, "execute_sql", return_value=rows):
+        assert bk.position_symbols() == ({"NVDA", "SHRT"}, {"LTC", "UNI", "BTC"})
 
 
 def test_moved_symbols_over_30_percent_including_the_window_edge():
-    def s(sym, *closes):
-        return [_row(symbol=sym, date=d, close=c) for d, c in zip(_days(6, 9, 10), closes, strict=True)]
+    def s(sym, *values):
+        return [_row(symbol=sym, date=d, close=c) for d, c in zip(_days(6, 9, 10), values, strict=True)]
 
     nan = float("nan")
     rows = (s("EDGE", 100, 50, 50) + s("UP", 10, 10, 200) + s("CALM", 100, 71, 90) + s("BTC", 100, 10, 10)
@@ -268,11 +400,12 @@ def cli(monkeypatch):
     """main() with every database read and every Yahoo call replaced."""
     seen = []
     monkeypatch.setattr(bk._script_env, "bootstrap", lambda: None)
-    monkeypatch.setattr(bk, "traded_symbols", lambda: ["AAA", "MOVE", "SPY"])
-    monkeypatch.setattr(bk, "held_symbols", lambda: {"AAA", "HELD"})
-    monkeypatch.setattr(bk, "moved_symbols", lambda start: {"MOVE", "OTHER"})
-    monkeypatch.setattr(bk, "stored_symbols", lambda: ["AAA", "OLD", "SPY"])
+    monkeypatch.setattr(bk, "traded_symbols", lambda: ["AAA", "LTC", "MOVE", "SPY"])
+    monkeypatch.setattr(bk, "position_symbols", lambda: ({"AAA", "HELD"}, {"LTC"}))
+    monkeypatch.setattr(bk, "moved_symbols", lambda start: {"MOVE", "OTHER", "LTC"})
+    monkeypatch.setattr(bk, "stored_symbols", lambda: ["AAA", "LTC", "OLD", "SPY"])
     monkeypatch.setattr(bk, "stored_splits", lambda s: set())
+    monkeypatch.setattr(bk, "checks_table_exists", lambda: True)
     monkeypatch.setattr(bk, "trading_calendar", lambda start, end: _days(9, 10))
     monkeypatch.setattr(bk, "last_completed_session_date", lambda: date(2026, 11, 10))
     monkeypatch.setattr(bk, "process", lambda sym, *a: seen.append(("full", sym)) or {"symbol": sym})
@@ -286,7 +419,7 @@ def cli(monkeypatch):
     return run, seen
 
 
-def test_nightly_covers_held_and_moved_symbols_movers_first(cli):
+def test_nightly_covers_held_and_moved_symbols_movers_first_without_crypto(cli):
     run, seen = cli
     assert run("--all-traded", "--recent-days", "10", "--apply") == 0
     assert seen == [("recent", "MOVE"), ("splits", "OTHER", True),
@@ -295,14 +428,15 @@ def test_nightly_covers_held_and_moved_symbols_movers_first(cli):
 
 def test_nightly_with_named_symbols_touches_only_those(cli):
     run, seen = cli
-    assert run("--symbols", "AAA", "--recent-days", "10") == 0
+    assert run("--symbols", "AAA,LTC", "--recent-days", "10") == 0
     assert seen == [("recent", "AAA")]
 
 
-def test_full_history_mode_is_unchanged(cli):
+def test_full_history_mode_is_unchanged(cli, capsys):
     run, seen = cli
     assert run("--all-traded", "--apply") == 0
-    assert seen == [("full", "AAA"), ("full", "MOVE"), ("full", "SPY")]
+    assert seen == [("full", "AAA"), ("full", "LTC"), ("full", "MOVE"), ("full", "SPY")]
+    assert "SPLIT CHECK" not in capsys.readouterr().out
 
 
 def test_splits_only_covers_every_stored_symbol_and_is_dry_by_default(cli):
@@ -310,41 +444,62 @@ def test_splits_only_covers_every_stored_symbol_and_is_dry_by_default(cli):
     assert run("--splits-only") == 0
     assert seen == [("splits", "AAA", False), ("splits", "OLD", False), ("splits", "SPY", False)]
     seen.clear()
-    assert run("--splits-only", "--symbols", "OLD,BTC", "--apply") == 0
+    assert run("--splits-only", "--symbols", "OLD,BTC,LTC", "--apply") == 0
     assert seen == [("splits", "OLD", True)]
 
 
-def test_splits_only_apply_needs_the_table(cli, monkeypatch, capsys):
+@pytest.mark.parametrize(("splits", "checks", "named"), [(None, True, "082"), (set(), False, "083")])
+def test_splits_only_needs_both_tables(cli, monkeypatch, capsys, splits, checks, named):
     run, seen = cli
-    monkeypatch.setattr(bk, "stored_splits", lambda s: None)
+    monkeypatch.setattr(bk, "stored_splits", lambda s: splits)
+    monkeypatch.setattr(bk, "checks_table_exists", lambda: checks)
     assert run("--splits-only", "--apply") == 1
-    assert seen == [] and "082" in capsys.readouterr().out
+    assert seen == [] and named in capsys.readouterr().out
 
 
-@pytest.mark.parametrize("args", [("--splits-only",), ("--all-traded", "--recent-days", "10")])
-def test_one_failing_symbol_never_fails_the_nightly_or_splits_run(cli, monkeypatch, capsys, args):
-    run, seen = cli
+def outcomes(monkeypatch, n, failed=0, no_data=0):
+    """`n` stored symbols: the first `failed` raise, the next `no_data` have no Yahoo history."""
+    names = [f"S{i:02d}" for i in range(n)]
+    monkeypatch.setattr(bk, "stored_symbols", lambda: names)
+    monkeypatch.setattr(bk, "traded_symbols", lambda: names)
+    monkeypatch.setattr(bk, "position_symbols", lambda: (set(), set()))
+    monkeypatch.setattr(bk, "moved_symbols", lambda start: set())
 
-    def flaky(sym, *a):
-        if sym == "AAA":
+    def one(sym, *a):
+        i = names.index(sym)
+        if i < failed:
             raise ValueError("boom")
-        seen.append(sym)
-        return {"symbol": sym}
+        if i < failed + no_data:
+            raise NoYahooData("empty")
+        return {"symbol": sym, "splits": [], "unconfirmed": [("2026-01-02", 3.0)] if i == n - 1 else [],
+                "splits_to_write": 2 if i == n - 2 else 0}
 
-    monkeypatch.setattr(bk, "process_recent", flaky)
-    monkeypatch.setattr(bk, "refresh_splits", flaky)
-    assert run(*args) == 0
-    assert "SPY" in seen and "FAILED symbols: AAA" in capsys.readouterr().out
+    monkeypatch.setattr(bk, "process_recent", one)
+    monkeypatch.setattr(bk, "refresh_splits", one)
 
 
-def test_splits_run_where_everything_fails_is_an_error(cli, monkeypatch):
+MODES = [("--splits-only",), ("--all-traded", "--recent-days", "10")]
+
+
+@pytest.mark.parametrize("args", MODES)
+@pytest.mark.parametrize(("failed", "no_data", "code"), [(0, 0, 0), (2, 0, 0), (1, 1, 0), (0, 2, 0), (2, 1, 1), (0, 3, 1), (19, 0, 1)])
+def test_exit_code_is_1_above_10_percent_failed_or_no_data(cli, monkeypatch, capsys, args, failed, no_data, code):
     run, _ = cli
+    outcomes(monkeypatch, 20, failed, no_data)
+    assert run(*args, "--apply") == code
+    last = capsys.readouterr().out.strip().splitlines()[-1]
+    written = 0 if failed == 19 else 2
+    assert last == (f"SPLIT CHECK: checked {20 - failed - no_data}, no data {no_data}, failed {failed}, "
+                    f"unconfirmed 1, written {written}")
 
-    def boom(*a):
-        raise ValueError("yahoo is down")
 
-    monkeypatch.setattr(bk, "refresh_splits", boom)
-    assert run("--splits-only") == 1
+def test_last_line_of_a_dry_run_says_nothing_was_written(cli, monkeypatch, capsys):
+    run, _ = cli
+    outcomes(monkeypatch, 20, 1, 1)
+    assert run("--splits-only") == 0
+    out = capsys.readouterr().out.strip().splitlines()
+    assert out[-1] == "SPLIT CHECK: checked 18, no data 1, failed 1, unconfirmed 1, written 0 (dry run, 2 to write)"
+    assert "FAILED symbols: S00" in out and "NO DATA symbols: S01" in out
 
 
 def test_some_symbol_selection_is_still_required(cli):
@@ -357,3 +512,15 @@ def test_some_symbol_selection_is_still_required(cli):
 def test_stored_symbols_excludes_crypto():
     with patch.object(bk, "execute_sql", return_value=[_row(symbol="OLD"), _row(symbol="SOL")]):
         assert bk.stored_symbols() == ["OLD"]
+
+
+def test_stored_closes_skips_unusable_prices():
+    rows = [_row(date=d, close=c) for d, c in zip(NOV, (1.0, float("nan"), 0, 2.0), strict=False)]
+    with patch.object(bk, "execute_sql", return_value=rows):
+        assert bk.stored_closes("X") == [(NOV[0], 1.0), (NOV[3], 2.0)]
+
+
+def test_calendar_falls_back_to_stored_days_when_yahoo_is_down():
+    with patch.object(bk, "fetch_raw_daily_bars", side_effect=NoYahooData("empty")), \
+         patch.object(bk, "existing_dates", return_value=set(_days(9, 10))):
+        assert bk.trading_calendar(date(2026, 11, 9), date(2026, 11, 11)) == _days(9, 10)
