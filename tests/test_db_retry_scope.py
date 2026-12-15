@@ -49,3 +49,36 @@ def test_connection_errors_are_still_retried():
         with pytest.raises(OperationalError):
             db._execute_query("SELECT 1")
     assert engine.calls == 3
+
+
+def test_internal_error_is_retried_for_reads_only():
+    from sqlalchemy.exc import InternalError
+
+    exc = InternalError("SELECT", {}, Exception("server closed the connection unexpectedly"))
+    read = _Engine(exc)
+    with patch.object(db, "get_sync_engine", return_value=read), patch.object(db, "get_connection", side_effect=exc), patch.object(db.time, "sleep"):
+        with pytest.raises(InternalError):
+            db._execute_query("SELECT 1")
+    # a write may already have run: it is not replayed
+    write = _Engine(exc)
+    with patch.object(db, "get_sync_engine", return_value=write), patch.object(db.time, "sleep") as sleep:
+        with pytest.raises(InternalError):
+            db._execute_query("INSERT INTO t VALUES (1)")
+    assert write.calls == 1
+    sleep.assert_not_called()
+
+
+def test_internal_error_read_attempts_three_times():
+    from sqlalchemy.exc import InternalError
+
+    exc = InternalError("SELECT", {}, Exception("boom"))
+    calls = []
+
+    def conn():
+        calls.append(1)
+        raise exc
+
+    with patch.object(db, "get_sync_engine", return_value=_Engine(exc)), patch.object(db, "get_connection", side_effect=conn), patch.object(db.time, "sleep"):
+        with pytest.raises(InternalError):
+            db._execute_query("SELECT 1")
+    assert len(calls) == 3
