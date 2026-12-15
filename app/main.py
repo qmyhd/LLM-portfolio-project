@@ -53,6 +53,7 @@ from app.routes import (
     trades,
     users,
     videos,
+    vitals,
     watchlist,
     webhook,
 )
@@ -188,6 +189,12 @@ app.include_router(
     trade_story.router,
     prefix="/stocks",
     tags=["Trade Story"],
+    dependencies=[Depends(require_api_key), Depends(enforce_access)],
+)
+app.include_router(
+    vitals.router,
+    prefix="/stocks",
+    tags=["Vitals"],
     dependencies=[Depends(require_api_key), Depends(enforce_access)],
 )
 app.include_router(

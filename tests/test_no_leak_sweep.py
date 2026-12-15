@@ -717,6 +717,7 @@ NOT_EXERCISED: dict[str, str] = {
     "GET /stocks/{ticker}/management": "public executive list",
     "GET /stocks/{ticker}/news": "public company news",
     "GET /stocks/{ticker}/transcript": "public earnings transcripts",
+    "GET /stocks/{ticker}/vitals": "indicators computed from market bars only; no orders, positions or notes are read",
     "GET /watchlist": "market prices and volume for a fixed ticker list",
 }
 
@@ -991,6 +992,15 @@ ROUTE_NUMERIC_OK: dict[str, frozenset[str]] = {
             "rangePosition", "unpricedCount",
         }
     ),
+    # indicators computed from market bars only (see app/routes/vitals.py)
+    "GET /stocks/{ticker}/vitals": frozenset(
+        {
+            "bars", "close", "pctFromHigh52w", "strength", "ageBars", "n", "value", "pctAbove", "pct",
+            "atrMultiple", "avgPct", "todayPct", "ratio", "relative", "today", "avg", "dollarToday",
+            "dollarAvg", "closeLocation", "ret", "spyRet", "vsMarket", "rating", "score", "rank", "universe",
+            "ciLow", "ciHigh", "baseRate", "baseCount", "count", "level", "horizonBars", "pending", "barsAgo", "days",
+        }
+    ),
 }
 
 # Keys whose children are dynamic names (tickers, asset types, sectors, tiers) holding public numbers.
@@ -1134,3 +1144,16 @@ def test_route_scoped_numeric_exemptions_do_not_leak_to_other_routes():
     other = structural_problems("GET /stocks/{ticker}/other", payload)
     assert len(other) == 3, other
     assert not structural_problems("GET /stocks/{ticker}/story", payload)
+
+
+def test_full_vitals_payload_passes_the_structural_check():
+    """The fake database holds too few bars for vitals numbers, so the sweep sees only the "short"
+    state; this feeds a full payload through the same check."""
+    from app.routes.vitals import Vitals
+    from src.market.vitals import compute_vitals
+    from tests._vitals_helpers import walk
+
+    raw = compute_vitals(walk(1000, 3, mu=0.001), walk(1000, 2), [i / 100 for i in range(40)])
+    payload = Vitals(ticker=TICKER, **raw).model_dump()
+    assert payload["rs"]["rank"] and payload["pullbacks"]["ciLow"] and payload["pullbacks"]["baseRate"]
+    assert structural_problems("GET /stocks/{ticker}/vitals", payload) == []

@@ -350,7 +350,7 @@ def main():
         results["yahoo_gapfill"] = run_script(
             "scripts/backfill_yahoo_ohlcv.py",
             args=["--all-traded", "--recent-days", "10", "--apply"],
-            timeout=300,
+            timeout=600,  # one Yahoo split check per traded, held or sharply moved symbol
         )
     except Exception as e:
         logger.warning(f"Yahoo gap-fill exception (non-critical): {e}")
