@@ -27,7 +27,7 @@ _uni: tuple[float, dict[str, float]] | None = None
 
 def splits_loaded() -> bool:
     """False until some symbol's splits have been read from Yahoo: stock_splits (migration 082)
-    or split_checks (083) is missing, or split_checks is empty. Rows in stock_splits alone prove
+    or split_checks (083) is missing, or split_checks holds no check Yahoo answered. Rows in stock_splits alone prove
     nothing, and none of these means "no splits", so no vitals may be computed."""
     exists = execute_sql(
         "SELECT to_regclass('public.stock_splits') IS NOT NULL "
@@ -37,19 +37,28 @@ def splits_loaded() -> bool:
     )
     if not exists or not exists[0]._mapping["ok"]:
         return False
-    rows = execute_sql("SELECT EXISTS (SELECT 1 FROM split_checks) AS ok", {}, fetch_results=True)
+    rows = execute_sql("SELECT EXISTS (SELECT 1 FROM split_checks WHERE checked_at IS NOT NULL) AS ok", {}, fetch_results=True)
     return bool(rows and rows[0]._mapping["ok"])
+
+
+_CHECK_COLUMNS = "checked_at, real_moves, bars_through, no_data_at"
 
 
 def _split_check(m) -> SplitCheck:
     """From a split_checks row; the splits on record are added by the caller."""
-    return SplitCheck(m["checked_at"].astimezone(ET).date(), (), frozenset(m["real_moves"] or ()))
+    at = m["checked_at"]
+    return SplitCheck(
+        at.astimezone(ET).date() if at else None,
+        real_moves=frozenset(m["real_moves"] or ()),
+        bars_through=m["bars_through"],
+        no_data=m["no_data_at"] is not None,
+    )
 
 
 def load_split_check(symbol: str) -> SplitCheck:
     """The symbol's splits on record and what its last Yahoo check found."""
     rows = execute_sql(
-        "SELECT checked_at, real_moves FROM split_checks WHERE symbol = :symbol", {"symbol": symbol}, fetch_results=True
+        f"SELECT {_CHECK_COLUMNS} FROM split_checks WHERE symbol = :symbol", {"symbol": symbol}, fetch_results=True
     )
     check = _split_check(rows[0]._mapping) if rows else UNCHECKED
     return replace(check, splits=tuple(load_splits(symbol)))
@@ -132,7 +141,7 @@ def _query_universe_scores() -> dict[str, float]:
         splits[m["symbol"]].append(Split(m["ex_date"], float(m["ratio"])))
     checks = {
         r._mapping["symbol"]: _split_check(r._mapping)
-        for r in execute_sql("SELECT symbol, checked_at, real_moves FROM split_checks", {}, fetch_results=True)
+        for r in execute_sql(f"SELECT symbol, {_CHECK_COLUMNS} FROM split_checks", {}, fetch_results=True)
     }
     return universe_scores_from(closes, splits, checks)
 

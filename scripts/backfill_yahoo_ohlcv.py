@@ -31,7 +31,8 @@ no data for. It exits 1 when they pass 10% of the symbols, or when any symbol fa
 In --recent-days and --splits-only:
   - a split is written only when the bars we store bear it out (see split_support); the others
     are printed as "unconfirmed";
-  - each symbol Yahoo answered for gets a split_checks row, which is what unlocks vitals;
+  - each symbol Yahoo answered for gets a split_checks row, which is what unlocks vitals; one it
+    has no data for is only marked as such;
   - a symbol that fails is skipped. The last line counts the outcomes, and the run exits 1 when
     failures plus symbols Yahoo has no data for pass 10%.
 """
@@ -196,10 +197,14 @@ UPSERT_SPLIT_SQL = (
     "ON CONFLICT (symbol, ex_date) DO UPDATE SET ratio = EXCLUDED.ratio"
 )
 UPSERT_CHECK_SQL = (
-    "INSERT INTO split_checks (symbol, checked_at, listed_splits, real_moves) "
-    "VALUES (:symbol, :at, :listed, CAST(:moves AS date[])) "
-    "ON CONFLICT (symbol) DO UPDATE SET checked_at = EXCLUDED.checked_at, "
-    "listed_splits = EXCLUDED.listed_splits, real_moves = EXCLUDED.real_moves"
+    "INSERT INTO split_checks (symbol, checked_at, bars_through, listed_splits, real_moves) "
+    "VALUES (:symbol, :at, :through, :listed, CAST(:moves AS date[])) "
+    "ON CONFLICT (symbol) DO UPDATE SET checked_at = EXCLUDED.checked_at, bars_through = EXCLUDED.bars_through, "
+    "listed_splits = EXCLUDED.listed_splits, real_moves = EXCLUDED.real_moves, no_data_at = NULL"
+)
+MARK_NO_DATA_SQL = (
+    "INSERT INTO split_checks (symbol, no_data_at) VALUES (:symbol, :at) "
+    "ON CONFLICT (symbol) DO UPDATE SET no_data_at = EXCLUDED.no_data_at"
 )
 
 
@@ -333,6 +338,7 @@ def refresh_splits(symbol: str, apply: bool, new_closes: list[tuple[date, float]
             if with_checks:
                 conn.execute(text(UPSERT_CHECK_SQL), {
                     "symbol": symbol, "at": datetime.now(ET), "listed": len(listed),
+                    "through": closes[-1][0] if closes else None,
                     "moves": real_moves(closes, yahoo_closes, by["confirmed"], unconfirmed),
                 })
     return {
@@ -341,6 +347,13 @@ def refresh_splits(symbol: str, apply: bool, new_closes: list[tuple[date, float]
         "unconfirmed": [(str(s.ex_date), s.ratio) for s in unconfirmed],
         "splits_to_write": sum(s.ex_date not in known for s in by["confirmed"]),
     }
+
+
+def mark_no_data(symbol: str) -> None:
+    """Tell the stock page that Yahoo had nothing for `symbol`. Not a check: any earlier one stands."""
+    if checks_table_exists():
+        with transaction() as conn:
+            conn.execute(text(MARK_NO_DATA_SQL), {"symbol": symbol, "at": datetime.now(ET)})
 
 
 def _fetch_new(symbol: str, start: date, end: date) -> tuple[dict, pd.DataFrame]:
@@ -495,6 +508,11 @@ def main() -> int:
         except NoYahooData as e:
             log.error("%s: %s", sym, e)
             no_data.append(sym)
+            if checks_splits and args.apply:
+                try:
+                    mark_no_data(sym)
+                except Exception as err:  # noqa: BLE001 - the run goes on
+                    log.error("%s: could not mark as no data: %s", sym, err)
             continue
         except Exception as e:  # noqa: BLE001 - keep going per symbol
             log.error("%s failed: %s", sym, e)

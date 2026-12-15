@@ -72,12 +72,17 @@ def _short(n: int) -> dict:
     }
 
 
-def _withheld(n: int, j: Jump) -> dict:
+def _withheld(n: int, j: Jump, check: SplitCheck) -> dict:
+    if check.looked_at(j.on):
+        ending = ". The last split check could not tell which, so it needs a manual look."
+    elif check.no_data:
+        ending = ". Yahoo has no prices to check it against, so it needs a manual look."
+    else:
+        ending = ", and this clears after the next nightly split check."
     return {
         "enough": False, "status": "withheld", "bars": n,
         "reason": f"Vitals are held back: the price {_change(j)} on {j.on.isoformat()}, which looks like {j.split}. "
-                  "It is either a split we have not recorded or a real move, and this clears after the next "
-                  "nightly split check.",
+                  f"It is either a split we have not recorded or a real move{ending}",
     }
 
 
@@ -154,7 +159,7 @@ def compute_vitals(
     bars = [b for i, b in enumerate(bars) if i not in dropped]
     start, blocked = usable_from(closes_of(bars), check)
     if blocked:
-        return _withheld(len(bars), blocked)
+        return _withheld(len(bars), blocked, check)
     bars = bars[start:]
     if len(bars) < MIN_BARS:
         return _short(len(bars))

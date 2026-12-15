@@ -8,7 +8,7 @@ from tests.test_no_leak_sweep import schema_columns
 
 ROOT = Path(__file__).resolve().parent.parent
 SQL = (ROOT / "schema" / "083_split_checks.sql").read_text(encoding="utf-8")
-COLUMNS = {"symbol", "checked_at", "listed_splits", "real_moves"}
+COLUMNS = {"symbol", "checked_at", "bars_through", "listed_splits", "real_moves", "no_data_at"}
 
 
 def test_columns_match_the_registry():
@@ -20,8 +20,11 @@ def test_columns_match_the_registry():
 def test_same_shape_as_082():
     code = re.sub(r"--[^\n]*", "", SQL)
     assert re.search(r"symbol\s+text PRIMARY KEY", code)
-    assert re.search(r"checked_at\s+timestamptz NOT NULL", code)
-    assert re.search(r"listed_splits\s+int NOT NULL", code)
+    # empty for a symbol Yahoo has only ever had no data for
+    assert re.search(r"checked_at\s+timestamptz,", code)
+    assert re.search(r"listed_splits\s+int,", code)
+    assert re.search(r"bars_through\s+date,", code)
+    assert re.search(r"no_data_at\s+timestamptz\s", code)
     assert re.search(r"real_moves\s+date\[\] NOT NULL DEFAULT '{}'", code)
     assert "ALTER TABLE public.split_checks ENABLE ROW LEVEL SECURITY;" in code
     assert "'083_split_checks'" in code

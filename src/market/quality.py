@@ -65,12 +65,15 @@ def split_guess(factor: float) -> str | None:
 @dataclass(frozen=True)
 class SplitCheck:
     """What is known about a symbol's splits: the market date of its last successful Yahoo check
-    (None = never checked), the splits on record, and the dates of the big moves that check also
-    found in Yahoo's own split-adjusted prices."""
+    (None = never checked), the splits on record, the dates of the big moves that check also
+    found in Yahoo's own split-adjusted prices, the newest stored bar it compared, and whether
+    Yahoo had no price history at all the last time it was asked."""
 
     on: date | None = None
     splits: tuple[Split, ...] = ()
     real_moves: frozenset[date] = frozenset()
+    bars_through: date | None = None
+    no_data: bool = False
 
     def clears(self, day: date, factor: float) -> bool:
         """True when Yahoo was asked after `day`, its prices show the same move, and no split on
@@ -79,6 +82,11 @@ class SplitCheck:
         if self.on is None or self.on <= day or day not in self.real_moves:
             return False
         return not any(near_split(s, day, factor) for s in self.splits)
+
+    def looked_at(self, day: date) -> bool:
+        """True when a check after `day` compared our bar of that day with Yahoo. If the jump is
+        still not cleared, another nightly check will hardly do it."""
+        return bool(self.on and self.on > day and self.bars_through and self.bars_through >= day)
 
 
 def near_split(s: Split, day: date, factor: float) -> bool:

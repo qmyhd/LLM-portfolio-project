@@ -536,6 +536,7 @@ MODES = [("--splits-only",), ("--all-traded", "--recent-days", "10")]
 def test_exit_code_is_1_above_10_percent_failed_or_no_data(cli, monkeypatch, capsys, args, failed, no_data, code):
     run, _ = cli
     outcomes(monkeypatch, 20, failed, no_data)
+    monkeypatch.setattr(bk, "mark_no_data", lambda sym: None)
     assert run(*args, "--apply") == code
     last = capsys.readouterr().out.strip().splitlines()[-1]
     written = 0 if failed == 19 else 2
@@ -672,3 +673,52 @@ def test_full_history_counts_up_to_date_symbols_as_skipped(cli, monkeypatch, cap
     monkeypatch.setattr(bk, "process", lambda sym, *a: {"symbol": sym, "skipped": "recent", "to_insert": 0, "splits": []})
     assert run("--all-traded", "--only-missing-since", "5") == 0
     assert "fetched 0, skipped 1, no data 0" in capsys.readouterr().out
+
+
+# --- what the withheld sentence needs to know (F4) ---------------------------------------
+def test_a_check_records_how_far_our_bars_went(db):
+    conn, _, _, _ = db
+    bk.refresh_splits("X", True)
+    assert writes(conn, "split_checks")[0]["through"] == NOV[-1]
+
+
+@pytest.mark.parametrize(
+    ("mode", "apply", "table"),
+    [(MODES[0], True, True), (MODES[0], False, True), (MODES[1], True, True), (MODES[1], False, True), (MODES[1], True, False)],
+)
+def test_no_data_is_marked_without_counting_as_a_check(env, cli, monkeypatch, mode, apply, table):
+    run, _ = cli
+    conn, _, _ = env
+    outcomes(monkeypatch, 20, failed=1, no_data=1)
+    monkeypatch.setattr(bk, "checks_table_exists", lambda: table)
+    assert run(*mode, *(["--apply"] if apply else [])) == 0
+    if not (apply and table):
+        conn.execute.assert_not_called()
+        return
+    [call] = conn.execute.call_args_list  # S01 only: a failure says nothing about Yahoo's data
+    assert call.args[1]["symbol"] == "S01"
+    assert "no_data_at" in str(call.args[0]) and "checked_at" not in str(call.args[0])
+
+
+def test_a_mark_that_cannot_be_written_does_not_stop_the_run(cli, monkeypatch, capsys):
+    run, _ = cli
+    outcomes(monkeypatch, 20, no_data=1)
+
+    def boom(sym):
+        raise RuntimeError("db is busy")
+
+    monkeypatch.setattr(bk, "mark_no_data", boom)
+    assert run("--splits-only", "--apply") == 0
+    assert "checked 19, no data 1, failed 0" in capsys.readouterr().out
+
+
+def test_a_successful_check_removes_the_no_data_mark():
+    assert "no_data_at = NULL" in bk.UPSERT_CHECK_SQL
+
+
+def test_full_history_mode_marks_nothing(env, cli, monkeypatch):
+    run, _ = cli
+    conn, _, _ = env
+    full_outcomes(monkeypatch, 20, raises=1)
+    assert run("--all-traded", "--apply") == 0
+    conn.execute.assert_not_called()
