@@ -23,7 +23,7 @@ def pipeline(monkeypatch):
     sys.modules.pop("nightly_pipeline", None)
 
 
-def _run_main(mod, monkeypatch, health_json=""):
+def _run_main(mod, monkeypatch, health_json="", yahoo=(True, "")):
     calls = []
 
     def fake_run_script(script_path, args=None, timeout=600, output=None):
@@ -32,6 +32,10 @@ def _run_main(mod, monkeypatch, health_json=""):
             if output is not None:
                 output.append(health_json)
             return False
+        if script_path.endswith("backfill_yahoo_ohlcv.py"):
+            if output is not None:
+                output.append(yahoo[1])
+            return yahoo[0]
         return True
 
     monkeypatch.setattr(mod, "run_script", fake_run_script)
@@ -71,6 +75,44 @@ def test_price_health_problems_log_warning(pipeline, caplog):
     report = {"missing_days": {"AAPL": ["2026-11-10"]}, "unexplained_moves": {}}
     assert pipeline._price_health_problems(json.dumps(report)) is True
     assert any(r.levelno == logging.WARNING and "AAPL" in r.getMessage() for r in caplog.records)
+
+
+GOOD_LINE = "SPLIT CHECK: checked 40, no data 0, failed 0, unconfirmed 2, written 1"
+
+
+@pytest.mark.parametrize(
+    ("line", "warns"),
+    [
+        (GOOD_LINE, False),
+        ("SPLIT CHECK: checked 39, no data 0, failed 1, unconfirmed 0, written 0", True),
+        ("SPLIT CHECK: checked 39, no data 1, failed 0, unconfirmed 0, written 0", True),
+    ],
+)
+def test_split_check_line_is_logged_as_a_warning_when_anything_failed(pipeline, caplog, line, warns):
+    caplog.set_level(logging.INFO, logger=pipeline.logger.name)
+    pipeline._log_split_check(f"{{'symbol': 'A'}}\n{line}\n")
+    [rec] = [r for r in caplog.records if line in r.getMessage()]
+    assert (rec.levelno == logging.WARNING) is warns
+
+
+def test_missing_split_check_line_is_a_warning(pipeline, caplog):
+    pipeline._log_split_check("Traceback ...")
+    assert any(r.levelno == logging.WARNING for r in caplog.records)
+
+
+def test_the_line_the_backfill_prints_is_the_one_the_pipeline_reads(pipeline):
+    import backfill_yahoo_ohlcv as bk
+
+    results = [{"splits": [], "unconfirmed": [], "splits_to_write": 0}]
+    for failed, bad in (([], False), (["X"], True)):
+        assert pipeline._log_split_check(bk.summary_line(results, [], failed, True)) is bad
+
+
+def test_yahoo_step_warns_and_stays_non_critical(pipeline, monkeypatch, caplog):
+    line = "SPLIT CHECK: checked 3, no data 5, failed 2, unconfirmed 0, written 0"
+    _, code = _run_main(pipeline, monkeypatch, yahoo=(False, line))
+    assert code == 0
+    assert any(r.levelno == logging.WARNING and line in r.getMessage() for r in caplog.records)
 
 
 def test_price_health_clean_report_does_not_warn(pipeline, caplog):
