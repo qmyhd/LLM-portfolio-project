@@ -32,6 +32,9 @@ _quote_lock = threading.Lock()
 
 _returns_cache = TTLCache(maxsize=500, ttl=3_600)  # 1 h (misses too, as _MISS)
 _returns_lock = threading.Lock()
+# A failed fetch (yfinance down, rate limited) is retried soon; only a real "no history"
+# answer is worth the hour above.
+_returns_fail_cache = TTLCache(maxsize=500, ttl=300)  # 5 min
 _MISS = object()  # cached "no metrics for this symbol"
 
 _search_cache = TTLCache(maxsize=200, ttl=3_600)  # 1 h
@@ -171,6 +174,8 @@ def get_return_metrics(symbol: str) -> Optional[dict]:
         cached = _returns_cache.get(symbol)
         if cached is not None:
             return None if cached is _MISS else cached
+        if symbol in _returns_fail_cache:
+            return None
 
     # A miss (no history, or a failure after the retries) is cached too: GET /portfolio asks
     # for every holding in turn, and an uncached miss cost a network call (plus retry sleeps)
@@ -179,7 +184,9 @@ def get_return_metrics(symbol: str) -> Optional[dict]:
         result = _fetch_return_metrics(symbol)
     except Exception as e:
         logger.warning("yfinance return metrics failed for %s: %s", symbol, e)
-        result = None
+        with _returns_lock:
+            _returns_fail_cache[symbol] = _MISS
+        return None
     with _returns_lock:
         _returns_cache[symbol] = result or _MISS
     return result or None
