@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+import math
+from dataclasses import dataclass, replace
 from datetime import date
 
 
@@ -14,6 +15,17 @@ class MBar:
     l: float  # noqa: E741
     c: float
     v: float
+
+
+def clean_bars(bars: list[MBar]) -> list[MBar]:
+    """Drop bars with a non-finite or non-positive price (Postgres NaN passes IS NOT NULL);
+    an unusable volume becomes 0, which the volume numbers treat as unknown."""
+    out = []
+    for b in bars:
+        if not all(math.isfinite(p) and p > 0 for p in (b.o, b.h, b.l, b.c)):
+            continue
+        out.append(b if math.isfinite(b.v) and b.v >= 0 else replace(b, v=0.0))
+    return out
 
 
 def aggregate(bars: list[MBar], key) -> list[MBar]:
