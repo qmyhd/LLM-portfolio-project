@@ -547,6 +547,15 @@ EXPECTED_SCHEMAS: Dict[str, Dict[str, Any]] = {
         "primary_keys": ["symbol", "ex_date"],
         "description": "Split events; ratio is new shares per old share (migration 082)",
     },
+    "split_checks": {
+        "required_fields": {
+            "symbol": "text",
+            "checked_at": "timestamptz",
+            "listed_splits": "integer",
+        },
+        "primary_keys": ["symbol"],
+        "description": "Last successful Yahoo split check per symbol (migration 083)",
+    },
     "order_price_recovery": {
         "required_fields": {
             "brokerage_order_id": "text",

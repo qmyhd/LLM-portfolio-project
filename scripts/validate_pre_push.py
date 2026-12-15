@@ -64,6 +64,7 @@ def main():
         "discord_parsed_ideas",
         "schema_migrations",
         "stock_splits",
+        "split_checks",
         "order_price_recovery",
         "trade_calls",
         "trade_call_overrides",
