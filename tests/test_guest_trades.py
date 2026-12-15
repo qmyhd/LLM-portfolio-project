@@ -76,6 +76,7 @@ for _o in ORDERS:
     _o["fee"] = 0
     _o["executed_at"] = _o["time_executed"]
     _o["description"] = None
+    _o["account_id"] = "ACC-SECRET-1"
 
 
 def _extra_order(id_, side, option_ticker=None):
@@ -84,7 +85,7 @@ def _extra_order(id_, side, option_ticker=None):
          "status": "FILLED", "time_placed": "2026-11-13 09:00:00", "time_executed": "2026-11-13 09:00:01",
          "notified": False, "option_ticker": option_ticker}
     o.update(price=20.0, units=1.0 + len(id_) / 100, amount=20.0, fee=0, executed_at=o["time_executed"],
-             description=None)
+             description=None, account_id="ACC-SECRET-1")
     return o
 
 
@@ -166,6 +167,12 @@ def _module_of(url: str) -> str:
     return MODULES[path]
 
 
+@pytest.fixture(autouse=True)
+def _no_splits():
+    with patch("app.routes.trades.load_splits_by_symbol", return_value={}):
+        yield
+
+
 @pytest.fixture
 def get_as():
     saved = dict(app.dependency_overrides)
@@ -194,7 +201,9 @@ ALL_URLS = [
 ]
 
 
-# Owner responses recorded from the handlers before this change (pre-existing keys only).
+# Owner responses recorded from the handlers before this change (pre-existing keys only). Updated
+# 12/15: an option order has no share cost or P/L (it showed +3900%), both trade pages give the same
+# average cost, and a sale older than the first recorded purchase has no known cost.
 OWNER_BEFORE = {'/activities?startDate=2020-01-01': {'activities': [{'accountId': 'ACC-SECRET-1',
                                                       'activityType': 'BUY',
                                                       'amount': 50.0,
@@ -510,8 +519,8 @@ OWNER_BEFORE = {'/activities?startDate=2020-01-01': {'activities': [{'accountId'
  '/stocks/NVDA/trades': {'ticker': 'NVDA',
                          'total': 14,
                          'trades': [{'amount': 6.0,
-                                     'avgCost': 8.09,
-                                     'currentPrice': 120.0,
+                                     'avgCost': None,
+                                     'currentPrice': None,
                                      'description': None,
                                      'fee': 0.0,
                                      'id': 'ord-opt',
@@ -522,12 +531,12 @@ OWNER_BEFORE = {'/activities?startDate=2020-01-01': {'activities': [{'accountId'
                                      'realizedPnlPct': None,
                                      'source': 'order',
                                      'symbol': 'NVDA',
-                                     'totalShares': 100.0,
+                                     'totalShares': None,
                                      'tradeDate': '2026-11-12 09:00:01',
                                      'type': 'BUY',
                                      'units': 2.0,
-                                     'unrealizedPnl': 234.0,
-                                     'unrealizedPnlPct': 3900.0},
+                                     'unrealizedPnl': None,
+                                     'unrealizedPnlPct': None},
                                     {'amount': 49.9995,
                                      'avgCost': 9.0,
                                      'currentPrice': 120.0,
@@ -567,7 +576,7 @@ OWNER_BEFORE = {'/activities?startDate=2020-01-01': {'activities': [{'accountId'
                                      'unrealizedPnl': 883.31,
                                      'unrealizedPnlPct': 1766.25},
                                     {'amount': 12345.67,
-                                     'avgCost': 100.0,
+                                     'avgCost': None,
                                      'currentPrice': 120.0,
                                      'description': '2.5 units of NVDA @ $100',
                                      'fee': 0.0,
@@ -575,8 +584,8 @@ OWNER_BEFORE = {'/activities?startDate=2020-01-01': {'activities': [{'accountId'
                                      'marketValue': 12000.0,
                                      'portfolioPct': 100.0,
                                      'price': 100.0,
-                                     'realizedPnl': 0.0,
-                                     'realizedPnlPct': 0.0,
+                                     'realizedPnl': None,
+                                     'realizedPnlPct': None,
                                      'source': 'activity',
                                      'symbol': 'NVDA',
                                      'totalShares': 100.0,
@@ -779,8 +788,8 @@ OWNER_BEFORE = {'/activities?startDate=2020-01-01': {'activities': [{'accountId'
                                      'unrealizedPnlPct': None}]},
  '/trades/recent?types=all&limit=50': {'total': 14,
                                        'trades': [{'amount': 6.0,
-                                                   'avgCost': 7.47,
-                                                   'currentPrice': 120.0,
+                                                   'avgCost': None,
+                                                   'currentPrice': None,
                                                    'description': None,
                                                    'fee': 0.0,
                                                    'id': 'ord-opt',
@@ -791,14 +800,14 @@ OWNER_BEFORE = {'/activities?startDate=2020-01-01': {'activities': [{'accountId'
                                                    'realizedPnlPct': None,
                                                    'source': 'order',
                                                    'symbol': 'NVDA',
-                                                   'totalShares': 100.0,
+                                                   'totalShares': None,
                                                    'tradeDate': '2026-11-12 09:00:01',
                                                    'type': 'BUY',
                                                    'units': 2.0,
-                                                   'unrealizedPnl': 234.0,
-                                                   'unrealizedPnlPct': 3900.0},
+                                                   'unrealizedPnl': None,
+                                                   'unrealizedPnlPct': None},
                                                   {'amount': 49.9995,
-                                                   'avgCost': 7.94,
+                                                   'avgCost': 9.0,
                                                    'currentPrice': 120.0,
                                                    'description': None,
                                                    'fee': 0.0,
@@ -837,7 +846,7 @@ OWNER_BEFORE = {'/activities?startDate=2020-01-01': {'activities': [{'accountId'
                                                    'unrealizedPnl': 883.31,
                                                    'unrealizedPnlPct': 1766.25},
                                                   {'amount': 12345.67,
-                                                   'avgCost': 100.0,
+                                                   'avgCost': None,
                                                    'currentPrice': 120.0,
                                                    'description': '2.5 units of NVDA @ $100',
                                                    'fee': 0.0,
@@ -845,8 +854,8 @@ OWNER_BEFORE = {'/activities?startDate=2020-01-01': {'activities': [{'accountId'
                                                    'marketValue': 12000.0,
                                                    'portfolioPct': 100.0,
                                                    'price': 100.0,
-                                                   'realizedPnl': 0.0,
-                                                   'realizedPnlPct': 0.0,
+                                                   'realizedPnl': None,
+                                                   'realizedPnlPct': None,
                                                    'source': 'activity',
                                                    'symbol': 'NVDA',
                                                    'totalShares': 100.0,
@@ -1357,7 +1366,7 @@ def test_non_owner_sql_carries_the_filter(get_as):
         calls = []
         get_as(role, "/trades/recent?limit=5", calls=calls)
         activity_queries = [q for q in normalized(calls) if "FROM activities a" in q]
-        assert len(activity_queries) == 2  # the window and the older history for the basis walk
+        assert len(activity_queries) == 2  # the window and the full history for the basis walk
         assert all(guest_activity_filter("a") in q for q in activity_queries)
     calls = []
     get_as("owner", ACTIVITIES_URL, calls=calls)

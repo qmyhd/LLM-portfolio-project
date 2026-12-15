@@ -96,7 +96,10 @@ def _make_position_row(
 @pytest.fixture(autouse=True)
 def _positions_total():
     """tradePct needs the positions total; the route's own SQL mocks must not see that query."""
-    with patch("app.routes.trades.positions_total_value", return_value=0.0):
+    with (
+        patch("app.routes.trades.positions_total_value", return_value=0.0),
+        patch("app.routes.trades.load_splits_by_symbol", return_value={}),
+    ):
         yield
 
 
@@ -327,7 +330,8 @@ class TestGetRecentTrades:
             ],
             # 2. orders
             [],
-            # 3. older-history-for-basis (empty in tests — no pre-window trades)
+            # 3. full history for the basis walk: activities, then orders
+            [],
             [],
             # 4. all positions
             [
@@ -360,7 +364,8 @@ class TestGetRecentTrades:
                 symbol="AAPL", side="BUY", amount=1500.0,
                 executed_at="2026-02-28 10:30:00",
             )],
-            # 3. older-history-for-basis
+            # 3. full history for the basis walk: activities, then orders
+            [],
             [],
             # 4. all positions
             [],
@@ -379,7 +384,7 @@ class TestGetRecentTrades:
         mock_sql.side_effect = [
             [],  # activities
             [],  # orders
-            # No older-history query is made when there are no symbols in page,
+            # No history query is made when there are no symbols in page,
             # so positions comes right after.
             [],  # all positions
         ]
@@ -406,7 +411,8 @@ class TestGetRecentTrades:
         mock_sql.side_effect = [
             activities,  # activities
             [],  # orders
-            [],  # older-history-for-basis
+            [],  # history for the basis walk: activities
+            [],  # history for the basis walk: orders
             [],  # all positions
         ]
 

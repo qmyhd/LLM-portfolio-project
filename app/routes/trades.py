@@ -12,8 +12,8 @@ Enriches each trade with current position metrics for P/L calculation.
 
 import logging
 import math
-from collections import defaultdict
-from datetime import UTC, datetime, timedelta
+from collections import Counter, defaultdict
+from datetime import UTC, date, datetime, timedelta
 from typing import Any
 
 from fastapi import APIRouter, Path, Query, Request
@@ -32,6 +32,9 @@ from app.privacy import (
 from app.price_round import round_price
 from src.bucket import BucketQuery, bucket_filter_sql, validate_bucket
 from src.db import execute_sql
+from src.market_data_service import _CRYPTO_SYMBOLS
+from src.trade_story.prices import ET, adjust_factor, load_splits_by_symbol
+from src.yahoo_history import Split
 
 logger = logging.getLogger(__name__)
 router = APIRouter()
@@ -140,6 +143,7 @@ def _dedup_key(
     side: str | None,
     units: Any,
     amount: float,
+    account_id: Any = None,
 ) -> str:
     """Generate a deduplication key.
 
@@ -148,7 +152,8 @@ def _dedup_key(
     that differ by a few cents. Units match exactly across both sources, so
     use them when present. Falls back to amount for non-share rows
     (DIVIDEND/FEE/etc.). Side is included to prevent collisions between a
-    DIVIDEND and a BUY at the same minute/notional.
+    DIVIDEND and a BUY at the same minute/notional. The account is included so
+    the same trade made in two accounts stays two trades.
     """
     minute = _round_minute(executed_at) or "none"
     side_key = (side or "").upper() or "?"
@@ -157,7 +162,7 @@ def _dedup_key(
         qty_key = f"u:{abs(round(units_f, 4))}"
     else:
         qty_key = f"a:{round(amount, 2)}"
-    return f"{symbol.upper()}|{minute}|{side_key}|{qty_key}"
+    return f"{symbol.upper()}|{minute}|{side_key}|{qty_key}|{account_id or ''}"
 
 
 def _build_position_map(rows: list) -> dict[str, dict]:
@@ -165,7 +170,8 @@ def _build_position_map(rows: list) -> dict[str, dict]:
     Build aggregated position data per symbol across accounts.
 
     Returns: {symbol: {quantity, avg_cost, current_price, market_value}}
-    Weighted average cost is computed when symbol is held in multiple accounts.
+    Weighted average cost is computed when symbol is held in multiple accounts, over the
+    shares whose cost is known: an account with no cost on record is not a cost of $0.
     """
     symbol_data: dict[str, dict] = {}
 
@@ -173,19 +179,23 @@ def _build_position_map(rows: list) -> dict[str, dict]:
         rd = _row_to_dict(row)
         sym = rd["symbol"]
         qty = _safe_float(rd.get("quantity"))
-        avg_cost = _safe_float(rd.get("average_buy_price"))
+        avg_cost = _safe_float_optional(rd.get("average_buy_price"))
+        costed = qty if avg_cost is not None else 0.0
+        cost = qty * avg_cost if avg_cost is not None else 0.0
         current_price = _safe_float(rd.get("current_price") or rd.get("price"))
 
         if sym not in symbol_data:
             symbol_data[sym] = {
                 "quantity": qty,
-                "total_cost_basis": qty * avg_cost,
+                "costed_quantity": costed,
+                "total_cost_basis": cost,
                 "current_price": current_price,
             }
         else:
             existing = symbol_data[sym]
             existing["quantity"] += qty
-            existing["total_cost_basis"] += qty * avg_cost
+            existing["costed_quantity"] += costed
+            existing["total_cost_basis"] += cost
             # Use latest non-zero current_price
             if current_price > 0:
                 existing["current_price"] = current_price
@@ -194,7 +204,7 @@ def _build_position_map(rows: list) -> dict[str, dict]:
     result: dict[str, dict] = {}
     for sym, data in symbol_data.items():
         qty = data["quantity"]
-        avg_cost = (data["total_cost_basis"] / qty) if qty > 0 else 0.0
+        avg_cost = (data["total_cost_basis"] / data["costed_quantity"]) if data["costed_quantity"] > 0 else 0.0
         cp = data["current_price"]
         result[sym] = {
             "quantity": qty,
@@ -231,8 +241,11 @@ _OPTION_DESC_MARKERS = OPTION_DESC_MARKERS
 def _is_option_row(trade: dict) -> bool:
     """True when an activity row looks like an option contract (not stock).
 
-    Used to keep option trades out of the per-symbol stock basis walk.
+    Used to keep option trades out of the per-symbol stock basis walk. Orders have no
+    description; theirs is the option columns.
     """
+    if trade.get("option_ticker") or trade.get("option_type"):
+        return True
     desc = (trade.get("description") or "").upper()
     if not desc:
         return False
@@ -262,77 +275,107 @@ def _page_total(bucket: str | None, page: list[dict]) -> float:
     return _safe_positions_total(bucket)
 
 
-def _compute_historical_basis(trades: list[dict]) -> None:
-    """Annotate each trade in-place with `basis_at_trade` (weighted-avg cost
-    per share at the moment the trade occurred), computed by walking
-    BUY/SELL trades chronologically.
+def _load_splits(symbols: set[str]) -> dict[str, list[Split]]:
+    """{symbol: splits} for stocks; {} when they can't be read (the ratio guard still applies)."""
+    stocks = sorted(s for s in symbols if s and s not in _CRYPTO_SYMBOLS)
+    try:
+        return load_splits_by_symbol(stocks)
+    except Exception:
+        logger.warning("Could not load splits for trade P/L", exc_info=True)
+        return {}
 
-    Matches the "moving average cost" method most brokerages use:
-        - BUY adds (units * price) to total_cost and units to qty_held.
-        - SELL reduces qty_held; the per-share basis is total_cost/qty_held
-          right before the sale, and total_cost is reduced proportionally
-          so the remaining shares keep that same avg cost.
 
-    Non-share rows (DIVIDEND/FEE/SPLIT/OPTION) are skipped. Trades missing
-    price or units are skipped (basis_at_trade stays None).
+def _trade_day(value: Any) -> date | None:
+    """The New York date of a fill. A timestamp of exactly midnight UTC is a bare trade date
+    (converting it would move a split-day trade to the day before)."""
+    if not isinstance(value, datetime):
+        if isinstance(value, date):
+            return value
+        try:
+            value = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+        except ValueError:
+            return None
+    if value.tzinfo is None:
+        return value.date()
+    utc = value.astimezone(UTC)
+    if (utc.hour, utc.minute, utc.second) == (0, 0, 0):
+        return utc.date()
+    return value.astimezone(ET).date()
 
-    Known limitation: pre/post stock-split trades are walked at their raw
-    units and prices. SnapTrade does not emit a SPLIT activity, so the
-    walk has no way to know a 10:1 split happened on (e.g.) 2024-06-10
-    for NVDA — pre-split units (small fractions) and post-split units
-    (10x larger) end up summed together. Fixing this requires fetching
-    per-symbol split history from yfinance/Databento and synthesizing the
-    adjustment. Tracked as a follow-up.
 
-    This is what makes per-trade realized P/L on closed-out or
-    sold-then-rebought positions meaningful — using the *current* positions
-    table avg_cost would give wrong answers for both cases.
+# A sale with more than this share of its stock missing from the recorded purchases has no known basis.
+_UNKNOWN_SHARE = 0.01
+
+
+def _compute_historical_basis(
+    trades: list[dict], splits: dict[str, list[Split]] | None = None
+) -> None:
+    """Annotate each trade in-place by walking BUY/SELL trades oldest first, separately for each
+    symbol and account (a sale uses the cost of the account it was made in).
+
+    Average cost: a BUY adds its cost and shares; a SELL takes shares out at the average cost
+    just before it, so the rest keep the same average. The walk runs on today's share count
+    (`splits`); what it writes is on the share count of the trade itself, like its own price:
+
+        - `split_factor`: today's price scale / the trade's (0.1 before a 10-for-1 split)
+        - `basis_at_trade`: average cost per share after a BUY, before a SELL
+        - `opened_at`: when the holding this trade belongs to was opened from zero
+        - `basis_unknown`: True for a SELL whose cost can't be known, because over 1% of the
+          shares were never recorded as bought, or it has no purchase before it but one after
+          (so today's average cost describes different shares)
+
+    Options, and rows without units, are skipped. A BUY without a price can't be counted; a
+    SELL without one still takes its shares out.
     """
-    # Group by symbol to walk each symbol's trade timeline independently.
-    by_symbol: dict[str, list[dict]] = defaultdict(list)
+    groups: dict[tuple[str, str], list[dict]] = defaultdict(list)
     for t in trades:
         sym = (t.get("symbol") or "").upper()
         if sym:
-            by_symbol[sym].append(t)
+            groups[(sym, str(t.get("account_id") or ""))].append(t)
 
-    for sym_trades in by_symbol.values():
-        # Sort oldest -> newest for the walk.
-        sym_trades.sort(key=_trade_sort_key)
-        qty_held = 0.0
-        total_cost = 0.0
-        for t in sym_trades:
+    for (sym, _account), group in groups.items():
+        group.sort(key=_trade_sort_key)
+        sym_splits = (splits or {}).get(sym, [])
+        held = cost = 0.0
+        opened_at = None
+        no_basis: list[dict] = []  # sells so far with no purchase before them
+        for t in group:
             side = (t.get("side") or "").upper()
-            units_raw = _safe_float_optional(t.get("units"))
-            price_raw = _safe_float_optional(t.get("price"))
-            if units_raw is None or units_raw == 0 or price_raw is None:
-                # Dividends, fees, splits, or trades with missing data —
-                # don't update the running basis and don't annotate.
+            day = _trade_day(t.get("executed_at")) if sym_splits else None
+            factor = adjust_factor(sym_splits, day) if day else 1.0
+            t["split_factor"] = factor
+            units = _safe_float_optional(t.get("units"))
+            price = _safe_float_optional(t.get("price"))
+            if not units or side not in ("BUY", "SELL") or _is_option_row(t):
                 continue
-            if _is_option_row(t):
-                # Option contracts share the same symbol+activity_type as
-                # stock trades but represent a derivative — skip so they
-                # don't pollute the underlying's running basis.
-                continue
-            units = abs(units_raw)
+            units = abs(units) / factor
             if side == "BUY":
-                qty_held += units
-                total_cost += units * price_raw
-                # Record the avg cost the buyer is now holding at (informational).
-                t["basis_at_trade"] = (total_cost / qty_held) if qty_held > 0 else None
-            elif side == "SELL":
-                # Basis-per-share right before this sale.
-                basis = (total_cost / qty_held) if qty_held > 0 else None
-                t["basis_at_trade"] = basis
-                if basis is not None and qty_held > 0:
-                    # Reduce both qty and total_cost proportionally so the
-                    # remaining shares keep the same avg cost.
-                    sold = min(units, qty_held)
-                    total_cost -= basis * sold
-                    qty_held -= sold
-                    # Floor at zero to avoid drift from rounding.
-                    if qty_held < 1e-9:
-                        qty_held = 0.0
-                        total_cost = 0.0
+                if price is None:
+                    continue
+                for s in no_basis:
+                    s["basis_unknown"] = True
+                no_basis = []
+                if held == 0:
+                    opened_at = t.get("executed_at")
+                held += units
+                cost += units * price * factor
+                t["basis_at_trade"] = cost / held / factor
+                t["opened_at"] = opened_at
+                continue
+            if held == 0:
+                t["basis_at_trade"] = None
+                no_basis.append(t)
+                continue
+            t["basis_at_trade"] = cost / held / factor
+            t["opened_at"] = opened_at
+            if units - held > _UNKNOWN_SHARE * units:
+                t["basis_unknown"] = True
+            left = held - units
+            if left <= held * 1e-6:  # flat, allowing for rounding
+                held = cost = 0.0
+            else:
+                cost *= left / held
+                held = left
 
 
 def _enrich_trade(
@@ -372,23 +415,26 @@ def _enrich_trade(
     trade_units = _safe_float_optional(trade.get("units"))
     historical_basis = _safe_float_optional(trade.get("basis_at_trade"))
     is_option = _is_option_row(trade)
+    # Today's price and average cost, on the share count of the day of the trade.
+    factor = trade.get("split_factor") or 1.0
+    then_price = current_price / factor if current_price is not None else None
+    then_avg_cost = avg_cost / factor if avg_cost is not None else None
+    if side == "SELL" and trade.get("basis_unknown"):
+        historical_basis = then_avg_cost = None
 
     if side == "SELL" and trade_price is not None and trade_units is not None and not is_option:
-        # Pick the basis. Prefer the historical walk; fall back to the
-        # positions table's current avg_cost. In EITHER case sanity-check
-        # the price/basis ratio: a 10:1 stock split between BUY and SELL
-        # (NVDA on 2024-06-10, e.g.) leaves basis scaled wrong by 10x
-        # because the walk doesn't synthesize split events. Rather than
-        # publish a phantom +900% or -90% realized P/L, omit it.
+        # Pick the basis. Prefer the historical walk; fall back to the positions table's
+        # current average cost. The ratio check stays for splits missing from `stock_splits`:
+        # rather than publish a phantom +900% or -90%, omit it.
         basis = historical_basis if (historical_basis is not None and historical_basis > 0) else None
-        if basis is None and avg_cost is not None and avg_cost > 0:
-            basis = avg_cost
+        if basis is None and then_avg_cost is not None and then_avg_cost > 0:
+            basis = then_avg_cost
         if basis is not None and basis > 0:
             ratio = trade_price / basis
             if 0.1 <= ratio <= 10:
                 realized_pnl = round((trade_price - basis) * abs(trade_units), 2)
                 realized_pnl_pct = round((trade_price - basis) / basis * 100, 2)
-    elif side == "BUY" and trade_units is not None and current_price and not is_option:
+    elif side == "BUY" and trade_units is not None and then_price and not is_option:
         # For BUY, "unrealized P/L on this lot" uses the trade's own price
         # as the cost basis (this lot was bought at this price). Note this
         # assumes the lot is still held — fully-or-partially-sold lots
@@ -397,8 +443,8 @@ def _enrich_trade(
         # informative but not strictly accurate when followed by SELLs.
         lot_basis = trade_price
         if lot_basis is not None and lot_basis > 0:
-            unrealized_pnl = round((current_price - lot_basis) * abs(trade_units), 2)
-            unrealized_pnl_pct = round((current_price - lot_basis) / lot_basis * 100, 2)
+            unrealized_pnl = round((then_price - lot_basis) * abs(trade_units), 2)
+            unrealized_pnl_pct = round((then_price - lot_basis) / lot_basis * 100, 2)
 
     return EnrichedTrade(
         id=trade["id"],
@@ -419,7 +465,7 @@ def _enrich_trade(
             else (
                 round_price(historical_basis)
                 if historical_basis is not None
-                else (round_price(avg_cost) if avg_cost else None)
+                else (round_price(then_avg_cost) if then_avg_cost else None)
             )
         ),
         totalShares=round(total_shares, 4) if total_shares and not is_option else None,
@@ -438,37 +484,47 @@ def _merge_and_dedup(
     orders: list[dict],
 ) -> list[dict]:
     """
-    Merge activities + orders, deduplicate by (symbol, minute, amount).
+    Merge activities + orders, dropping each order that an activity already reports.
 
-    When a trade appears in both sources, prefer the activity row (has fee data).
+    The activity is kept (it has the fee). Every activity is its own trade, so two equal
+    purchases in the same minute stay two, and one activity cancels one order. An order also
+    counts as reported when its fills in that minute are separate activities adding up to it.
     """
-    seen: dict[str, dict] = {}
 
-    # Activities first — they take priority
-    for act in activities:
-        key = _dedup_key(
-            act["symbol"],
-            act.get("executed_at"),
-            act.get("side"),
-            act.get("units"),
-            act.get("amount", 0),
+    def key(t: dict) -> str:
+        return _dedup_key(
+            t["symbol"], t.get("executed_at"), t.get("side"), t.get("units"),
+            t.get("amount", 0), t.get("account_id"),
         )
-        seen[key] = act
 
-    # Orders — only add if no matching activity
-    for order in orders:
-        key = _dedup_key(
-            order["symbol"],
-            order.get("executed_at"),
-            order.get("side"),
-            order.get("units"),
-            order.get("amount", 0),
+    def slot(t: dict) -> tuple:
+        return (
+            t["symbol"].upper(), _round_minute(t.get("executed_at")),
+            (t.get("side") or "").upper(), str(t.get("account_id") or ""),
         )
-        if key not in seen:
-            seen[key] = order
+
+    unmatched = Counter(key(a) for a in activities)
+    fills: dict[tuple, float] = defaultdict(float)  # units of activities not matched yet
+    for a in activities:
+        fills[slot(a)] += abs(_safe_float(a.get("units")))
+
+    rest = []
+    for o in orders:
+        if unmatched[key(o)] > 0:
+            unmatched[key(o)] -= 1
+            fills[slot(o)] -= abs(_safe_float(o.get("units")))
+        else:
+            rest.append(o)
+
+    merged = list(activities)
+    for o in rest:
+        units = abs(_safe_float(o.get("units")))
+        if units and math.isclose(fills[slot(o)], units, rel_tol=1e-4):
+            fills[slot(o)] = 0.0
+        else:
+            merged.append(o)
 
     # Sort by executed_at descending (most recent first)
-    merged = list(seen.values())
     merged.sort(
         key=lambda t: t.get("executed_at") or "",
         reverse=True,
@@ -523,7 +579,9 @@ def get_stock_trades(
                 COALESCE(a.amount, 0) AS amount,
                 COALESCE(a.fee, 0) AS fee,
                 a.trade_date AS executed_at,
-                a.description
+                a.description,
+                a.account_id,
+                a.option_type
             FROM activities a
             JOIN accounts acc ON acc.id = a.account_id
             WHERE UPPER(a.symbol) = :symbol
@@ -560,7 +618,9 @@ def get_stock_trades(
                 COALESCE(o.execution_price * o.filled_quantity, 0) AS amount,
                 0 AS fee,
                 o.time_executed AS executed_at,
-                NULL AS description
+                NULL AS description,
+                o.account_id,
+                o.option_ticker
             FROM orders o
             JOIN accounts acc ON acc.id = o.account_id
             WHERE UPPER(o.symbol) = :symbol
@@ -593,7 +653,7 @@ def get_stock_trades(
         #     once. Annotates each trade with `basis_at_trade` which the
         #     enrichment step uses to compute meaningful realized P/L on
         #     closed-out and sold-then-rebought positions.
-        _compute_historical_basis(merged)
+        _compute_historical_basis(merged, _load_splits({symbol}))
 
         # 4. Apply pagination (merged is sorted newest-first by _merge_and_dedup)
         page = merged[offset: offset + limit]
@@ -739,7 +799,9 @@ def get_recent_trades(
                 COALESCE(a.amount, 0) AS amount,
                 COALESCE(a.fee, 0) AS fee,
                 a.trade_date AS executed_at,
-                a.description
+                a.description,
+                a.account_id,
+                a.option_type
             FROM activities a
             JOIN accounts acc ON acc.id = a.account_id
             WHERE a.trade_date >= :cutoff
@@ -781,7 +843,9 @@ def get_recent_trades(
                 COALESCE(o.execution_price * o.filled_quantity, 0) AS amount,
                 0 AS fee,
                 o.time_executed AS executed_at,
-                NULL AS description
+                NULL AS description,
+                o.account_id,
+                o.option_ticker
             FROM orders o
             JOIN accounts acc ON acc.id = o.account_id
             WHERE o.time_executed >= :cutoff
@@ -814,55 +878,67 @@ def get_recent_trades(
             _drop_option_rows(activities, viewer), _drop_option_rows(orders, viewer)
         )
 
-        # 3b. Annotate each trade with its weighted-avg basis at the moment
-        #     it occurred. Without this, `_enrich_trade` falls back to the
-        #     CURRENT positions.avg_cost — which is already split-adjusted
-        #     by SnapTrade — and computes realized P/L on pre-split SELLs
-        #     against a tiny post-split basis (the classic +900% NVDA
-        #     phantom gain). We need the full per-symbol history to compute
-        #     basis correctly, so refetch the older trades that fall
-        #     outside the activity window.
+        # 3b. Annotate each trade with its average cost at that moment. That needs every BUY and
+        #     SELL of the symbols on the page, from both tables and whatever the window, the type
+        #     filter or the fetch limit left out; this gives the same P/L as the stock page.
         symbols_in_page = {(t.get("symbol") or "").upper() for t in merged}
         symbols_in_page.discard("")
         if symbols_in_page:
             placeholders = ",".join(f":sym_{i}" for i in range(len(symbols_in_page)))
-            sym_params = {f"sym_{i}": s for i, s in enumerate(symbols_in_page)}
-            older_rows = execute_sql(
+            sym_params = {f"sym_{i}": s for i, s in enumerate(sorted(symbols_in_page))}
+            history_activities = execute_sql(
                 f"""
                 SELECT
-                    a.id,
-                    a.symbol,
-                    UPPER(a.activity_type) AS side,
-                    a.price,
-                    a.units,
-                    COALESCE(a.amount, 0) AS amount,
-                    COALESCE(a.fee, 0) AS fee,
-                    a.trade_date AS executed_at,
-                    a.description
+                    a.id, a.symbol, UPPER(a.activity_type) AS side, a.price, a.units,
+                    COALESCE(a.amount, 0) AS amount, a.trade_date AS executed_at,
+                    a.description, a.account_id, a.option_type
                 FROM activities a
                 JOIN accounts acc ON acc.id = a.account_id
-                WHERE a.trade_date < :cutoff
-                  AND UPPER(a.symbol) IN ({placeholders})
+                WHERE UPPER(a.symbol) IN ({placeholders})
                   AND UPPER(a.activity_type) IN ('BUY', 'SELL')
                   AND COALESCE(acc.connection_status, 'connected') != 'deleted'
                   {guest_act}
                   {bucket_clause}
-                ORDER BY a.trade_date ASC
-                LIMIT 5000
                 """,
-                params={"cutoff": cutoff, **sym_params, **bucket_params, **guest_params},
+                params={**sym_params, **bucket_params, **guest_params},
                 fetch_results=True,
             ) or []
-            history_for_basis: list[dict] = []
-            for row in older_rows:
-                rd = _row_to_dict(row)
-                rd["source"] = "activity"
-                history_for_basis.append(rd)
-            history_for_basis = _drop_option_rows(history_for_basis, viewer)
-            # Walk the full history (older + current window). The function
-            # annotates `basis_at_trade` in-place on the merged dicts that
-            # belong to `merged`.
-            _compute_historical_basis(history_for_basis + merged)
+            history_orders = execute_sql(
+                f"""
+                SELECT
+                    o.brokerage_order_id AS id, o.symbol, UPPER(o.action) AS side,
+                    o.execution_price AS price, o.filled_quantity AS units,
+                    COALESCE(o.execution_price * o.filled_quantity, 0) AS amount,
+                    o.time_executed AS executed_at,
+                    NULL AS description, o.account_id, o.option_ticker
+                FROM orders o
+                JOIN accounts acc ON acc.id = o.account_id
+                WHERE UPPER(o.symbol) IN ({placeholders})
+                  AND UPPER(o.action) IN ('BUY', 'SELL')
+                  AND o.status IN ('EXECUTED', 'FILLED')
+                  AND o.time_executed IS NOT NULL
+                  AND COALESCE(acc.connection_status, 'connected') != 'deleted'
+                  {guest_ord}
+                  {bucket_clause}
+                """,
+                params={**sym_params, **bucket_params},
+                fetch_results=True,
+            ) or []
+            on_page = {(t["source"], str(t["id"])) for t in merged}
+            history = [{**_row_to_dict(r), "source": "activity"} for r in history_activities]
+            history += [{**_row_to_dict(r), "source": "order"} for r in history_orders]
+            history = _drop_option_rows(
+                [h for h in history if (h["source"], str(h["id"])) not in on_page], viewer
+            )
+            # The walk annotates in place, so the rows of `merged` go in as they are.
+            everything = merged + history
+            _compute_historical_basis(
+                _merge_and_dedup(
+                    [t for t in everything if t["source"] == "activity"],
+                    [t for t in everything if t["source"] == "order"],
+                ),
+                _load_splits(symbols_in_page),
+            )
 
         # 4. Trim to limit
         page = merged[:limit]
