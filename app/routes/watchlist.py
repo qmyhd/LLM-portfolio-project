@@ -12,6 +12,7 @@ from typing import Optional
 from fastapi import APIRouter, Query
 from pydantic import BaseModel
 
+from app.price_round import round_price
 from src.db import execute_sql, row_to_dict
 from src.market_data_service import _CRYPTO_SYMBOLS
 from src.price_service import (
@@ -119,8 +120,8 @@ def get_watchlist_prices(
         items.append(
             WatchlistItem(
                 symbol=symbol,
-                price=round(price, 2),
-                change=round(change, 2),
+                price=round_price(price),
+                change=round_price(change),
                 changePercent=round(change_pct, 2),
                 volume=int(vd.get("volume") or 0),
                 updatedAt=vd.get("latest_date"),

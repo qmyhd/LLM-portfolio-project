@@ -19,6 +19,7 @@ from fastapi import APIRouter, HTTPException, Query, Request
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel
 
+from app.price_round import round_price
 from app.portfolio_total import equity_by_symbol, fetch_price_inputs, pick_price, positions_where
 from app.privacy import redact, viewer_of
 from src.bucket import BucketQuery, bucket_filter_sql, validate_bucket
@@ -83,6 +84,18 @@ def _round_finite(x: Any, places: int) -> float | None:
     except (TypeError, ValueError):
         return None
     return round(f, places) if math.isfinite(f) else None
+
+
+def rp(x: Any, places: int = 2) -> float:
+    """Per-share price for the wire: 2 decimals from $1 up, 4 significant digits below it
+    (a sub-cent price never becomes 0). None, NaN and infinity become 0.0."""
+    v = round_price(x, places)
+    return 0.0 if v is None else v
+
+
+def rpn(x: Any, places: int = 2) -> float | None:
+    """Like `rp`, but None for None, NaN and infinity."""
+    return round_price(x, places)
 
 
 def r2(x: Any) -> float:
@@ -413,8 +426,8 @@ def get_portfolio(
                     symbol=symbol,
                     accountId=str(row_dict.get("account_id") or ""),
                     quantity=quantity,
-                    averageBuyPrice=r2(avg_cost),
-                    currentPrice=r2(current_price),
+                    averageBuyPrice=rp(avg_cost),
+                    currentPrice=rp(current_price),
                     equity=r2(market_value),
                     openPnl=r2(total_gain_loss),
                     openPnlPercent=r2(total_gain_loss_pct),
@@ -438,12 +451,12 @@ def get_portfolio(
                     ReconPositionMeta(
                         symbol=symbol,
                         priceSource=price_source,
-                        priceUsed=r4(current_price),
-                        databentoPrice=r4n(databento_price),
-                        snaptradePrice=r4(snaptrade_price) if snaptrade_price > 0 else None,
-                        yfinancePrice=r4n(yf_price),
+                        priceUsed=rp(current_price, 4),
+                        databentoPrice=rpn(databento_price, 4),
+                        snaptradePrice=rp(snaptrade_price, 4) if snaptrade_price > 0 else None,
+                        yfinancePrice=rpn(yf_price, 4),
                         prevCloseSource=prev_close_source,
-                        prevCloseValue=r4n(prev_close),
+                        prevCloseValue=rpn(prev_close, 4),
                     )
                 )
 
@@ -473,7 +486,7 @@ def get_portfolio(
                         symbol=first.symbol,
                         accountId=",".join(p.accountId for p in group if p.accountId),
                         quantity=total_qty,
-                        averageBuyPrice=r2(w_avg_cost),
+                        averageBuyPrice=rp(w_avg_cost),
                         currentPrice=first.currentPrice,
                         equity=r2(total_eq),
                         openPnl=r2(total_pnl),
@@ -872,15 +885,15 @@ def get_movers(
 
             items.append({
                 "symbol": symbol,
-                "currentPrice": r2(current_price),
-                "previousClose": r2n(prev_closes_map.get(symbol) or (yf_quote.get("previousClose") if yf_quote else None)),
+                "currentPrice": rp(current_price),
+                "previousClose": rpn(prev_closes_map.get(symbol) or (yf_quote.get("previousClose") if yf_quote else None)),
                 "dayChange": r2n(day_change),
                 "dayChangePct": r2n(day_change_pct),
                 "quantity": qty,
                 "equity": r2(equity),
                 "openPnlPct": r2(open_pnl_pct),
                 # raw parts for merging a ticker held in several accounts (non-owners)
-                "_pnl": r2(equity - qty * avg_cost),
+                "_pnl": equity - qty * avg_cost,  # unrounded, like _cost
                 "_cost": qty * avg_cost,  # unrounded, as GET /portfolio merges it
             })
 

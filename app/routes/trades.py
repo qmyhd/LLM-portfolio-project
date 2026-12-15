@@ -29,6 +29,7 @@ from app.privacy import (
     trade_pct,
     viewer_of,
 )
+from app.price_round import round_price
 from src.bucket import BucketQuery, bucket_filter_sql, validate_bucket
 from src.db import execute_sql
 
@@ -197,8 +198,8 @@ def _build_position_map(rows: list) -> dict[str, dict]:
         cp = data["current_price"]
         result[sym] = {
             "quantity": qty,
-            "avg_cost": round(avg_cost, 4),
-            "current_price": round(cp, 4),
+            "avg_cost": avg_cost,  # unrounded: P/L is derived from it; rounded when sent
+            "current_price": cp,
             "market_value": round(qty * cp, 2),
         }
 
@@ -410,15 +411,15 @@ def _enrich_trade(
         tradeDate=str(trade["executed_at"]) if trade.get("executed_at") else None,
         source=trade.get("source", "unknown"),
         description=trade.get("description"),
-        currentPrice=round(current_price, 2) if current_price and not is_option else None,
+        currentPrice=round_price(current_price) if current_price and not is_option else None,
         # On option rows, the underlying's avg_cost is misleading — omit.
         avgCost=(
             None
             if is_option
             else (
-                round(historical_basis, 2)
+                round_price(historical_basis)
                 if historical_basis is not None
-                else (round(avg_cost, 2) if avg_cost else None)
+                else (round_price(avg_cost) if avg_cost else None)
             )
         ),
         totalShares=round(total_shares, 4) if total_shares and not is_option else None,

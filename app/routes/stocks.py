@@ -36,6 +36,7 @@ from app.privacy import (
     viewer_of,
 )
 from src.bucket import BucketQuery, bucket_filter_sql, validate_bucket
+from app.price_round import round_price
 from src.db import execute_sql, row_to_dict
 from src.market_data_service import _CRYPTO_SYMBOLS, get_realtime_quotes_batch
 from src.price_service import (
@@ -409,10 +410,11 @@ def get_stock_profile(
             pos_qty = float(pd_["quantity"] or 0)
             avg_buy = float(pd_["average_buy_price"] or 0) if pd_.get("average_buy_price") is not None else 0
             if pos_qty > 0:
-                pos_val = round(pos_qty * latest, 2)
+                raw_val = pos_qty * latest
+                pos_val = round(raw_val, 2)
                 cost = pos_qty * avg_buy
-                unr_pnl = round(pos_val - cost, 2)
-                unr_pnl_pct = round((unr_pnl / cost) * 100, 2) if cost else None
+                unr_pnl = round(raw_val - cost, 2)
+                unr_pnl_pct = round(((raw_val - cost) / cost) * 100, 2) if cost else None
             else:
                 pos_qty = None  # No actual position; null out so the UI shows "not held"
 
@@ -526,8 +528,8 @@ def get_stock_profile(
         profile = StockProfileCurrent(
             ticker=symbol,
             lastUpdated=now_str,
-            latestClosePrice=round(latest, 2) if latest else None,
-            previousClosePrice=round(prev, 2) if prev else None,
+            latestClosePrice=round_price(latest) if latest else None,
+            previousClosePrice=round_price(prev) if prev else None,
             dailyChangePct=daily_chg_pct,
             # Return metrics from yfinance
             return1wPct=(yf_returns or {}).get("return1w"),
@@ -550,7 +552,7 @@ def get_stock_profile(
             # Position
             currentPositionQty=pos_qty,
             currentPositionValue=pos_val,
-            avgBuyPrice=round(avg_buy, 2) if avg_buy else None,
+            avgBuyPrice=round_price(avg_buy) if avg_buy else None,
             unrealizedPnl=unr_pnl,
             unrealizedPnlPct=unr_pnl_pct,
             # Orders
@@ -918,10 +920,10 @@ def get_stock_ohlcv(
                 bars.append(
                     OHLCVBar(
                         date=bar_date[:10],  # Ensure YYYY-MM-DD
-                        open=round(float(row.get("Open", row.get("open", 0))), 2),
-                        high=round(float(row.get("High", row.get("high", 0))), 2),
-                        low=round(float(row.get("Low", row.get("low", 0))), 2),
-                        close=round(float(row.get("Close", row.get("close", 0))), 2),
+                        open=round_price(row.get("Open", row.get("open", 0))),
+                        high=round_price(row.get("High", row.get("high", 0))),
+                        low=round_price(row.get("Low", row.get("low", 0))),
+                        close=round_price(row.get("Close", row.get("close", 0))),
                         volume=int(row.get("Volume", row.get("volume", 0))),
                     )
                 )
@@ -959,7 +961,7 @@ def get_stock_ohlcv(
                     date=str(row_dict["date"]),
                     action=(row_dict["side"] or "BUY").upper(),
                     price=(
-                        round(float(row_dict["price"]), 2) if row_dict["price"] else 0
+                        round_price(row_dict["price"]) if row_dict["price"] else 0
                     ),
                     quantity=(
                         round(float(row_dict["quantity"]), 4)
