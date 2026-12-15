@@ -573,3 +573,50 @@ def test_calendar_falls_back_to_stored_days_when_yahoo_is_down():
     with patch.object(bk, "fetch_raw_daily_bars", side_effect=NoYahooData("empty")), \
          patch.object(bk, "existing_dates", return_value=set(_days(9, 10))):
         assert bk.trading_calendar(date(2026, 11, 9), date(2026, 11, 11)) == _days(9, 10)
+
+
+# --- full-history mode says what it could not get (F2) ------------------------------------
+def full_outcomes(monkeypatch, n, empty=0, raises=0, failed=0):
+    """`n` traded symbols: `empty` with no Yahoo bars, `raises` with no Yahoo history, `failed`, then good ones."""
+    names = [f"S{i:02d}" for i in range(n)]
+    monkeypatch.setattr(bk, "traded_symbols", lambda: names)
+
+    def one(sym, *a):
+        i = names.index(sym)
+        if i < empty:
+            return {"symbol": sym, "yahoo_bars": 0, "to_insert": 0, "splits": [], "splits_to_write": 0}
+        if i < empty + raises:
+            raise NoYahooData("empty")
+        if i < empty + raises + failed:
+            raise ValueError("boom")
+        return {"symbol": sym, "yahoo_bars": 9, "to_insert": 5, "splits": [], "splits_to_write": 1}
+
+    monkeypatch.setattr(bk, "process", one)
+
+
+def test_full_history_names_symbols_without_data_on_the_last_line(cli, monkeypatch, capsys):
+    run, _ = cli
+    full_outcomes(monkeypatch, 20, empty=1, raises=1)
+    assert run("--all-traded", "--apply") == 0
+    assert capsys.readouterr().out.strip().splitlines()[-1] == (
+        "BACKFILL: fetched 18, skipped 0, no data 2 (S00, S01), failed 0, bars written 90, splits written 18")
+    assert run("--all-traded") == 0
+    assert capsys.readouterr().out.strip().splitlines()[-1] == (
+        "BACKFILL: fetched 18, skipped 0, no data 2 (S00, S01), failed 0, bars written 0 (dry run, 90 to write), "
+        "splits written 0 (dry run, 18 to write)")
+
+
+@pytest.mark.parametrize(("empty", "raises", "failed", "code"), [(0, 0, 0, 0), (2, 0, 0, 0), (3, 0, 0, 1), (2, 1, 0, 1), (0, 0, 1, 1), (20, 0, 0, 1)])
+def test_full_history_exit_code(cli, monkeypatch, empty, raises, failed, code):
+    """1 above 10% without data, and, as before, for any symbol that failed."""
+    run, _ = cli
+    full_outcomes(monkeypatch, 20, empty, raises, failed)
+    assert run("--all-traded", "--apply") == code
+
+
+def test_full_history_counts_up_to_date_symbols_as_skipped(cli, monkeypatch, capsys):
+    run, _ = cli
+    monkeypatch.setattr(bk, "traded_symbols", lambda: ["A"])
+    monkeypatch.setattr(bk, "process", lambda sym, *a: {"symbol": sym, "skipped": "recent", "to_insert": 0, "splits": []})
+    assert run("--all-traded", "--only-missing-since", "5") == 0
+    assert "fetched 0, skipped 1, no data 0" in capsys.readouterr().out

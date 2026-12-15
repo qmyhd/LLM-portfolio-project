@@ -23,7 +23,10 @@ more than 30% in a day inside the window.
 --splits-only writes no bars. It covers every symbol in ohlcv_daily unless --symbols or
 --all-traded narrows it.
 
-In both of those modes:
+Full-history mode (neither of those) ends with a BACKFILL line that names the symbols Yahoo has
+no data for. It exits 1 when they pass 10% of the symbols, or when any symbol failed.
+
+In --recent-days and --splits-only:
   - a split is written only when the bars we store bear it out (see split_support); the others
     are printed as "unconfirmed";
   - each symbol Yahoo answered for gets a split_checks row, which is what unlocks vitals;
@@ -398,14 +401,27 @@ def process(symbol: str, start: date, end: date, apply: bool, only_missing_since
     return result
 
 
+def _written(n: int, apply: bool) -> str:
+    return str(n) if apply else f"0 (dry run, {n} to write)"
+
+
+def backfill_line(results: list[dict], no_data: list[str], failed: list[str], apply: bool) -> str:
+    """The last line of a full-history run."""
+    skipped = sum("skipped" in r for r in results)
+    names = f" ({', '.join(no_data)})" if no_data else ""
+    bars = sum(r.get("inserted", r.get("to_insert", 0)) for r in results)
+    splits = sum(r.get("splits_to_write", 0) for r in results)
+    return (f"BACKFILL: fetched {len(results) - skipped}, skipped {skipped}, no data {len(no_data)}{names}, "
+            f"failed {len(failed)}, bars written {_written(bars, apply)}, splits written {_written(splits, apply)}")
+
+
 def summary_line(results: list[dict], no_data: list[str], failed: list[str], apply: bool) -> str:
     """The run's last line. scripts/nightly_pipeline.py reads it."""
     checked = [r for r in results if "splits" in r]
     unconfirmed = sum(len(r["unconfirmed"]) for r in checked)
     written = sum(r["splits_to_write"] for r in checked)
-    tail = str(written) if apply else f"0 (dry run, {written} to write)"
     return (f"SPLIT CHECK: checked {len(checked)}, no data {len(no_data)}, failed {len(failed)}, "
-            f"unconfirmed {unconfirmed}, written {tail}")
+            f"unconfirmed {unconfirmed}, written {_written(written, apply)}")
 
 
 def main() -> int:
@@ -480,21 +496,25 @@ def main() -> int:
                 r = process(sym, start, end, args.apply, args.only_missing_since)
         except NoYahooData as e:
             log.error("%s: %s", sym, e)
-            (no_data if checks_splits else failed).append(sym)
+            no_data.append(sym)
             continue
         except Exception as e:  # noqa: BLE001 - keep going per symbol
             log.error("%s failed: %s", sym, e)
             failed.append(sym)
             continue
         print(r)
-        results.append(r)
+        if not checks_splits and r.get("yahoo_bars") == 0:
+            no_data.append(sym)
+        else:
+            results.append(r)
     if no_data:
         print(f"NO DATA symbols: {', '.join(no_data)}")
     if failed:
         print(f"FAILED symbols: {', '.join(failed)}")
-    if not checks_splits:
-        return 1 if failed else 0
-    print(summary_line(results, no_data, failed, args.apply))
+    line = summary_line if checks_splits else backfill_line
+    print(line(results, no_data, failed, args.apply))
+    if failed and not checks_splits:
+        return 1
     return 1 if len(failed) + len(no_data) > MAX_BAD_SHARE * len(symbols) else 0
 
 
