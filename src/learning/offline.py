@@ -4,6 +4,7 @@ Two inputs, either or both:
 
 - calls CSV: one row per scored call, columns
   call_id, symbol, kind, dir, verdict, posted_at, result (the scorer's JSON),
+  scored_through (the last price date the score used; without it the report has to guess),
   plus any setup columns to group by (channel, time_horizon, action, trend_at_post, ...).
   Export it read-only with CALLS_EXPORT_SQL (Supabase SQL editor -> Download CSV) once the
   trade-stories tables exist.
@@ -29,7 +30,9 @@ CALLS_EXPORT_SQL = """
 SELECT tc.id AS call_id, tc.symbol, tc.kind, tc.dir, cs.verdict,
        dm."timestamp"::timestamptz AS posted_at, cs.result::text AS result,
        tc.source, tc.horizon AS stated_horizon, dm.channel,
-       i.action, i.direction AS stance, i.time_horizon
+       i.action, i.direction AS stance, i.time_horizon,
+       LEAST((SELECT max(o.date) FROM ohlcv_daily o WHERE o.symbol = tc.symbol AND o.close IS NOT NULL),
+             cs.computed_at::date) AS scored_through
 FROM trade_calls tc
 JOIN call_scores cs ON cs.call_id = tc.id
 JOIN discord_messages dm ON dm.message_id = tc.message_id

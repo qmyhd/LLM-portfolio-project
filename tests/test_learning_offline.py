@@ -4,7 +4,7 @@ import json
 import random
 from pathlib import Path
 
-from src.learning.offline import calls_report, load_sequences, markov_report, read_csv
+from src.learning.offline import CALLS_EXPORT_SQL, calls_report, load_sequences, markov_report, read_csv
 
 SCRIPT = Path(__file__).resolve().parents[1] / "scripts" / "learning_report.py"
 
@@ -108,3 +108,9 @@ def test_script_cli(tmp_path, capsys):
     assert mod.main(["--calls", str(p), "--split", "2025-06-01", "--sequences", str(s)]) == 0
     out = capsys.readouterr().out
     assert "before 2025-06-01" in out and "Transition matrix" in out
+
+
+def test_export_sql_is_one_read_only_select_with_the_price_cut_off():
+    sql = "\n".join(ln for ln in CALLS_EXPORT_SQL.splitlines() if not ln.startswith("--"))
+    assert sql.startswith("SELECT") and sql.count(";") == 1
+    assert "AS scored_through" in sql

@@ -7,20 +7,30 @@ Input rows are shaped like `call_scores` joined to `trade_calls` and `discord_me
 `result` is the scorer's jsonb (a dict, or its JSON text). Any other key on a row (trend
 state at post, stated time horizon, channel, action, a review tag) can be a grouping key.
 
-One row becomes zero or more *outcomes*, each a (horizon, hit) pair with the date it was
-decided:
+One row becomes zero or more *outcomes*, one per horizon, each with a status:
 
-- direction: one outcome per checkpoint that has a return (1 day, 1 week, 1 month,
-  3 months); a hit when the return's sign matches the call. Its "always long" counterpart
-  (did the stock rise) is kept so a bullish-heavy record can be compared with the base rate.
-- target / zone / support / resistance: one outcome from the verdict (right = hit,
-  wrong = miss) at the rule's fixed window. neutral, pending and unscoreable give none;
-  they are counted separately so nothing is hidden.
-- stop: informational only, never an outcome.
+- scored: the result is in, and it is a hit or a miss.
+- pending: its window has not fully passed yet.
+- unscored: the window has passed but the scorer has no result (a price gap, for example).
+- flat: the price ended exactly where it started, so neither direction was right.
+- never touched: a buy zone the price never reached, so there is no "month after touch".
 
-No look-ahead: `as_of` keeps only outcomes decided on or before that date, so a track
-record shown beside a note posted on day D can be built from calls that had played out
-by D.
+What each kind of call is judged on:
+
+- direction: one outcome per checkpoint (1 day, 1 week, 1 month, 3 months); a hit when the
+  return's sign matches the call.
+- target / support / resistance: right or wrong over a fixed window from the post.
+- zone: whether the price was higher a month after it first reached the zone.
+- stop, and calls with nothing to judge (neutral, unscoreable), give no outcome;
+  `verdict_counts` lists them so nothing is hidden.
+
+A call counts only once its whole window has passed, whichever way it went. A target can be
+hit on day 5 but can only be missed at the end of six months, so counting hits as they land
+would show a near-perfect record that decays later (support and resistance are the mirror:
+breaks land early). The day used to decide whether a window has passed is, per row, the
+earlier of `as_of` and the row's `scored_through` (the last price date its score used).
+With neither, it is the latest price date found anywhere in the rows. This also gives no
+look-ahead: a record shown beside a note posted on day D can be built with `as_of=D`.
 """
 
 from __future__ import annotations
@@ -29,8 +39,9 @@ import json
 from collections import Counter, defaultdict
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
-from datetime import date, datetime, timedelta
+from datetime import date, timedelta
 
+from src.learning.dates import to_date
 from src.learning.stats import Interval, wilson
 
 KIND_HORIZON = {
@@ -42,15 +53,29 @@ KIND_HORIZON = {
 CHECKPOINT_ORDER = ("1 day", "1 week", "1 month", "3 months")
 MIN_N_DEFAULT = 20
 
+# Calendar days after which a window of trading bars has surely finished. For a single return
+# the scorer itself refuses anything longer than bars * 1.6 + 6 days (prices.forward), so that
+# is the limit. For the running windows: 63 bars take at most 96 days and 126 at most 187 on
+# the 2000-2040 NYSE holiday calendar.
+CHECKPOINT_DAYS = {"1 day": 7, "1 week": 14, "1 month": 39, "3 months": 106}
+WINDOW_DAYS = {"target": 190, "support": 100, "resistance": 100, "zone": 100}
+
+SCORED, PENDING, UNSCORED = "scored", "pending", "unscored"
+FLAT, NEVER_TOUCHED = "flat", "never touched"
+
+# Kinds whose one result can land early while the other has to wait for the window to end.
+FIRST_PASSAGE = ("target", "support", "resistance")
+MAX_UNSCORED_SHARE = 0.1
+
 
 @dataclass(frozen=True)
 class Outcome:
     call_id: object
     kind: str
     horizon: str
-    hit: bool
-    rose: bool | None  # direction only: did the stock close higher at this checkpoint
-    decided_on: date | None
+    status: str
+    hit: bool | None  # scored only
+    rose: bool | None  # scored direction calls only: did the stock close higher
     row: Mapping
 
 
@@ -64,33 +89,39 @@ def _as_dict(result) -> dict:
     raise TypeError(f"result must be a mapping or JSON text, got {type(result).__name__}")
 
 
-def _to_date(v) -> date | None:
-    if v is None or v == "":
-        return None
-    if isinstance(v, datetime):
-        return v.date()
-    if isinstance(v, date):
-        return v
-    s = str(v)
-    try:
-        return date.fromisoformat(s[:10])
-    except ValueError:
-        return None
+def data_through(rows: Iterable[Mapping]) -> date | None:
+    """The latest price date any result refers to: proof that prices ran at least this far."""
+    seen = []
+    for row in rows:
+        result = _as_dict(row.get("result"))
+        seen += [cp.get("date") for cp in result.get("checkpoints") or [] if cp.get("ret") is not None]
+        seen += [result.get(k) for k in ("hitDate", "touchDate", "breakDate", "lowestDate")]
+    return max((d for d in map(to_date, seen) if d), default=None)
 
 
-def _add_days(d: date | None, n: int | None) -> date | None:
-    if d is None or n is None:
-        return None
-    return d + timedelta(days=int(n))
+def _status(known_on: date | None, through: date, ret: float | None) -> str:
+    """Status of a single return that is known once `known_on` has passed."""
+    if known_on is not None and known_on > through:
+        return PENDING
+    if ret is None:
+        return UNSCORED
+    return FLAT if ret == 0 else SCORED
 
 
-def outcomes(row: Mapping) -> list[Outcome]:
-    """The scored outcomes one call row contributes (see module docstring)."""
-    kind = row.get("kind")
-    verdict = row.get("verdict")
+def _after(d: date | None, days: int) -> date | None:
+    return None if d is None else d + timedelta(days=days)
+
+
+def outcomes(row: Mapping, through: date) -> list[Outcome]:
+    """What one call row contributes, judged with prices up to `through` (see module docstring)."""
+    kind, verdict = row.get("kind"), row.get("verdict")
     result = _as_dict(row.get("result"))
-    posted = _to_date(row.get("posted_at"))
-    cid = row.get("call_id")
+    posted = to_date(row.get("posted_at"))
+
+    def make(horizon: str, status: str, hit: bool | None = None, rose: bool | None = None) -> Outcome:
+        scored = status == SCORED
+        return Outcome(row.get("call_id"), kind, horizon, status, hit if scored else None, rose if scored else None, row)
+
     if kind == "direction":
         d = row.get("dir")
         d = None if d in (None, "") else int(d)
@@ -98,51 +129,53 @@ def outcomes(row: Mapping) -> list[Outcome]:
             return []
         out = []
         for cp in result.get("checkpoints") or []:
-            ret = cp.get("ret")
-            if ret is None:
-                continue
-            ret = float(ret)
-            sign = 1 if ret > 0 else -1 if ret < 0 else 0
-            out.append(Outcome(cid, kind, cp.get("label") or "?", sign == d, ret > 0, _to_date(cp.get("date")), row))
+            label = cp.get("label") or "?"
+            ret = None if cp.get("ret") is None else float(cp["ret"])
+            known_on = (to_date(cp.get("date")) if ret is not None else None) or _after(
+                posted, CHECKPOINT_DAYS.get(label, CHECKPOINT_DAYS["3 months"])
+            )
+            rose = ret is not None and ret > 0
+            out.append(make(label, _status(known_on, through, ret), rose == (d == 1), rose))
         return out
-    if kind in KIND_HORIZON and verdict in ("right", "wrong"):
-        decided = _decided_on(kind, result, posted)
-        return [Outcome(cid, kind, KIND_HORIZON[kind], verdict == "right", None, decided, row)]
-    return []
 
-
-def _decided_on(kind: str, result: dict, posted: date | None) -> date | None:
-    """Best available date the verdict became known (conservative when unknown)."""
-    if kind == "target":
-        return _to_date(result.get("hitDate"))  # a miss is only known at the window end: None
+    if kind not in KIND_HORIZON or verdict in ("unscoreable", None, ""):
+        return []
+    horizon = KIND_HORIZON[kind]
+    window_end = _after(posted, WINDOW_DAYS[kind])
     if kind == "zone":
-        m1 = result.get("m1") or {}
-        touch = _to_date(result.get("touchDate"))
-        # The 1-month return is known about 21 trading days (~31 calendar days) after the touch.
-        return _add_days(touch, 31) if m1.get("ret") is not None else None
-    if kind in ("support", "resistance"):
-        return _to_date(result.get("breakDate"))
-    return posted
-
-
-def _decided_by(o: Outcome, as_of: date) -> bool:
-    if o.decided_on is not None:
-        return o.decided_on <= as_of
-    # Unknown decision date: only count it when the longest window has surely passed.
-    posted = _to_date(o.row.get("posted_at"))
-    return posted is not None and _add_days(posted, 190) <= as_of
+        touch = to_date(result.get("touchDate"))
+        if touch is not None:
+            ret = (result.get("m1") or {}).get("ret")
+            ret = None if ret is None else float(ret)
+            # A rise and a fall are both known on the same day, so waiting from the touch is fair.
+            status = _status(_after(touch, CHECKPOINT_DAYS["1 month"]), through, ret)
+            return [make(horizon, status, ret is not None and ret > 0)]
+        if window_end is not None and window_end > through:
+            return [make(horizon, PENDING)]
+        return [make(horizon, NEVER_TOUCHED if verdict == "wrong" else UNSCORED)]
+    if verdict == "neutral":  # already past the target when posted: nothing to judge
+        return []
+    if window_end is not None and window_end > through:
+        return [make(horizon, PENDING)]
+    if window_end is None or verdict not in ("right", "wrong"):
+        return [make(horizon, UNSCORED)]
+    return [make(horizon, SCORED, verdict == "right")]
 
 
 @dataclass(frozen=True)
 class Group:
     key: tuple
-    n: int
+    n: int  # scored outcomes; every other status is counted beside it, never inside it
     hits: int
     rate: float | None
     interval: Interval
     always_long_rate: float | None  # direction outcomes only
     calls: int
-    enough: bool  # n >= min_n: safe to show as a badge
+    pending: int
+    unscored: int
+    flat: int
+    never_touched: int
+    why_hidden: str | None  # plain-words reason this is not fit for a badge, or None
 
 
 def _keyfn(by: Sequence[str] | Callable[[Outcome], tuple]) -> Callable[[Outcome], tuple]:
@@ -163,6 +196,19 @@ def _keyfn(by: Sequence[str] | Callable[[Outcome], tuple]) -> Callable[[Outcome]
     return f
 
 
+def _visible(rows: Iterable[Mapping], as_of: date | None) -> Iterable[Outcome]:
+    """Every outcome of every call that existed on `as_of`, each judged as of its own cut date."""
+    rows = list(rows)
+    fallback = as_of or data_through(rows) or date.min
+    for row in rows:
+        posted = to_date(row.get("posted_at"))
+        if as_of is not None and posted is not None and posted > as_of:
+            continue
+        own = to_date(row.get("scored_through"))
+        through = fallback if own is None else own if as_of is None else min(own, as_of)
+        yield from outcomes(row, through)
+
+
 def aggregate(
     rows: Iterable[Mapping],
     by: Sequence[str] | Callable[[Outcome], tuple] = ("kind", "horizon"),
@@ -170,39 +216,45 @@ def aggregate(
     as_of: date | None = None,
     min_n: int = MIN_N_DEFAULT,
 ) -> list[Group]:
-    """Hit rate per group, sorted by key. `as_of` drops outcomes not yet decided by then."""
+    """Hit rate per group, sorted by key, with the calls that are not in the rate counted beside it."""
     key = _keyfn(by)
-    hits: Counter = Counter()
-    n: Counter = Counter()
-    rose: Counter = Counter()
-    n_dir: Counter = Counter()
-    calls: dict[tuple, set] = defaultdict(set)
-    for row in rows:
-        for o in outcomes(row):
-            if as_of is not None and not _decided_by(o, as_of):
-                continue
-            k = key(o)
-            n[k] += 1
-            hits[k] += o.hit
-            calls[k].add(o.call_id)
-            if o.rose is not None:
-                n_dir[k] += 1
-                rose[k] += o.rose
-    groups = []
-    for k in sorted(n, key=_sort_key):
-        groups.append(
-            Group(
-                key=k,
-                n=n[k],
-                hits=hits[k],
-                rate=hits[k] / n[k] if n[k] else None,
-                interval=wilson(hits[k], n[k]),
-                always_long_rate=(rose[k] / n_dir[k]) if n_dir[k] else None,
-                calls=len(calls[k]),
-                enough=n[k] >= min_n,
-            )
-        )
-    return groups
+    grouped: dict[tuple, list[Outcome]] = defaultdict(list)
+    for o in _visible(rows, as_of):
+        grouped[key(o)].append(o)
+    return [_group(k, grouped[k], min_n) for k in sorted(grouped, key=_sort_key)]
+
+
+def _group(key: tuple, members: list[Outcome], min_n: int) -> Group:
+    scored = [o for o in members if o.status == SCORED]
+    status = Counter(o.status for o in members)
+    n, hits = len(scored), sum(o.hit for o in scored)
+    rose = [o.rose for o in scored if o.rose is not None]
+    return Group(
+        key=key,
+        n=n,
+        hits=hits,
+        rate=hits / n if n else None,
+        interval=wilson(hits, n),
+        always_long_rate=sum(rose) / len(rose) if rose else None,
+        calls=len({o.call_id for o in scored}),
+        pending=status[PENDING],
+        unscored=status[UNSCORED],
+        flat=status[FLAT],
+        never_touched=status[NEVER_TOUCHED],
+        why_hidden=_why_hidden(members, n, min_n),
+    )
+
+
+def _why_hidden(members: list[Outcome], n: int, min_n: int) -> str | None:
+    if not n:
+        return "nothing has played out yet"
+    if n < min_n:
+        return f"too few to show: {n}, needs {min_n}"
+    racing = Counter(o.status for o in members if o.kind in FIRST_PASSAGE)
+    done = racing[SCORED] + racing[UNSCORED]
+    if done and racing[UNSCORED] / done > MAX_UNSCORED_SHARE:
+        return f"{racing[UNSCORED]} of {done} finished windows have no verdict, so the rate would be lopsided"
+    return None
 
 
 def _sort_key(k: tuple) -> tuple:
@@ -225,16 +277,16 @@ def verdict_counts(rows: Iterable[Mapping]) -> dict[str, Counter]:
 
 def badge(group: Group) -> str | None:
     """Plain-words badge text, or None when the sample is too small to show."""
-    if not group.enough or group.rate is None:
+    if group.why_hidden or group.rate is None:
         return None
     lo, hi = round(group.interval.low * 100), round(group.interval.high * 100)
-    return f"{round(group.rate * 100)}% of {group.n} (likely {lo}–{hi}%)"
+    return f"{round(group.rate * 100)}% of {group.n} (likely {lo}–{hi}%), {group.pending} pending"
 
 
 def time_split(rows: Sequence[Mapping], cutoff: date) -> tuple[list[Mapping], list[Mapping]]:
     """Rows posted before `cutoff` and rows posted on or after it. Never shuffles."""
     before, after = [], []
     for r in rows:
-        d = _to_date(r.get("posted_at"))
+        d = to_date(r.get("posted_at"))
         (before if d is not None and d < cutoff else after).append(r)
     return before, after

@@ -1,11 +1,17 @@
 import json
-from datetime import date
+from datetime import date, timedelta
 
 import pytest
 
 from src.learning.calls_record import (
+    FLAT,
+    NEVER_TOUCHED,
+    PENDING,
+    SCORED,
+    UNSCORED,
     aggregate,
     badge,
+    data_through,
     outcomes,
     time_split,
     verdict_counts,
@@ -55,32 +61,125 @@ ROWS = [
 ]
 
 
+LATE = date(2026, 12, 31)  # every window below has finished
+
+
+def _scored(row, through=LATE):
+    return [(x.horizon, x.hit) for x in outcomes(row, through) if x.status == SCORED]
+
+
+def _statuses(row, through=LATE):
+    return [x.status for x in outcomes(row, through)]
+
+
 def test_direction_outcomes_per_checkpoint():
-    o = outcomes(ROWS[0])
-    assert [x.horizon for x in o] == ["1 day", "1 week", "1 month", "3 months"]
-    assert [x.hit for x in o] == [True, True, True, False]
-    assert [x.rose for x in o] == [True, True, True, False]
+    assert _scored(ROWS[0]) == [("1 day", True), ("1 week", True), ("1 month", True), ("3 months", False)]
+    assert [x.rose for x in outcomes(ROWS[0], LATE)] == [True, True, True, False]
 
 
-def test_direction_skips_missing_returns_and_bearish_hits_on_falls():
-    o = outcomes(ROWS[2])
-    assert len(o) == 3
-    assert [x.hit for x in o] == [True, True, False]
+def test_direction_bearish_hits_on_falls_and_a_missing_return_is_not_scored():
+    assert _scored(ROWS[2]) == [("1 day", True), ("1 week", True), ("1 month", False)]
+    assert _statuses(ROWS[2])[3] == UNSCORED
+    assert _statuses(ROWS[2], date(2025, 6, 1))[3] == PENDING
 
 
-def test_flat_return_is_a_miss():
-    o = outcomes(_dir(10, 1, [0.0, None, None, None]))
-    assert o[0].hit is False and o[0].rose is False
+@pytest.mark.parametrize("d", [1, -1])
+def test_flat_return_is_undecided_not_a_miss_either_way(d):
+    row = _dir(10, d, [0.0, 0.01 * d, None, None])
+    assert _statuses(row)[:2] == [FLAT, SCORED]
+    g = {g.key: g for g in aggregate([row], as_of=LATE)}[("direction", "1 day")]
+    assert (g.n, g.hits, g.rate, g.flat) == (0, 0, None, 1)
 
 
-def test_level_kinds_one_outcome_and_neutral_pending_none():
-    assert [(x.horizon, x.hit) for x in outcomes(ROWS[3])] == [("6 months", True)]
-    assert [(x.horizon, x.hit) for x in outcomes(ROWS[4])] == [("6 months", False)]
-    assert outcomes(ROWS[6]) == [] and outcomes(ROWS[7]) == [] and outcomes(ROWS[8]) == []
+def test_level_kinds_one_outcome_and_neutral_none():
+    assert _scored(ROWS[3]) == [("6 months", True)]
+    assert _scored(ROWS[4]) == [("6 months", False)]
+    assert outcomes(ROWS[7], LATE) == [] and outcomes(ROWS[8], LATE) == []
+    assert _statuses(ROWS[6]) == [PENDING]
+
+
+# ---- a call counts only once its whole window has passed -----------------------------------
+def _first_passage(kind, early, late):
+    """20 calls posted on one day: ten resolve by day 19 as `early`, ten only at the window end."""
+    key = "hitDate" if kind == "target" else "breakDate"
+    base = {"kind": kind, "posted_at": "2025-01-01"}
+    return [
+        {**base, "call_id": i, "symbol": f"S{i}", "verdict": early, "result": {key: f"2025-01-{10 + i}"}}
+        for i in range(10)
+    ] + [{**base, "call_id": 10 + i, "symbol": f"S{10 + i}", "verdict": late, "result": {}} for i in range(10)]
+
+
+@pytest.mark.parametrize(
+    "kind,early,late,still_open",
+    [("target", "right", "wrong", 59), ("support", "wrong", "right", 59), ("resistance", "wrong", "right", 59)],
+)
+def test_early_results_do_not_count_before_the_slow_ones_can(kind, early, late, still_open):
+    # The reviewer's demo: this read 100% (n=10) on day 59 and 50% (n=20) on day 212.
+    rows = _first_passage(kind, early, late)
+    posted = date(2025, 1, 1)
+    (g,) = aggregate(rows, as_of=posted + timedelta(days=still_open))
+    assert (g.n, g.rate, g.pending) == (0, None, 20)
+    (g,) = aggregate(rows, as_of=posted + timedelta(days=212))
+    assert (g.n, g.rate, g.pending) == (20, 0.5, 0)
+    # The rate never takes any other value on the way.
+    seen = {aggregate(rows, as_of=posted + timedelta(days=k))[0].rate for k in range(0, 260)}
+    assert seen == {None, 0.5}
+
+
+def test_without_as_of_the_cut_is_the_latest_price_date_in_the_rows():
+    rows = _first_passage("target", "right", "wrong")
+    assert data_through(rows) == date(2025, 1, 19)
+    (g,) = aggregate(rows)
+    assert (g.n, g.pending) == (0, 20)
+    assert data_through([{"posted_at": "2025-01-01", "result": {}}]) is None
+
+
+def test_scored_through_caps_as_of():
+    # Prices for this symbol stop on 1/31, so asking "as of" a later day cannot finish the window.
+    rows = [{**r, "scored_through": "2025-01-31"} for r in _first_passage("target", "right", "pending")]
+    (g,) = aggregate(rows, as_of=date(2025, 12, 31))
+    assert (g.n, g.pending, g.unscored) == (0, 20, 0)
+
+
+def test_a_finished_window_with_no_verdict_is_reported_and_blocks_the_badge():
+    rows = _first_passage("target", "right", "pending")  # the misses never got a verdict
+    (g,) = aggregate(rows, as_of=date(2025, 12, 31), min_n=1)
+    assert (g.n, g.unscored) == (10, 10)
+    assert badge(g) is None and "no verdict" in g.why_hidden
+
+
+def test_calls_posted_after_as_of_do_not_exist_yet():
+    assert aggregate(ROWS, as_of=date(2024, 12, 1)) == []
+
+
+# ---- zones -----------------------------------------------------------------------------------
+def _zone(touch="2025-04-03", ret=0.04, verdict="right"):
+    result = {"touchDate": touch, "m1": {"ret": ret}} if touch else {"lowest": 9.5, "lowestDate": "2025-05-01"}
+    return {"call_id": 1, "symbol": "X", "kind": "zone", "verdict": verdict, "posted_at": "2025-04-01", "result": result}
+
+
+def test_zone_month_waits_for_the_longest_a_month_of_bars_can_take():
+    touch = date(2025, 4, 3)
+    # 21 bars have taken up to 34 calendar days; the scorer accepts up to 39.
+    assert _statuses(_zone(), touch + timedelta(days=34)) == [PENDING]
+    assert _statuses(_zone(), touch + timedelta(days=39)) == [SCORED]
+
+
+def test_zone_never_touched_is_counted_apart_from_the_month_after_touch():
+    rows = [_zone(), {**_zone(touch=None, verdict="wrong"), "call_id": 2}]
+    (g,) = aggregate(rows, as_of=LATE)
+    assert g.key == ("zone", "1 month after touch")
+    assert (g.n, g.hits, g.never_touched) == (1, 1, 1)
+    assert _statuses(rows[1]) == [NEVER_TOUCHED]
+    assert _statuses(rows[1], date(2025, 5, 1)) == [PENDING]
+
+
+def test_zone_flat_month_is_undecided():
+    assert _statuses(_zone(ret=0.0, verdict="wrong")) == [FLAT]
 
 
 def test_aggregate_by_kind_and_horizon():
-    groups = {g.key: g for g in aggregate(ROWS, min_n=2)}
+    groups = {g.key: g for g in aggregate(ROWS, as_of=LATE, min_n=2)}
     one_month = groups[("direction", "1 month")]
     assert (one_month.n, one_month.hits, one_month.calls) == (3, 2, 3)
     assert one_month.always_long_rate == pytest.approx(1.0)  # every stock rose at 1 month
@@ -93,29 +192,27 @@ def test_aggregate_by_kind_and_horizon():
 
 
 def test_aggregate_by_setup_column():
-    groups = {g.key: g for g in aggregate(ROWS, by=("trend", "horizon"))}
+    groups = {g.key: g for g in aggregate(ROWS, by=("trend", "horizon"), as_of=LATE)}
     assert groups[("bullish", "1 month")].hits == 2
     assert groups[("bearish", "1 month")].hits == 0
 
 
 def test_as_of_blocks_look_ahead():
-    # On 2025-04-10 only the 1-day and 1-week checkpoints of the April calls had happened,
-    # the target hit on 4/20 had not, and the zone's 1-month return was not known yet.
+    # On 2025-04-10 only the 1-day and 1-week checkpoints of the April calls had happened.
     groups = {g.key: g for g in aggregate(ROWS, as_of=date(2025, 4, 10))}
-    assert ("direction", "1 month") not in groups
     assert groups[("direction", "1 week")].n == 3
-    assert ("zone", "1 month after touch") not in groups
-    # The January target miss has no decision date; it counts only once its window surely passed.
-    assert ("target", "6 months") not in groups
+    for key in (("direction", "1 month"), ("zone", "1 month after touch"), ("target", "6 months")):
+        assert groups[key].n == 0 and groups[key].rate is None and groups[key].pending > 0
+    # By 7/15 the January target's window is over; the April one hit on 4/20 but is still open.
     later = {g.key: g for g in aggregate(ROWS, as_of=date(2025, 7, 15))}
-    assert later[("target", "6 months")].n == 2
+    assert (later[("target", "6 months")].n, later[("target", "6 months")].pending) == (1, 1)
     assert later[("zone", "1 month after touch")].n == 1
 
 
 def test_badge_hidden_below_min_n():
-    small = aggregate(ROWS, min_n=20)
+    small = aggregate(ROWS, as_of=LATE, min_n=20)
     assert all(badge(g) is None for g in small)
-    shown = [g for g in aggregate(ROWS, min_n=3) if g.key == ("direction", "1 month")][0]
+    shown = [g for g in aggregate(ROWS, as_of=LATE, min_n=3) if g.key == ("direction", "1 month")][0]
     assert badge(shown).startswith("67% of 3 (likely ")
 
 
