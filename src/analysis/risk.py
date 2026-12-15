@@ -140,7 +140,7 @@ def compute_portfolio_risk(
     """Compute portfolio-wide risk metrics.
 
     Args:
-        returns_data: {ticker: array of daily returns}
+        returns_data: {ticker: daily returns, as a Series indexed by date (or a plain array)}
         weights: {ticker: portfolio weight (0-1)}
         sector_map: {ticker: sector_name}
         total_value: Total portfolio value in dollars
@@ -153,16 +153,15 @@ def compute_portfolio_risk(
     if not tickers:
         return _empty_portfolio_risk_report()
 
-    # Align returns to same length (use shortest). If any series is empty the
-    # shortest length is 0, which makes np.percentile([]) raise and the
-    # DataFrame construction fail on ragged arrays — bail to a neutral report.
-    min_len = min(len(r) for r in returns_data.values())
-    if min_len == 0:
+    # Dated series are matched by date (a missing bar must not pair Monday's move in one stock
+    # with Tuesday's in another); plain arrays by position from the end. No common day, no report.
+    if all(isinstance(r, pd.Series) for r in returns_data.values()):
+        returns_df = pd.concat(returns_data, axis=1, join="inner")
+    else:
+        min_len = min(len(r) for r in returns_data.values())
+        returns_df = pd.DataFrame({t: np.asarray(r)[-min_len:] if min_len else [] for t, r in returns_data.items()})
+    if returns_df.empty:
         return _empty_portfolio_risk_report()
-    aligned = {t: r[-min_len:] for t, r in returns_data.items()}
-
-    # Build returns DataFrame
-    returns_df = pd.DataFrame(aligned)
 
     # Portfolio returns (weighted)
     weight_array = np.array([weights.get(t, 0.0) for t in tickers])
@@ -170,8 +169,9 @@ def compute_portfolio_risk(
     portfolio_returns = returns_df.values @ weight_array
 
     # VaR 95% (historical simulation)
-    var_95_1d_pct = float(np.percentile(portfolio_returns, 5))
-    var_95_1d = abs(var_95_1d_pct) * total_value
+    # A loss, as a positive fraction. If even the 5th percentile day is a gain there is no loss.
+    var_95_1d_pct = max(0.0, -float(np.percentile(portfolio_returns, 5)))
+    var_95_1d = var_95_1d_pct * total_value
 
     # 5-day VaR: scale by sqrt(5)
     var_95_5d = var_95_1d * np.sqrt(5)
@@ -191,7 +191,7 @@ def compute_portfolio_risk(
     # Diversification ratio: weighted avg individual vol / portfolio vol
     individual_vols = returns_df.std() * np.sqrt(252)
     weighted_avg_vol = float(np.sum(weight_array * individual_vols.values))
-    portfolio_vol = float(np.std(portfolio_returns) * np.sqrt(252))
+    portfolio_vol = float(np.std(portfolio_returns, ddof=1) * np.sqrt(252))
     diversification_ratio = weighted_avg_vol / portfolio_vol if portfolio_vol > 0 else 1.0
 
     # Top risk contributors (marginal VaR contribution)
@@ -218,8 +218,8 @@ def compute_portfolio_risk(
     return PortfolioRiskReport(
         var_95_1d=round(var_95_1d, 2),
         var_95_5d=round(var_95_5d, 2),
-        var_95_1d_pct=round(abs(var_95_1d_pct) * 100.0, 2),
-        var_95_5d_pct=round(abs(var_95_1d_pct) * 100.0 * float(np.sqrt(5)), 2),
+        var_95_1d_pct=round(var_95_1d_pct * 100.0, 2),
+        var_95_5d_pct=round(var_95_1d_pct * 100.0 * float(np.sqrt(5)), 2),
         concentration_hhi=round(hhi, 4),
         diversification_ratio=round(diversification_ratio, 4),
         correlation_matrix=correlation_dict,

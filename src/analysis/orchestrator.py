@@ -29,6 +29,7 @@ from src.analysis.models import (
     PortfolioRiskReport,
     PositionData,
 )
+from src.analysis.risk import MIN_BARS as RISK_MIN_BARS
 from src.analysis.risk import compute_portfolio_risk
 from src.analysis.sentiment_score import parse_confidence
 from src.sql_clauses import guest_human_message_clause, sentiment_source_clause
@@ -60,6 +61,29 @@ def _assemble_ideas(idea_rows) -> list[IdeaData]:
             )
         )
     return ideas
+
+
+def _load_adjusted_ohlcv(symbol: str):
+    """About 400 days of daily bars on today's share basis (`ohlcv_daily` is raw): prices are
+    multiplied by the split factor and volume divided by it, so a 10-for-1 split is not a -90%
+    day. Rows without a positive close are dropped. Returns an empty DataFrame for no data."""
+    from datetime import date
+
+    from src.price_service import get_ohlcv
+    from src.trade_story.prices import adjust_factor, load_splits_by_symbol
+
+    df = get_ohlcv(symbol, date.today() - timedelta(days=400), date.today())
+    if df is None or df.empty:
+        return df
+    df = df[df["Close"] > 0]
+    splits = load_splits_by_symbol([symbol.upper()]).get(symbol.upper(), [])
+    if splits and not df.empty:
+        factor = [adjust_factor(splits, d.date()) for d in df.index]
+        df = df.copy()
+        for col in ("Open", "High", "Low", "Close"):
+            df[col] = df[col] * factor
+        df["Volume"] = df["Volume"] / factor
+    return df
 
 
 def _is_crypto(ticker: str) -> bool:
@@ -156,11 +180,7 @@ def _assemble_input(
     # enough trading bars for a 200-day SMA and the other indicators.
     if not _is_crypto(ticker_upper):
         try:
-            from datetime import date, timedelta
-
-            from src.price_service import get_ohlcv
-
-            df = get_ohlcv(ticker_upper, date.today() - timedelta(days=400), date.today())
+            df = _load_adjusted_ohlcv(ticker_upper)
             if df is not None and not df.empty:
                 for idx, row in df.iterrows():
                     ohlcv_bars.append(
@@ -572,12 +592,13 @@ def _get_portfolio_risk_sync(
         if not allow_compute:
             return None
 
-    # Fetch top 15 positions by market value. Filter to:
+    # Fetch the top 15 symbols by market value, one row per symbol: a stock held in two
+    # accounts is one holding. `positions` has no market_value column. Filter to:
     # - non-zero quantity
     # - accounts not flagged as deleted (orphaned re-links)
     # - the requested bucket (if any)
     pos_sql = """
-        SELECT p.symbol, p.quantity, p.market_value
+        SELECT p.symbol, SUM(p.quantity * COALESCE(p.current_price, p.price)) AS market_value
         FROM positions p
         WHERE p.quantity > 0
           AND NOT EXISTS (
@@ -595,7 +616,7 @@ def _get_portfolio_risk_sync(
             " )"
         )
         pos_params["bucket"] = bucket
-    pos_sql += " ORDER BY p.market_value DESC NULLS LAST LIMIT 15"
+    pos_sql += " GROUP BY p.symbol ORDER BY market_value DESC NULLS LAST LIMIT 15"
 
     pos_rows = execute_sql(
         pos_sql,
@@ -618,9 +639,7 @@ def _get_portfolio_risk_sync(
         return empty_report.model_dump(mode="json")
 
     # Collect OHLCV returns and weights
-    import numpy as np
-
-    returns_data: dict[str, np.ndarray] = {}
+    returns_data: dict = {}  # symbol -> daily returns, indexed by date
     weights: dict[str, float] = {}
     sector_map: dict[str, str] = {}
     total_market_value = 0.0
@@ -638,14 +657,10 @@ def _get_portfolio_risk_sync(
 
         # Get OHLCV returns (same get_ohlcv signature/column fix as above).
         try:
-            from datetime import date, timedelta
-
-            from src.price_service import get_ohlcv
-
-            df = get_ohlcv(symbol, date.today() - timedelta(days=400), date.today())
-            if df is not None and not df.empty and len(df) > 10:
-                returns = df["Close"].pct_change().dropna().values
-                returns_data[symbol] = returns
+            df = _load_adjusted_ohlcv(symbol)
+            # A holding with a few weeks of bars would cut everyone's history to its own length.
+            if df is not None and len(df) > RISK_MIN_BARS:
+                returns_data[symbol] = df["Close"].pct_change().dropna()
         except Exception:
             logger.warning("Failed to fetch OHLCV for portfolio risk: %s", symbol, exc_info=True)
 
