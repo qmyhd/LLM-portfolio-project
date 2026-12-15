@@ -21,26 +21,13 @@ from app.privacy import guest_human_message_clause, viewer_of
 from src.analysis.sentiment_score import HALF_LIFE_DAYS, LOOKBACK_DAYS, ideas_from_rows, summarize
 from src.config import OWNER_DISCORD_AUTHOR, OWNER_DISCORD_AUTHOR_ID
 from src.db import execute_sql
+from src.sql_clauses import not_market_sims, sentiment_source_clause
 
 logger = logging.getLogger(__name__)
 router = APIRouter()
 
 _WINDOW_DAYS = {"7d": 7, "30d": 30, "90d": 90, "1y": 365}
 _ALL_TICKERS = {"", "ALL", "*"}
-
-
-def not_market_sims(dm: str = "dm") -> str:
-    """SQL condition (no leading AND): the message is not in the market-sims channel."""
-    return f"COALESCE({dm}.channel, '') NOT ILIKE '%market-sims%'"
-
-
-def sentiment_source_clause(dm: str = "dm", dpi: str = "dpi") -> str:
-    """SQL condition (no leading AND) for ideas that may move a sentiment score."""
-    return (
-        f"({dm}.message_id IS NOT NULL AND {dm}.is_bot IS NOT TRUE "
-        f"AND {dm}.is_command IS NOT TRUE AND {dpi}.is_noise IS NOT TRUE "
-        f"AND {not_market_sims(dm)})"
-    )
 
 
 class SentimentSide(BaseModel):

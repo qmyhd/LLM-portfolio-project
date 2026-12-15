@@ -75,7 +75,7 @@ def to_utc(value: Any) -> datetime | None:
     return dt.replace(tzinfo=timezone.utc) if dt.tzinfo is None else dt.astimezone(timezone.utc)
 
 
-def _confidence(value: Any) -> float:
+def parse_confidence(value: Any) -> float:
     if value is None:
         return 0.5
     try:
@@ -109,7 +109,7 @@ def ideas_from_rows(
                 message_id=str(m.get("message_id") or ""),
                 symbol=str(sym).upper() if sym else None,
                 direction=str(m.get("direction") or "neutral").lower(),
-                confidence=_confidence(m.get("confidence")),
+                confidence=parse_confidence(m.get("confidence")),
                 posted_at=posted,
                 mine=mine,
                 key=str(m.get("id") or ""),
@@ -119,7 +119,9 @@ def ideas_from_rows(
     return out
 
 
-def _weights(ideas: list[Idea], as_of: datetime, half_life: float) -> list[tuple[Idea, float]]:
+def weights(ideas: list[Idea], as_of: datetime, half_life: float = HALF_LIFE_DAYS) -> list[tuple[Idea, float]]:
+    """One (idea, weight) per idea posted by ``as_of``: confidence x 0.5^(age/half-life),
+    divided by the number of ideas its message contributed, so each message counts once."""
     live = [i for i in ideas if i.posted_at <= as_of]
     per_message = Counter(i.message_id for i in live)
     out = []
@@ -137,7 +139,7 @@ class Score:
 
 
 def score(ideas: list[Idea], as_of: datetime, half_life: float = HALF_LIFE_DAYS) -> Score:
-    weighted = _weights(ideas, as_of, half_life)
+    weighted = weights(ideas, as_of, half_life)
     if not weighted:
         return Score(None, 0.0)
     num = sum(w * i.polarity for i, w in weighted)
@@ -179,7 +181,7 @@ def movers(
 ) -> list[dict]:
     """What moved the score: the largest contributions (in score points) from the last
     ``MOVER_DAYS``. Grouped by ticker for the all-ideas scope, one idea per row for a ticker."""
-    weighted = _weights(ideas, as_of, half_life)
+    weighted = weights(ideas, as_of, half_life)
     den = sum(w for _, w in weighted) + PRIOR_WEIGHT
     cutoff = as_of - timedelta(days=MOVER_DAYS)
     recent = [(i, w) for i, w in weighted if i.posted_at >= cutoff and i.polarity != 0]

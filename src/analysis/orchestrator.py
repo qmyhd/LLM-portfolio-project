@@ -30,7 +30,8 @@ from src.analysis.models import (
     PositionData,
 )
 from src.analysis.risk import compute_portfolio_risk
-from src.sql_clauses import guest_human_message_clause
+from src.analysis.sentiment_score import parse_confidence
+from src.sql_clauses import guest_human_message_clause, sentiment_source_clause
 from src.db import execute_sql
 
 logger = logging.getLogger(__name__)
@@ -49,12 +50,13 @@ def _assemble_ideas(idea_rows) -> list[IdeaData]:
         ideas.append(
             IdeaData(
                 direction=m.get("direction", "neutral") or "neutral",
-                confidence=float(m.get("confidence", 0.5) or 0.5),
+                confidence=parse_confidence(m.get("confidence")),
                 labels=m.get("labels", []) or [],
                 idea_text=m.get("idea_text", "") or "",
                 created_at=str(m.get("created_at", "")),
                 author=m.get("author", "") or "",
                 author_id=str(m.get("author_id") or ""),
+                message_id=str(m.get("message_id") or ""),
             )
         )
     return ideas
@@ -209,15 +211,17 @@ def _assemble_input(
     #    no ticker/created_at/author columns; author/created_at live on
     #    discord_messages, matching the working chat.py query).
     try:
-        # Bot-written messages (fill notices) are never trading ideas, for any role.
+        # Same filters as the gauge (/sentiment/summary): no bots, commands, noise or
+        # market-sims. Bot posts are never trading ideas, for any role.
         idea_rows = execute_sql(
             f"""
-            SELECT dpi.direction, dpi.confidence, dpi.labels, dpi.idea_text,
+            SELECT dpi.message_id AS message_id, dpi.direction, dpi.confidence, dpi.labels, dpi.idea_text,
                    dm."timestamp"::timestamptz AS created_at, dm.author, dm.author_id
             FROM discord_parsed_ideas dpi
             LEFT JOIN discord_messages dm ON dpi.message_id::text = dm.message_id
             WHERE UPPER(dpi.primary_symbol) = :ticker
               AND dm."timestamp"::timestamptz > NOW() - INTERVAL '30 days'
+              AND {sentiment_source_clause("dm", "dpi")}
               AND {guest_human_message_clause("dm")}
             ORDER BY dm."timestamp"::timestamptz DESC
             LIMIT 50

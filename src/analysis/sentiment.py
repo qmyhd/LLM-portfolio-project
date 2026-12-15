@@ -13,7 +13,7 @@ from datetime import datetime, timezone
 
 from src.analysis.credibility import CredibilityResolver
 from src.analysis.models import AnalysisInput, AnalystSignal, IdeaData, NewsItem
-from src.analysis.sentiment_score import HALF_LIFE_DAYS, PRIOR_WEIGHT, to_utc
+from src.analysis.sentiment_score import PRIOR_WEIGHT, Idea, parse_confidence, to_utc, weights
 
 logger = logging.getLogger(__name__)
 
@@ -42,6 +42,9 @@ _BEARISH_KEYWORDS = frozenset({
 })
 
 
+DIRECTION_SCORE = {"long": 1.0, "bullish": 1.0, "short": -1.0, "bearish": -1.0}
+
+
 def _parse_idea_date(date_str: str) -> datetime | None:
     """Parse an idea's post time. Returns None on failure.
 
@@ -58,7 +61,8 @@ def _score_discord_ideas(
 ) -> tuple[str, float, dict]:
     """Score sentiment from Discord parsed ideas.
 
-    Each idea weighs confidence x 0.5^(age / 7 days) (see ``sentiment_score``), and
+    Each idea weighs confidence x 0.5^(age / 7 days) / k (see ``sentiment_score.weights``;
+    k = ideas its message contributed, so a message counts once; undated ideas are dropped), and
     the average is shrunk toward 0 by one fresh "no view" (``PRIOR_WEIGHT``), so a
     single idea cannot read as full conviction. Direction mapping:
     - long/bullish -> +1
@@ -74,7 +78,28 @@ def _score_discord_ideas(
     preserved under ``metrics["credibility"]`` for explainability.
     """
     now = datetime.now(tz=timezone.utc)
-    direction_map = {"long": 1.0, "bullish": 1.0, "short": -1.0, "bearish": -1.0}
+
+    # Same rules as the gauge: undated ideas are dropped, and a message the parser split
+    # into k ideas counts once (each idea 1/k). An idea with no message_id is its own message.
+    dated: list[IdeaData] = []
+    scored: list[Idea] = []
+    for idea in ideas:
+        posted = _parse_idea_date(idea.created_at)
+        if posted is None:
+            continue
+        scored.append(
+            Idea(
+                message_id=idea.message_id or f"idea-{len(dated)}",
+                symbol=None,
+                direction=idea.direction.lower(),
+                confidence=parse_confidence(idea.confidence),
+                posted_at=posted,
+                mine=False,
+                key=str(len(dated)),
+            )
+        )
+        dated.append(idea)
+    ideas = dated
 
     base_num = 0.0  # baseline accumulators (all multipliers forced to 1.0)
     base_den = 0.0
@@ -84,17 +109,9 @@ def _score_discord_ideas(
     bearish_count = 0
     contributors: list[dict] = []
 
-    for idea in ideas:
-        # Recency: exponential decay by post time (undated ideas count as fresh)
-        time_weight = 1.0
-        parsed_date = _parse_idea_date(idea.created_at)
-        if parsed_date is not None:
-            days_old = max(0.0, (now - parsed_date).total_seconds() / 86400)
-            time_weight = 0.5 ** (days_old / HALF_LIFE_DAYS)
-
-        direction_score = direction_map.get(idea.direction.lower(), 0.0)
-        confidence = max(0.0, min(idea.confidence, 1.0))
-        base_w = confidence * time_weight
+    for scored_idea, base_w in weights(scored, now):
+        idea = ideas[int(scored_idea.key)]
+        direction_score = float(DIRECTION_SCORE.get(idea.direction.lower(), 0.0))
 
         # Baseline always accumulates with a neutral (1.0) credibility weight.
         base_num += direction_score * base_w
