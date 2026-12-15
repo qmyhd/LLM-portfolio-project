@@ -92,6 +92,63 @@ def test_stock_ideas(client):
     assert body["ideas"][0]["ideaText"] == "long NVDA"
 
 
+IDEA_COLS = (
+    "id", "message_id", "primary_symbol", "symbols", "direction", "labels", "confidence",
+    "levels", "idea_text", "idea_summary", "parsed_at", "author", "created_at", "channel",
+)
+
+
+def _idea_row(**over):
+    import uuid
+
+    base = dict(
+        id=uuid.UUID("11111111-1111-1111-1111-111111111111"), message_id="999",
+        primary_symbol="NVDA", symbols=["NVDA"], direction="bullish", labels=["TRADE_PLAN"],
+        confidence=0.8, levels=[], idea_text="long NVDA", idea_summary=None, parsed_at=None,
+        author="me", created_at=datetime(2026, 12, 1, tzinfo=timezone.utc), channel="trading",
+    )
+    base.update(over)
+    return tuple(base[c] for c in IDEA_COLS)
+
+
+def _ideas_sql(*idea_rows, total=None):
+    def sql(query, *a, **k):
+        if "COUNT(*)" in query:
+            return rows(["cnt"], (len(idea_rows) if total is None else total,))
+        return rows(IDEA_COLS, *idea_rows)
+
+    return sql
+
+
+def test_stock_ideas_null_primary_symbol_falls_back_to_requested(client):
+    """1,248 live ideas have primary_symbol NULL; matched through symbols[]."""
+    row = _idea_row(primary_symbol=None, symbols=["AMD", "NVDA"])
+    with patch("app.routes.stocks.execute_sql", side_effect=_ideas_sql(row)):
+        resp = client.get("/stocks/NVDA/ideas")
+    assert resp.status_code == 200, resp.text
+    idea = resp.json()["ideas"][0]
+    assert idea["primarySymbol"] == "NVDA"
+    assert idea["symbols"] == ["AMD", "NVDA"]
+    assert idea["id"] == "11111111-1111-1111-1111-111111111111"
+
+
+def test_stock_ideas_one_bad_row_does_not_drop_the_list(client):
+    import uuid
+
+    good = _idea_row()
+    bad = _idea_row(id=uuid.UUID("22222222-2222-2222-2222-222222222222"), confidence="oops")
+    with patch("app.routes.stocks.execute_sql", side_effect=_ideas_sql(bad, good)):
+        resp = client.get("/stocks/NVDA/ideas")
+    assert resp.status_code == 200, resp.text
+    assert [i["messageId"] for i in resp.json()["ideas"]] == ["999"]
+
+
+def test_stock_ideas_real_failure_is_a_500_not_empty(client):
+    with patch("app.routes.stocks.execute_sql", side_effect=RuntimeError("db down")):
+        resp = client.get("/stocks/NVDA/ideas")
+    assert resp.status_code == 500
+
+
 def test_watchlist_validate_symbol_and_alias(client):
     with patch(
         "app.routes.watchlist.execute_sql",

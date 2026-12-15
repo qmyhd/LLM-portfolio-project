@@ -171,7 +171,7 @@ class PriceLevel(BaseModel):
 class StockIdea(BaseModel):
     """Trading idea from Discord messages (matches api.ts StockIdea)."""
 
-    id: int
+    id: str  # discord_parsed_ideas.id is a uuid
     messageId: str
     primarySymbol: str
     symbols: list[str] = Field(default_factory=list)
@@ -639,6 +639,7 @@ def get_stock_ideas(
                 dpi.id,
                 dpi.message_id,
                 dpi.primary_symbol,
+                dpi.symbols,
                 dpi.direction,
                 dpi.labels,
                 dpi.confidence,
@@ -659,54 +660,64 @@ def get_stock_ideas(
         ideas_data = execute_sql(query, params=params, fetch_results=True)
 
         ideas = []
+        skipped = 0
         for row in ideas_data or []:
-            row_dict = dict(row._mapping) if hasattr(row, "_mapping") else dict(row)
+            try:
+                row_dict = row_to_dict(row)
 
-            # Build levels list (matches api.ts PriceLevel[])
-            levels: list[PriceLevel] = []
-            for lvl in row_dict.get("levels") or []:
-                if isinstance(lvl, dict):
-                    levels.append(
-                        PriceLevel(
-                            kind=lvl.get("kind") or "entry",
-                            value=(
-                                float(v)
-                                if (
-                                    v := lvl.get("value")
-                                    or lvl.get("price")
-                                    or lvl.get("high")
-                                )
-                                else None
-                            ),
-                            qualifier=lvl.get("qualifier") or lvl.get("label"),
+                # Build levels list (matches api.ts PriceLevel[])
+                levels: list[PriceLevel] = []
+                for lvl in row_dict.get("levels") or []:
+                    if isinstance(lvl, dict):
+                        levels.append(
+                            PriceLevel(
+                                kind=lvl.get("kind") or "entry",
+                                value=(
+                                    float(v)
+                                    if (
+                                        v := lvl.get("value")
+                                        or lvl.get("price")
+                                        or lvl.get("high")
+                                    )
+                                    else None
+                                ),
+                                qualifier=lvl.get("qualifier") or lvl.get("label"),
+                            )
                         )
-                    )
 
-            ideas.append(
-                StockIdea(
-                    id=int(row_dict["id"]),
-                    messageId=str(row_dict["message_id"]),
-                    primarySymbol=row_dict["primary_symbol"],
-                    symbols=[row_dict["primary_symbol"]],
-                    direction=row_dict.get("direction") or "neutral",
-                    action=None,
-                    confidence=float(row_dict.get("confidence") or 0.5),
-                    labels=row_dict.get("labels") or [],
-                    levels=levels,
-                    ideaText=row_dict.get("idea_text") or "",
-                    ideaSummary=row_dict.get("idea_summary"),
-                    author=row_dict.get("author") or "",
-                    sourceChannel=row_dict.get("channel") or "",
-                    sourceCreatedAt=(
-                        str(row_dict["created_at"])
-                        if row_dict.get("created_at")
-                        else ""
-                    ),
-                    parsedAt=(
-                        str(row_dict["parsed_at"]) if row_dict.get("parsed_at") else ""
-                    ),
+                # primary_symbol is nullable: the row can match through symbols[] alone.
+                primary = row_dict.get("primary_symbol") or symbol
+                symbols = list(row_dict.get("symbols") or []) or [primary]
+
+                ideas.append(
+                    StockIdea(
+                        id=str(row_dict["id"]),
+                        messageId=str(row_dict["message_id"]),
+                        primarySymbol=primary,
+                        symbols=symbols,
+                        direction=row_dict.get("direction") or "neutral",
+                        action=None,
+                        confidence=float(row_dict.get("confidence") or 0.5),
+                        labels=row_dict.get("labels") or [],
+                        levels=levels,
+                        ideaText=row_dict.get("idea_text") or "",
+                        ideaSummary=row_dict.get("idea_summary"),
+                        author=row_dict.get("author") or "",
+                        sourceChannel=row_dict.get("channel") or "",
+                        sourceCreatedAt=(
+                            str(row_dict["created_at"])
+                            if row_dict.get("created_at")
+                            else ""
+                        ),
+                        parsedAt=(
+                            str(row_dict["parsed_at"]) if row_dict.get("parsed_at") else ""
+                        ),
+                    )
                 )
-            )
+            except Exception:
+                skipped += 1
+        if skipped:
+            logger.warning(f"Skipped {skipped} unparseable idea row(s) for {symbol}", exc_info=True)
 
         # Get total count (may be more than returned due to limit)
         count_join = (
@@ -732,9 +743,12 @@ def get_stock_ideas(
             total=total,
         )
 
+    except HTTPException:
+        raise
     except Exception as e:
-        logger.error(f"Error fetching ideas for {symbol}: {e}")
-        return IdeasResponse(ticker=symbol, ideas=[], total=0)
+        # A real failure must not look like "no ideas".
+        logger.error(f"Error fetching ideas for {symbol}: {e}", exc_info=True)
+        raise HTTPException(status_code=500, detail="Failed to fetch ideas") from e
 
 
 @router.get("/{ticker}/ideas/{message_id}/context", response_model=StockIdeaContextResponse)
