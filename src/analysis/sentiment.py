@@ -1,9 +1,11 @@
 """Sentiment agent — 3-source sentiment aggregation.
 
 Entirely deterministic (no LLM calls). Aggregates sentiment from
-Discord ideas, Discord message sentiment, and company news.
+Discord ideas and company news; a Discord-ideas proxy is reported at weight 0.
 
-Data sources: discord_parsed_ideas, Discord messages (vaderSentiment), OpenBB news
+Data sources: discord_parsed_ideas (joined to discord_messages for post time), OpenBB news.
+Discord ideas follow the gauge's rules (``sentiment_score``): a message counts once,
+recent notes weigh more, undated ideas are dropped.
 """
 
 from __future__ import annotations
@@ -177,8 +179,8 @@ def _score_discord_ideas(
 def _score_discord_sentiment(ideas: list[IdeaData]) -> tuple[str, float, dict]:
     """Proxy for Discord message sentiment using idea confidence and direction.
 
-    In production this would use vaderSentiment on raw messages.
-    For now, derive a sentiment score from idea text patterns.
+    Reported for the panel only (``SOURCE_WEIGHTS`` gives it no weight): it re-reads
+    the same parsed ideas as ``discord_ideas``, so weighting it would count them twice.
     """
     if not ideas:
         return "neutral", 0.0, {"message_count": 0, "compound_score": 0.0}

@@ -2,8 +2,11 @@
 Sentiment API routes.
 
 Endpoints:
-- GET /sentiment/summary?ticker=NVDA&window=30d - Sentiment summary for a ticker (empty = all ideas)
+- GET /sentiment/summary?ticker=NVDA&window=30d - Score, trend, distribution and movers for a ticker (empty = all ideas)
 - GET /sentiment/messages?ticker=NVDA&limit=20&cursor=0 - Paginated messages mentioning a ticker
+- GET /sentiment/feed - Recent parsed ideas and raw messages across tickers
+- GET /sentiment/status - NLP pipeline backlog and last-activity times
+- POST /sentiment/reparse - Reset messages so the next batch re-parses them
 
 Every Discord-derived read here drops the ``market-sims`` channel (paper-trade bot
 commands; Qais, 11/20). The summary also drops bot posts, slash commands and ideas the
@@ -634,7 +637,9 @@ def get_sentiment_status():
     """Pipeline status snapshot — backlog counts and last-activity times.
 
     Useful for the admin UI / health checks: confirms the NLP batch is
-    running and surfaces unparsed backlog before it gets bad.
+    running and surfaces unparsed backlog before it gets bad. Message times are
+    the time each message was POSTED (``timestamp``), not when it was imported;
+    ``lastParsedAt`` is when the parser last wrote an idea.
     """
     try:
         rows = execute_sql(
@@ -645,8 +650,8 @@ def get_sentiment_status():
                 COUNT(*) FILTER (WHERE parse_status = 'error')                   AS errored,
                 COUNT(*) FILTER (WHERE parse_status = 'skipped')                 AS skipped,
                 COUNT(*) FILTER (WHERE parse_status = 'noise')                   AS noise,
-                MAX(created_at)                                                  AS last_msg_at,
-                MIN(created_at) FILTER (WHERE parse_status = 'pending')          AS oldest_pending_at
+                MAX("timestamp"::timestamptz)                                    AS last_msg_at,
+                MIN("timestamp"::timestamptz) FILTER (WHERE parse_status = 'pending') AS oldest_pending_at
             FROM discord_messages
             """,
             fetch_results=True,

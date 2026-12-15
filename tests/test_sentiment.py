@@ -133,3 +133,20 @@ def test_messages_returns_next_cursor():
     with patch("app.routes.sentiment.execute_sql", side_effect=run):
         res = get_sentiment_messages(_OWNER_REQUEST, ticker="NVDA", limit=20, cursor=0)
     assert res.nextCursor == 20
+
+
+def test_status_reads_message_post_time_not_import_time():
+    from app.routes.sentiment import get_sentiment_status
+
+    seen = []
+
+    def run(query, params=None, fetch_results=False):
+        seen.append(" ".join(query.split()))
+        return []
+
+    with patch("app.routes.sentiment.execute_sql", side_effect=run):
+        get_sentiment_status()
+    msgs = next(q for q in seen if "FROM discord_messages" in q)
+    assert 'MAX("timestamp"::timestamptz)' in msgs
+    assert 'MIN("timestamp"::timestamptz) FILTER (WHERE parse_status = \'pending\')' in msgs
+    assert "created_at" not in msgs
