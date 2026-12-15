@@ -23,6 +23,7 @@ from src.learning.offline import (  # noqa: E402
     CALLS_EXPORT_SQL,
     calls_report,
     load_sequences,
+    load_steps,
     markov_report,
     read_csv,
 )
@@ -37,7 +38,9 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--split", type=date.fromisoformat, help="Report before / from this post date")
     ap.add_argument("--sequences", help="CSV of key,step,state rows")
     ap.add_argument("--order", type=int, default=1, choices=(1, 2))
-    ap.add_argument("--frac", type=float, default=0.7, help="Training share of each sequence")
+    ap.add_argument(
+        "--frac", type=float, default=0.7, help="Share of steps that train (one cut-off day when steps are dates)"
+    )
     ap.add_argument("--print-export-sql", action="store_true", help="Print the read-only export query")
     args = ap.parse_args(argv)
 
@@ -52,7 +55,8 @@ def main(argv: list[str] | None = None) -> int:
     if args.sequences:
         if args.calls:
             print()
-        print(markov_report(load_sequences(read_csv(args.sequences)), order=args.order, frac=args.frac))
+        rows = read_csv(args.sequences)
+        print(markov_report(load_sequences(rows), steps=load_steps(rows), order=args.order, frac=args.frac))
     return 0
 
 

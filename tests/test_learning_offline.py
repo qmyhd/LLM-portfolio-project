@@ -5,7 +5,7 @@ import random
 from datetime import date, timedelta
 from pathlib import Path
 
-from src.learning.offline import CALLS_EXPORT_SQL, calls_report, load_sequences, markov_report, read_csv
+from src.learning.offline import CALLS_EXPORT_SQL, calls_report, load_sequences, load_steps, markov_report, read_csv
 
 SCRIPT = Path(__file__).resolve().parents[1] / "scripts" / "learning_report.py"
 
@@ -163,3 +163,51 @@ def test_markov_report_flags_thin_rows_instead_of_printing_them():
     runs = next(ln for ln in out.splitlines() if ln.startswith("Average run"))
     assert "bull n/a" in runs and "neutral n/a" in runs and "bear n/a" not in runs
     assert "* fewer than 10 steps" in out and "bull*" in out and "bear*" not in out
+
+
+def test_load_sequences_orders_timestamps_by_instant():
+    rows = [
+        {"key": "a", "step": "2025-05-01T23:30:00-04:00", "state": "second"},
+        {"key": "a", "step": "2025-05-02T01:00:00+00:00", "state": "first"},
+    ]
+    assert load_sequences(rows) == {"a": ["first", "second"]}
+
+
+def test_load_steps_only_when_every_step_is_a_date():
+    rows = [{"key": "a", "step": "2025-05-02", "state": "x"}, {"key": "a", "step": "2025-05-01", "state": "y"}]
+    assert load_steps(rows) == {"a": [(date(2025, 5, 1), "y"), (date(2025, 5, 2), "x")]}
+    assert load_steps([*rows, {"key": "b", "step": "3", "state": "x"}]) is None
+    assert load_steps([]) is None
+
+
+def _dated():
+    """Two sequences of 100 days each; the second starts on day 80 of the first."""
+    rng = random.Random(2)
+    return [
+        {"key": key, "step": str(date(2025, 1, 1) + timedelta(days=start + i)), "state": rng.choice(["bull", "bear"])}
+        for key, start in (("early", 0), ("late", 80))
+        for i in range(100)
+    ]
+
+
+def test_markov_report_splits_dated_sequences_on_one_day():
+    rows = _dated()
+    out = markov_report(load_sequences(rows), steps=load_steps(rows))
+    assert "every step before 2025-05-01 trains" in out and "n=60" in out
+    by_position = markov_report(load_sequences(rows))
+    assert "steps are not dates" in by_position and "may cover the same days" in by_position
+
+
+def test_markov_report_says_when_the_test_is_too_small():
+    out = markov_report({"a": ["bear", "bull"] * 10})
+    assert "too few held-out steps to judge" in out and "beats both" not in out
+
+
+def test_script_splits_dated_sequences_on_one_day(tmp_path, capsys):
+    p = tmp_path / "dated.csv"
+    with open(p, "w", newline="", encoding="utf-8") as f:
+        w = csv.DictWriter(f, ["key", "step", "state"])
+        w.writeheader()
+        w.writerows(_dated())
+    assert _load_script().main(["--sequences", str(p), "--frac", "0.7"]) == 0
+    assert "every step before 2025-05-01 trains" in capsys.readouterr().out

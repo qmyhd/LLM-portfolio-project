@@ -1,5 +1,6 @@
 import math
 import random
+from datetime import date, timedelta
 
 import pytest
 
@@ -8,6 +9,7 @@ from src.learning.markov import (
     MarkovChain,
     PersistenceBaseline,
     compare,
+    split_by_date,
     split_sequence,
 )
 
@@ -167,3 +169,29 @@ def test_thin_row_limit_is_ten():
     ten = MarkovChain(["a", "b"]).fit([["a", "b"] * 10 + ["a"]])
     assert nine.thin_states() == ["a", "b"] and nine.stationary() is None
     assert ten.thin_states() == [] and ten.stationary() is not None
+
+
+def test_split_by_date_uses_one_calendar_day_for_every_sequence():
+    d0 = date(2025, 1, 1)
+    early = [(d0 + timedelta(days=i), "bull") for i in range(100)]  # days 0-99
+    late = [(d0 + timedelta(days=80 + i), "bear") for i in range(100)]  # days 80-179
+    # By position, `late` trains through day 149 while `early` is tested from day 70.
+    assert late[69][0] > early[70][0]
+    train, test, cut = split_by_date([early, late], 0.7)
+    assert cut == d0 + timedelta(days=120)  # 138 of the 198 steps land before this day
+    assert [len(x) for x in train] == [100, 40]
+    assert [len(x) for x in test] == [1, 61]  # each test part starts with the last training state
+
+
+def test_split_by_date_keeps_one_day_on_one_side():
+    d0 = date(2025, 1, 1)
+    seqs = [[(d0, "a"), (d0 + timedelta(days=1), "b"), (d0 + timedelta(days=2), "a")] for _ in range(5)]
+    train, test, cut = split_by_date(seqs, 0.5)
+    assert cut == d0 + timedelta(days=2)
+    assert all(tr == ["a", "b"] and te == ["b", "a"] for tr, te in zip(train, test, strict=True))
+
+
+def test_split_by_date_handles_nothing_to_split():
+    assert split_by_date([[(date(2025, 1, 1), "a")]], 0.7) == ([], [], None)
+    with pytest.raises(ValueError):
+        split_by_date([], 1.0)

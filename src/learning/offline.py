@@ -9,7 +9,8 @@ Two inputs, either or both:
   Export it read-only with CALLS_EXPORT_SQL (Supabase SQL editor -> Download CSV) once the
   trade-stories tables exist.
 - sequences CSV: one row per step, columns key, step, state. `key` is the sequence (a
-  ticker, or "market"); `step` sorts within it (an ISO date or a number).
+  ticker, or "market"); `step` sorts within it (an ISO date or a number; with dates
+  the held-out test splits every sequence on the same day).
 
 Output is plain text tables.
 """
@@ -23,7 +24,8 @@ from datetime import date
 from pathlib import Path
 
 from src.learning.calls_record import Group, aggregate, badge, data_through, time_split, verdict_counts
-from src.learning.markov import MIN_ROW_N, MarkovChain, compare, split_sequence
+from src.learning.dates import to_instant
+from src.learning.markov import MIN_ROW_N, MarkovChain, compare, split_by_date, split_sequence
 
 CALLS_EXPORT_SQL = """
 -- Read-only. Owner's scored calls with a few setup columns.
@@ -39,6 +41,9 @@ JOIN discord_messages dm ON dm.message_id = tc.message_id
 LEFT JOIN discord_parsed_ideas i ON i.id = tc.idea_id
 ORDER BY posted_at;
 """.strip()
+
+
+MIN_TEST_STEPS = 30  # fewest held-out steps before saying whether a chain helps
 
 
 def _pct(x: float | None) -> str:
@@ -118,14 +123,28 @@ def _group_lines(g: Group) -> list[str]:
 
 
 def load_sequences(rows: Sequence[dict]) -> dict[str, list[str]]:
-    by_key: dict[str, list[tuple[str, str]]] = defaultdict(list)
+    """States per key in step order: by instant when every step is a date, else by number, then text."""
+    dated = _all_dated(rows)
+    by_key: dict[str, list[tuple]] = defaultdict(list)
     for r in rows:
-        by_key[r["key"]].append((r["step"], r["state"]))
-    out = {}
-    for k, xs in by_key.items():
-        xs.sort(key=lambda t: (float(t[0]) if _is_num(t[0]) else float("inf"), t[0]))
-        out[k] = [s for _, s in xs]
-    return out
+        step = r["step"]
+        order = to_instant(step) if dated else (float(step) if _is_num(step) else float("inf"), step)
+        by_key[r["key"]].append((order, r["state"]))
+    return {k: [s for _, s in sorted(xs, key=lambda t: t[0])] for k, xs in by_key.items()}
+
+
+def load_steps(rows: Sequence[dict]) -> dict[str, list[tuple[date, str]]] | None:
+    """(day, state) per key in step order, or None unless every step is a date."""
+    if not _all_dated(rows):
+        return None
+    by_key: dict[str, list[tuple]] = defaultdict(list)
+    for r in rows:
+        by_key[r["key"]].append((to_instant(r["step"]), r["state"]))
+    return {k: [(t.date(), s) for t, s in sorted(xs, key=lambda x: x[0])] for k, xs in by_key.items()}
+
+
+def _all_dated(rows: Sequence[dict]) -> bool:
+    return bool(rows) and all(to_instant(r["step"]) is not None for r in rows)
 
 
 def _is_num(s: str) -> bool:
@@ -136,17 +155,28 @@ def _is_num(s: str) -> bool:
         return False
 
 
-def markov_report(seqs: dict[str, list[str]], *, order: int = 1, frac: float = 0.7, alpha: float = 1.0) -> str:
+def markov_report(
+    seqs: dict[str, list[str]],
+    *,
+    steps: dict[str, list[tuple[date, str]]] | None = None,
+    order: int = 1,
+    frac: float = 0.7,
+    alpha: float = 1.0,
+) -> str:
+    """`steps` is the same data with its days (load_steps); with it the test split is one calendar day."""
     states = sorted({s for seq in seqs.values() for s in seq})
     if not states:
         return "No sequences."
-    train, test = [], []
-    for seq in seqs.values():
-        if len(seq) < 3:
-            continue
-        a, b = split_sequence(seq, frac)
-        train.append(a)
-        test.append(b)
+    if steps is not None:
+        train, test, cut = split_by_date(steps.values(), frac)
+        split_note = f"every step before {cut} trains, the rest tests"
+    else:
+        pairs = [split_sequence(seq, frac) for seq in seqs.values() if len(seq) >= 3]
+        train, test = [a for a, _ in pairs], [b for _, b in pairs]
+        split_note = (
+            f"steps are not dates, so the first {frac:.0%} of each sequence trains and the rest tests; "
+            "training and test parts of different sequences may cover the same days"
+        )
     pooled = MarkovChain(states, alpha=alpha).fit(seqs.values())
     lines = [f"States: {', '.join(states)}  ·  sequences {len(seqs)}  ·  transitions {pooled.n_transitions}"]
     lines.append("Transition matrix (row = today, column = next; all data, Laplace-smoothed):")
@@ -167,7 +197,10 @@ def markov_report(seqs: dict[str, list[str]], *, order: int = 1, frac: float = 0
     if train and test:
         c = compare(train, test, states, order=order, alpha=alpha)
         lines.append("")
-        lines.append(f"Held-out test (first {int(frac * 100)}% of each sequence trains, the rest tests; n={c.n_test}):")
+        lines.append(f"Held-out test ({split_note}; n={c.n_test}):")
+        if c.n_test < MIN_TEST_STEPS:
+            lines.append(f"  too few held-out steps to judge the chain (needs {MIN_TEST_STEPS})")
+            return "\n".join(lines)
         lines.append(
             f"  log loss   markov {c.markov_log_loss:.3f}  frequency {c.frequency_log_loss:.3f}  "
             f"persistence {c.persistence_log_loss:.3f}"

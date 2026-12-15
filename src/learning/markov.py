@@ -22,6 +22,7 @@ import math
 from collections import Counter, defaultdict
 from collections.abc import Hashable, Iterable, Sequence
 from dataclasses import dataclass
+from datetime import date
 
 State = Hashable
 MIN_ROW_N = 10  # fewest steps out of a state before its row says anything
@@ -291,3 +292,28 @@ def split_sequence(seq: Sequence[State], frac: float = 0.7) -> tuple[list[State]
         raise ValueError("frac must be in (0, 1)")
     cut = max(1, int(len(seq) * frac))
     return list(seq[:cut]), list(seq[cut - 1 :])
+
+
+def split_by_date(
+    seqs: Iterable[Sequence[tuple[date, State]]], frac: float = 0.7
+) -> tuple[list[list[State]], list[list[State]], date | None]:
+    """(train, test, cut): every step before the day `cut` trains, every step from it on tests.
+
+    One day for all sequences, chosen so about `frac` of all steps land before it. Cutting each
+    sequence at its own 70% would train on one ticker's April and test on another's March, and
+    tickers move together. Each test part starts with the last training state, as in
+    `split_sequence`. With nothing to split, returns ([], [], None)."""
+    if not 0 < frac < 1:
+        raise ValueError("frac must be in (0, 1)")
+    seqs = list(seqs)
+    landed = sorted(d for seq in seqs for d, _ in seq[1:])
+    if not landed:
+        return [], [], None
+    cut = landed[int(len(landed) * frac)]
+    train, test = [], []
+    for seq in seqs:
+        k = sum(d < cut for d, _ in seq)
+        states = [s for _, s in seq]
+        train.append(states[:k])
+        test.append(states[max(k - 1, 0) :])
+    return train, test, cut
