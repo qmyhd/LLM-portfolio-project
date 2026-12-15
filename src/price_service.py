@@ -215,6 +215,8 @@ def _prior_session_closes(symbols: list[str]) -> dict[str, float]:
     through the (symbol, date DESC) index. A symbol with one bar, or a NULL close on the
     earlier bar, is left out.
     """
+    from src.trade_story.prices import MAX_REF_GAP_DAYS
+
     rows = execute_sql(_PRIOR_SESSION_SQL, params={"symbols": symbols}, fetch_results=True)
     bars: dict[str, list[tuple]] = {}
     for row in rows or []:
@@ -226,7 +228,9 @@ def _prior_session_closes(symbols: list[str]) -> dict[str, float]:
             continue
         pair.sort(key=lambda t: t[0], reverse=True)
         (latest_date, _), (prev_date, close) = pair[0], pair[1]
-        if close is not None:
+        # Two bars further apart than a long weekend are not "yesterday and today": the
+        # change would be a multi-week move shown as a day change (same limit as trade stories).
+        if close is not None and (latest_date - prev_date).days <= MAX_REF_GAP_DAYS:
             found[symbol] = (prev_date, latest_date, float(close))
     if not found:
         return {}

@@ -112,3 +112,18 @@ def test_previous_close_is_put_on_the_latest_bars_share_basis_across_a_split(_no
     with patch.object(price_service, "execute_sql", side_effect=_fake_sql(rows)):
         prev = price_service.get_previous_closes_batch(["NVDA", "AAPL"])
     assert prev == {"NVDA": 100.0, "AAPL": 190.0}
+
+
+def test_previous_close_omitted_when_the_two_bars_are_far_apart():
+    """A symbol whose newest two bars are weeks apart (a stale feed) has no day change."""
+    rows = _rows(
+        ("OLD", date(2026, 12, 11), 200.0),
+        ("OLD", date(2026, 11, 20), 150.0),  # 21 days earlier
+        ("NEAR", date(2026, 12, 11), 100.0),
+        ("NEAR", date(2026, 12, 4), 90.0),  # 7 days: over the limit
+        ("OK", date(2026, 12, 8), 50.0),
+        ("OK", date(2026, 12, 2), 48.0),  # 6 days: kept
+    )
+    with patch.object(price_service, "execute_sql", side_effect=_fake_sql(rows)):
+        prev = price_service.get_previous_closes_batch(["OLD", "NEAR", "OK"])
+    assert prev == {"OK": 48.0}
