@@ -151,3 +151,30 @@ def test_freshness_flags_a_stale_table_not_only_an_empty_one(pipeline, monkeypat
     assert len(problems) == 2
     assert any("stock_profile_current" in p and "2026-07-22" in p for p in problems)
     assert any("positions" in p and "EMPTY" in p for p in problems)
+
+
+def test_stale_held_symbols_are_counted_and_logged_never_raised(pipeline, monkeypatch, caplog):
+    import logging
+    from datetime import date
+
+    import src.db
+
+    seen = {}
+
+    def fake_sql(query, params=None, **k):
+        seen["q"], seen["p"] = " ".join(query.split()), params
+        return [(3, ["AAA", "BBB", "CCC"])]
+
+    monkeypatch.setattr(src.db, "execute_sql", fake_sql)
+    with caplog.at_level(logging.WARNING):
+        n = pipeline.log_stale_held_symbols(date(2026, 12, 14))
+    assert n == 3
+    assert "FROM positions" in seen["q"] and "ohlcv_daily" in seen["q"] and "quantity > 0" in seen["q"]
+    assert seen["p"] == {"cutoff": date(2026, 12, 9)}  # 5 days, as for the table-wide check
+    assert "3 held symbol" in caplog.text and "AAA" in caplog.text
+
+    def boom(*a, **k):
+        raise RuntimeError("db down")
+
+    monkeypatch.setattr(src.db, "execute_sql", boom)
+    assert pipeline.log_stale_held_symbols(date(2026, 12, 14)) is None  # must not fail the night

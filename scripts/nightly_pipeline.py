@@ -26,7 +26,7 @@ import logging
 import os
 import subprocess
 import sys
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from pathlib import Path
 
 # Project root
@@ -269,6 +269,40 @@ def check_freshness(today: date) -> list[str]:
     return problems
 
 
+def log_stale_held_symbols(today: date) -> int | None:
+    """Log how many currently held symbols have no recent OHLCV bar. Log only, never raises.
+
+    The table-wide check passes while one stale ticker sits in an otherwise fresh table.
+    """
+    try:
+        from src.db import execute_sql
+
+        cutoff = today - timedelta(days=5)  # same age limit as the ohlcv_daily check
+        rows = execute_sql(
+            """
+            SELECT COUNT(*), ARRAY_AGG(h.symbol ORDER BY h.symbol)
+            FROM (SELECT DISTINCT symbol FROM positions WHERE quantity > 0) h
+            LEFT JOIN LATERAL (
+                SELECT MAX(o.date) AS d FROM ohlcv_daily o WHERE o.symbol = h.symbol
+            ) m ON TRUE
+            WHERE m.d IS NULL OR m.d < :cutoff
+            """,
+            {"cutoff": cutoff},
+            fetch_results=True,
+        )
+        count = int(rows[0][0]) if rows else 0
+        if count:
+            symbols = list(rows[0][1] or [])
+            logger.warning(
+                "DATA FRESHNESS: %d held symbol(s) have no OHLCV bar since %s: %s",
+                count, cutoff.isoformat(), ", ".join(symbols[:30]),
+            )
+        return count
+    except Exception as e:
+        logger.warning("Stale held-symbol check failed: %s", e)
+        return None
+
+
 def main():
     """Run the nightly pipeline."""
     start_time = datetime.now()
@@ -442,6 +476,7 @@ def main():
     try:
         for problem in check_freshness(datetime.now().date()):
             logger.error("🚨 DATA FRESHNESS: %s; investigate that pipeline step.", problem)
+        log_stale_held_symbols(datetime.now().date())
     except Exception as _e:  # never let the guard itself break the pipeline
         logger.warning("Freshness check failed: %s", _e)
 
