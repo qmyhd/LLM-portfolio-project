@@ -211,3 +211,18 @@ def test_script_splits_dated_sequences_on_one_day(tmp_path, capsys):
         w.writerows(_dated())
     assert _load_script().main(["--sequences", str(p), "--frac", "0.7"]) == 0
     assert "every step before 2025-05-01 trains" in capsys.readouterr().out
+
+
+def test_markov_report_order_two_prints_the_order_two_matrix(tmp_path, capsys):
+    seqs = {"a": ["bear", "bear", "bull"] * 60}
+    out = markov_report(seqs, order=2)
+    assert "row = last two" in out
+    row = next(ln for ln in out.splitlines() if ln.strip().startswith("bear > bear"))
+    assert row.split()[3:] == ["0.02", "0.98", "60"]  # after two bears, always a bull
+    assert "never seen, so not shown: bull > bull" in out
+    assert "Long-run share and average run: n/a for order 2" in out
+    assert "row = today" in markov_report(seqs, order=1)
+    p = tmp_path / "seq.csv"
+    _seq_csv(p)
+    assert _load_script().main(["--sequences", str(p), "--order", "2"]) == 0
+    assert "row = last two" in capsys.readouterr().out

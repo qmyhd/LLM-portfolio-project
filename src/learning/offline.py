@@ -21,6 +21,7 @@ import csv
 from collections import defaultdict
 from collections.abc import Sequence
 from datetime import date
+from itertools import product
 from pathlib import Path
 
 from src.learning.calls_record import Group, aggregate, badge, data_through, time_split, verdict_counts
@@ -155,6 +156,38 @@ def _is_num(s: str) -> bool:
         return False
 
 
+def _matrix_lines(chain: MarkovChain) -> list[str]:
+    """The chain's own transition matrix, one row per state (order 1) or per pair of states (order 2)."""
+    short = [str(s)[:9] for s in chain.states]
+    rows = {ctx: sum(chain.counts.get(ctx, {}).values()) for ctx in product(chain.states, repeat=chain.order)}
+    shown = [ctx for ctx, n in rows.items() if n or chain.order == 1]
+    width = 11 if chain.order == 1 else 23
+    what = "today" if chain.order == 1 else "last two, older first"
+    lines = [
+        f"Transition matrix (row = {what}, column = next; all data, Laplace-smoothed):",
+        "  " + " " * width + "".join(f"{s:>10}" for s in short) + f"{'n':>7}",
+    ]
+    for ctx in shown:
+        label = " > ".join(str(s)[:9] for s in ctx) + ("*" if rows[ctx] < MIN_ROW_N else "")
+        lines.append(f"  {label:<{width}}" + "".join(f"{p:>10.2f}" for p in chain.row(ctx)) + f"{rows[ctx]:>7}")
+    if any(rows[ctx] < MIN_ROW_N for ctx in shown):
+        lines.append(f"  * fewer than {MIN_ROW_N} steps behind this row: it is mostly smoothing, not evidence")
+    if unseen := [" > ".join(map(str, ctx)) for ctx in rows if ctx not in shown]:
+        lines.append(f"  never seen, so not shown: {', '.join(unseen)}")
+    return lines
+
+
+def _long_run_lines(chain: MarkovChain) -> list[str]:
+    pi = chain.stationary()
+    if pi is None:
+        thin = ", ".join(map(str, chain.thin_states()))
+        share = f"n/a (it depends on every row, and there are under {MIN_ROW_N} steps out of {thin})"
+    else:
+        share = ", ".join(f"{s} {p * 100:.0f}%" for s, p in zip(chain.states, pi, strict=True))
+    runs = [f"{s} " + ("n/a" if d is None else f"{d:.1f}") for s, d in zip(chain.states, chain.dwell(), strict=True)]
+    return [f"Long-run share:  {share}", "Average run (steps): " + ", ".join(runs)]
+
+
 def markov_report(
     seqs: dict[str, list[str]],
     *,
@@ -177,23 +210,10 @@ def markov_report(
             f"steps are not dates, so the first {frac:.0%} of each sequence trains and the rest tests; "
             "training and test parts of different sequences may cover the same days"
         )
-    pooled = MarkovChain(states, alpha=alpha).fit(seqs.values())
+    pooled = MarkovChain(states, order=order, alpha=alpha).fit(seqs.values())
     lines = [f"States: {', '.join(states)}  ·  sequences {len(seqs)}  ·  transitions {pooled.n_transitions}"]
-    lines.append("Transition matrix (row = today, column = next; all data, Laplace-smoothed):")
-    lines.append("  " + " " * 10 + "".join(f"{s[:9]:>10}" for s in states) + f"{'n':>7}")
-    thin = pooled.thin_states()
-    for s, row in zip(states, pooled.matrix(), strict=False):
-        label = f"{s[:9]}*" if s in thin else s[:9]
-        lines.append(f"  {label:<10}" + "".join(f"{p:>10.2f}" for p in row) + f"{pooled.row_counts(s):>7}")
-    if thin:
-        lines.append(f"  * fewer than {MIN_ROW_N} steps out of this state: the row is mostly smoothing, not evidence")
-    pi = pooled.stationary()
-    if pi is None:
-        lines.append(f"Long-run share:  n/a (it depends on every row, and {', '.join(thin)} cannot be measured yet)")
-    else:
-        lines.append("Long-run share:  " + ", ".join(f"{s} {p * 100:.0f}%" for s, p in zip(states, pi, strict=False)))
-    runs = [f"{s} " + ("n/a" if d is None else f"{d:.1f}") for s, d in zip(states, pooled.dwell(), strict=False)]
-    lines.append("Average run (steps): " + ", ".join(runs))
+    lines += _matrix_lines(pooled)
+    lines += _long_run_lines(pooled) if order == 1 else ["Long-run share and average run: n/a for order 2"]
     if train and test:
         c = compare(train, test, states, order=order, alpha=alpha)
         lines.append("")
