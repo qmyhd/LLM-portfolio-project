@@ -128,6 +128,15 @@ class ConsensusReport(BaseModel):
 # ---------------------------------------------------------------------------
 
 
+class RiskCoverage(BaseModel):
+    """What a portfolio risk report is computed on."""
+
+    stocks_counted: int  # the largest stocks with enough price history, at most 15
+    holdings_total: int  # stocks and coins held
+    portfolio_pct: float  # share of the portfolio's value the counted stocks make up, 0-100
+    coins_left_out: list[str]  # held coins: there is no price history for them
+
+
 class PortfolioRiskReport(BaseModel):
     """Portfolio-wide risk analysis report."""
 
@@ -140,5 +149,6 @@ class PortfolioRiskReport(BaseModel):
     correlation_matrix: dict[str, dict[str, float]]
     top_risk_contributors: list[dict[str, Any]]
     sector_exposure: dict[str, float]
+    coverage: RiskCoverage | None = None  # None on reports saved before it existed
     computed_at: datetime
     data_sources: list[str]

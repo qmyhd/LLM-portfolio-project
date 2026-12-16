@@ -62,17 +62,13 @@ def test_zero_close_is_not_a_price():
         assert orch._load_adjusted_ohlcv("FLX")["Close"].tolist() == [10.0, 11.0]
 
 
-def _run(rows, bars, total=10000):
+def _run(rows, bars):
     def sql(query, params=None, fetch_results=False):
-        if "LIMIT 15" in query:
-            return [SimpleNamespace(_mapping=r) for r in rows]
-        if "AS total" in query:
-            return [SimpleNamespace(_mapping={"total": total})]
-        return []
+        return [SimpleNamespace(_mapping=r) for r in rows] if "FROM positions p" in query else []
 
     with (
         patch.object(orch, "execute_sql", sql),
-        patch("src.price_service.get_ohlcv", side_effect=lambda s, a, b: bars[s]),
+        patch("src.price_service.get_ohlcv", side_effect=lambda s, a, b: bars.get(s)),
         patch("src.trade_story.prices.load_splits_by_symbol", return_value={}),
         patch("src.market_data_service.get_company_info", return_value=None),
     ):
@@ -107,3 +103,26 @@ def test_a_stock_in_two_accounts_keeps_its_full_weight():
     out = _run([{"symbol": "A", "market_value": 6000}, {"symbol": "B", "market_value": 4000}], bars)
     assert out["concentration_hhi"] == 0.52
     assert out["var_95_1d"] == pytest.approx(out["var_95_1d_pct"] / 100 * 10000, abs=1)
+
+
+def test_the_report_says_what_it_covers():
+    # $10,000: 16 stocks at $500, NEW at $400 without prices, BTC at $1,600. The 15 largest
+    # stocks count: 15 x $500 = 75%.
+    rng = np.random.default_rng(3)
+    names = [f"S{i}" for i in range(16)]
+    bars = {s: _bars(100 * np.cumprod(1 + rng.normal(0, 0.01, 80))) for s in names}
+    rows = [{"symbol": "BTC", "market_value": 1600}, *({"symbol": s, "market_value": 500} for s in names),
+            {"symbol": "NEW", "market_value": 400}]
+    out = _run(rows, bars)
+    assert out["coverage"] == {
+        "stocks_counted": 15, "holdings_total": 18, "portfolio_pct": 75.0, "coins_left_out": ["BTC"]
+    }
+    assert len(out["top_risk_contributors"]) == 15  # the coin no longer takes a place
+
+
+def test_guest_sees_the_coverage_without_dollars():
+    from app.privacy import guest_risk
+
+    cov = {"stocks_counted": 3, "holdings_total": 4, "portfolio_pct": 80.0, "coins_left_out": ["BTC"]}
+    assert guest_risk({"coverage": {**cov, "portfolio_value": 9.0}})["coverage"] == cov
+    assert guest_risk({"coverage": None})["coverage"] is None

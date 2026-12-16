@@ -28,6 +28,7 @@ from src.analysis.models import (
     OHLCVBar,
     PortfolioRiskReport,
     PositionData,
+    RiskCoverage,
 )
 from src.analysis.risk import MIN_BARS as RISK_MIN_BARS
 from src.analysis.risk import compute_portfolio_risk
@@ -592,7 +593,7 @@ def _get_portfolio_risk_sync(
         if not allow_compute:
             return None
 
-    # Fetch the top 15 symbols by market value, one row per symbol: a stock held in two
+    # Fetch every holding, largest first, one row per symbol: a stock held in two
     # accounts is one holding. `positions` has no market_value column. Filter to:
     # - non-zero quantity
     # - accounts not flagged as deleted (orphaned re-links)
@@ -616,7 +617,7 @@ def _get_portfolio_risk_sync(
             " )"
         )
         pos_params["bucket"] = bucket
-    pos_sql += " GROUP BY p.symbol ORDER BY market_value DESC NULLS LAST LIMIT 15"
+    pos_sql += " GROUP BY p.symbol ORDER BY market_value DESC NULLS LAST"
 
     pos_rows = execute_sql(
         pos_sql,
@@ -642,18 +643,17 @@ def _get_portfolio_risk_sync(
     returns_data: dict = {}  # symbol -> daily returns, indexed by date
     weights: dict[str, float] = {}
     sector_map: dict[str, str] = {}
-    total_market_value = 0.0
 
+    holdings = {}
     for row in pos_rows:
         m = row._mapping if hasattr(row, "_mapping") else row
-        mv = float(m.get("market_value", 0) or 0)
-        total_market_value += mv
+        holdings[m["symbol"]] = float(m.get("market_value", 0) or 0)
+    total_value = sum(holdings.values())
+    coins = [s for s in holdings if _is_crypto(s)]
 
-    for row in pos_rows:
-        m = row._mapping if hasattr(row, "_mapping") else row
-        symbol = m["symbol"]
-        mv = float(m.get("market_value", 0) or 0)
-        weights[symbol] = mv / total_market_value if total_market_value > 0 else 0.0
+    # The 15 largest stocks; a coin has no price history here, so it must not take a place
+    for symbol in [s for s in holdings if s not in coins][:15]:
+        weights[symbol] = holdings[symbol] / total_value if total_value > 0 else 0.0
 
         # Get OHLCV returns (same get_ohlcv signature/column fix as above).
         try:
@@ -679,36 +679,18 @@ def _get_portfolio_risk_sync(
     # Only include tickers that have returns data
     valid_weights = {t: w for t, w in weights.items() if t in returns_data}
 
-    # Get total portfolio value — scoped to the requested bucket when set.
-    try:
-        # Positions equity (account_balances has no total_value column).
-        bucket_clause = " AND acc.bucket = :bucket " if bucket else ""
-        params = {"bucket": bucket} if bucket else None
-        bal_rows = execute_sql(
-            f"""
-            SELECT COALESCE(SUM(p.quantity * COALESCE(p.current_price, p.price)), 0) AS total
-            FROM positions p
-            LEFT JOIN accounts acc ON acc.id = p.account_id
-            WHERE p.quantity > 0
-              AND COALESCE(acc.connection_status, 'connected') != 'deleted'
-              {bucket_clause}
-            """,
-            params=params,
-            fetch_results=True,
-        )
-        if bal_rows:
-            bm = bal_rows[0]._mapping if hasattr(bal_rows[0], "_mapping") else bal_rows[0]
-            total_value = float(bm.get("total", 0) or 0) or total_market_value
-        else:
-            total_value = total_market_value
-    except Exception:
-        total_value = total_market_value
-
     report = compute_portfolio_risk(
         returns_data=returns_data,
         weights=valid_weights,
         sector_map=sector_map,
         total_value=total_value,
+    )
+
+    report.coverage = RiskCoverage(
+        stocks_counted=len(valid_weights),
+        holdings_total=len(holdings),
+        portfolio_pct=round(sum(valid_weights.values()) * 100, 1),
+        coins_left_out=coins,
     )
 
     result = report.model_dump(mode="json")
