@@ -92,6 +92,8 @@ def run_snaptrade_sync(timeout: int = 600) -> bool:
             logger.info(f"   Positions: {results.get('positions', 0)}")
             logger.info(f"   Orders: {results.get('orders', 0)}")
             logger.info(f"   Balances: {results.get('balances', 0)}")
+            if results.get("errors"):
+                logger.warning("⚠️ SnapTrade sync finished with problems: %s", "; ".join(results["errors"]))
             return True
         else:
             logger.error(
