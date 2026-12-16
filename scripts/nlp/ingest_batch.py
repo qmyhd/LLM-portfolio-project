@@ -171,7 +171,7 @@ def save_parsed_ideas(ideas: List[Dict[str, Any]], conn=None) -> int:
                     levels, option_type, strike, expiry, premium,
                     labels, label_scores, is_noise,
                     author_id, channel_id, model, prompt_version, confidence,
-                    raw_json, source_created_at
+                    raw_json, source_created_at, attribution_kind, institution_name
                 ) VALUES (
                     :message_id, :idea_index, :soft_chunk_index, :local_idea_index,
                     :idea_text, :idea_summary, :context_summary,
@@ -180,7 +180,7 @@ def save_parsed_ideas(ideas: List[Dict[str, Any]], conn=None) -> int:
                     :levels, :option_type, :strike, :expiry, :premium,
                     :labels, :label_scores, :is_noise,
                     :author_id, :channel_id, :model, :prompt_version, :confidence,
-                    :raw_json, :source_created_at
+                    :raw_json, :source_created_at, :attribution_kind, :institution_name
                 )
             """
 
@@ -215,6 +215,8 @@ def save_parsed_ideas(ideas: List[Dict[str, Any]], conn=None) -> int:
                 "confidence": idea.get("confidence"),
                 "raw_json": json.dumps(idea.get("raw_json", {})),
                 "source_created_at": idea.get("source_created_at"),
+                "attribution_kind": idea.get("attribution_kind") or "self",
+                "institution_name": idea.get("institution_name"),
             }
 
             if conn is not None:

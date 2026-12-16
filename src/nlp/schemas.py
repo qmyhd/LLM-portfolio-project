@@ -102,6 +102,15 @@ class OptionType(str, Enum):
     PUT = "put"
 
 
+class AttributionKind(str, Enum):
+    """Whose view an idea is. Values match discord_parsed_ideas.attribution_kind; trade stories
+    and sentiment leave `external_person` and `institution` out of the sender's own calls."""
+
+    SELF = "self"
+    EXTERNAL_PERSON = "external_person"
+    INSTITUTION = "institution"
+
+
 # =============================================================================
 # TRADING LABELS - 13 category multi-label taxonomy
 # =============================================================================
@@ -252,6 +261,15 @@ class ParsedIdea(BaseModel):
     is_noise: bool = Field(
         False, description="Whether this content is noise/non-actionable"
     )
+    attribution_kind: AttributionKind = Field(
+        AttributionKind.SELF,
+        description="Whose view this is: self (the sender's own), external_person (the sender passes on "
+        "someone else's call, post or opinion), institution (a fund's reported holdings, 13F and similar)",
+    )
+    institution_name: Optional[str] = Field(
+        None,
+        description="Fund or filer named in the message; only when attribution_kind is institution",
+    )
 
 
 class MessageParseResult(BaseModel):
@@ -376,6 +394,10 @@ def parsed_idea_to_db_row(
         "labels": idea.labels,
         "label_scores": label_scores,
         "is_noise": idea.is_noise,
+        "attribution_kind": idea.attribution_kind.value,
+        "institution_name": (
+            idea.institution_name if idea.attribution_kind is AttributionKind.INSTITUTION else None
+        ),
         "author_id": author_id,
         "channel_id": channel_id,
         "model": model,
@@ -393,4 +415,5 @@ def parsed_idea_to_db_row(
 # v1.0: Initial parser prompt
 # v1.1: Enhanced levels extraction with explicit patterns and examples (Dec 2025)
 # v1.2: X/Twitter source separation + 13F/institutional attribution handling
-CURRENT_PROMPT_VERSION = "v1.2"
+# v1.3: attribution_kind and institution_name per idea (Dec 2026)
+CURRENT_PROMPT_VERSION = "v1.3"

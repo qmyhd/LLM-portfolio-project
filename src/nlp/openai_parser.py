@@ -591,6 +591,17 @@ Parse the message into semantic "idea units". Each idea should:
 - If a message says "Buffett/Berkshire 13F..." or similar, the idea_summary should name the
   investor/fund and filing context.
 
+### Whose view it is (attribution_kind)
+- self: the sender's own view, plan or trade. Use this whenever the sender agrees in their own words,
+  adds their own level, or says they bought, sold or will trade, even if someone else is quoted too.
+- external_person: the sender only passes on another person's call, post or opinion ("X says", "per X",
+  "X's target is", a pasted or linked post) without taking it as their own.
+  An analyst's or bank's rating or price target belongs here.
+- institution: a fund's or famous investor's reported holdings and trades (13F and similar).
+  Put the fund or investor in institution_name.
+- A message with both gets separate ideas, each with its own attribution_kind.
+- If it is unclear who is speaking, use self.
+
 ### Instrument Type
 Classify the asset type being discussed:
 - equity: Stocks, shares, ETFs (default for most tickers)
