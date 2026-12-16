@@ -21,9 +21,11 @@ from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 
 from app.portfolio_total import (
+    UNPRICED,
     equity_by_symbol,
     fetch_price_inputs,
     needs_total,
+    pick_price,
     positions_total_value,
     positions_where,
 )
@@ -129,7 +131,7 @@ class StockProfileCurrent(BaseModel):
     yearLow: float | None = None
     avgVolume30d: int | None = None
 
-    # Position metrics
+    # Position metrics. With no price from any source the value stands in at cost and the P/L is null.
     currentPositionQty: float | None = None
     currentPositionValue: float | None = None
     avgBuyPrice: float | None = None
@@ -288,14 +290,9 @@ class StockActivitiesResponse(BaseModel):
     total: int
 
 
-def _position_weight(symbol: str) -> tuple[bool, float | None]:
-    """(held, weight in percent) for a ticker across all accounts, no bucket filter.
-
-    Same position rows, price cascade and total as `GET /portfolio`, so the weight equals
-    that route's `portfolioDiversity` for the ticker. Weight is None when not held or when
-    the total is 0 (or cannot be computed).
-    """
-    where, params = positions_where(None)
+def _position_rows(symbol: str, bucket: str | None = None) -> list[dict[str, Any]]:
+    """The ticker's holding in each account, the rows `GET /portfolio` would price."""
+    where, params = positions_where(bucket)
     rows = execute_sql(
         f"""
         SELECT p.symbol, p.quantity, p.average_buy_price as average_cost,
@@ -306,17 +303,70 @@ def _position_weight(symbol: str) -> tuple[bool, float | None]:
         params={**params, "sym": symbol},
         fetch_results=True,
     )
-    position_rows = [dict(r._mapping) if hasattr(r, "_mapping") else dict(r) for r in rows or []]
+    return [
+        {**(dict(r._mapping) if hasattr(r, "_mapping") else dict(r)), "symbol": symbol} for r in rows or []
+    ]
+
+
+def _price_inputs(symbol: str) -> tuple[dict, dict]:
+    """(stored closes, Yahoo quotes) for the ticker. A coin only ever gets its coin quote, and
+    Yahoo is never waited for."""
+    prices_map, _, yf_quotes = fetch_price_inputs(
+        [symbol],
+        latest_closes=get_latest_closes_batch,
+        previous_closes=None,
+        realtime_quotes=partial(get_realtime_quotes_batch, wait=0),
+    )
+    return prices_map, yf_quotes
+
+
+def _position_metrics(symbol: str, rows: list[dict[str, Any]]) -> dict[str, float | None]:
+    """quantity, average cost, value and P/L of a holding, priced and merged as `GET /portfolio` does.
+
+    An account no source has a price for is valued at cost and left out of the P/L, which is
+    None when that is all of them.
+    """
+    if not rows:
+        return dict.fromkeys(("quantity", "avg_cost", "value", "pnl", "pnl_pct"))
+    prices_map, yf_quotes = _price_inputs(symbol)
+    quote = yf_quotes.get(symbol)
+    quantity = cost = value = priced_cost = priced_value = 0.0
+    priced = False
+    for r in rows:
+        qty, avg = float(r["quantity"] or 0), float(r["average_cost"] or 0)
+        price, source = pick_price(
+            symbol, avg, float(r.get("snaptrade_price") or 0), prices_map.get(symbol), quote["price"] if quote else None
+        )
+        quantity += qty
+        cost += qty * avg
+        value += qty * price
+        if source != UNPRICED:
+            priced = True
+            priced_cost += qty * avg
+            priced_value += qty * price
+    pnl = priced_value - priced_cost
+    return {
+        "quantity": quantity,
+        "avg_cost": cost / quantity if quantity else 0.0,
+        "value": round(value, 2),
+        "pnl": round(pnl, 2) if priced else None,
+        "pnl_pct": round(pnl / priced_cost * 100, 2) if priced and priced_cost else None,
+    }
+
+
+def _position_weight(symbol: str, rows: list[dict[str, Any]] | None = None) -> tuple[bool, float | None]:
+    """(held, weight in percent) for a ticker across all accounts, no bucket filter.
+
+    Same position rows, price cascade and total as `GET /portfolio`, so the weight equals
+    that route's `portfolioDiversity` for the ticker. Weight is None when not held or when
+    the total is 0 (or cannot be computed). Pass `rows` when `_position_rows(symbol)` is
+    already at hand.
+    """
+    position_rows = _position_rows(symbol) if rows is None else rows
     if not position_rows:
         return False, None
     try:
-        prices_map, _, yf_quotes = fetch_price_inputs(
-            [r["symbol"] for r in position_rows],
-            latest_closes=get_latest_closes_batch,
-            previous_closes=None,
-            realtime_quotes=partial(get_realtime_quotes_batch, wait=0),
-        )
-        equity = round(sum(equity_by_symbol(position_rows, prices_map, yf_quotes).values()), 2)
+        equity = round(sum(equity_by_symbol(position_rows, *_price_inputs(symbol)).values()), 2)
         total = positions_total_value(None)
     except Exception:
         logger.warning("Could not compute the position weight for %s", symbol, exc_info=True)
@@ -405,38 +455,9 @@ def get_stock_profile(
         # ---- 3. Position metrics -------------------------------------------
         # Aggregate across all accounts (or across bucket-scoped accounts) so
         # quantity and average cost reflect the whole position, not a single
-        # account row.
-        pos = execute_sql(
-            f"""
-            SELECT
-                SUM(p.quantity) AS quantity,
-                CASE WHEN SUM(p.quantity) > 0
-                    THEN SUM(p.quantity * p.average_buy_price) / SUM(p.quantity)
-                    ELSE NULL
-                END AS average_buy_price
-            FROM positions p
-            LEFT JOIN accounts acc ON acc.id = p.account_id
-            WHERE UPPER(p.symbol) = :s
-              AND p.quantity > 0
-              AND COALESCE(acc.connection_status, 'connected') != 'deleted'
-              {bucket_clause}
-            """,
-            params={"s": symbol, **bucket_params},
-            fetch_results=True,
-        )
-        pos_qty = pos_val = avg_buy = unr_pnl = unr_pnl_pct = None
-        if pos:
-            pd_ = dict(pos[0]._mapping) if hasattr(pos[0], "_mapping") else dict(pos[0])  # type: ignore[arg-type]
-            pos_qty = float(pd_["quantity"] or 0)
-            avg_buy = float(pd_["average_buy_price"] or 0) if pd_.get("average_buy_price") is not None else 0
-            if pos_qty > 0:
-                raw_val = pos_qty * latest
-                pos_val = round(raw_val, 2)
-                cost = pos_qty * avg_buy
-                unr_pnl = round(raw_val - cost, 2)
-                unr_pnl_pct = round(((raw_val - cost) / cost) * 100, 2) if cost else None
-            else:
-                pos_qty = None  # No actual position; null out so the UI shows "not held"
+        # account row. The weight below always covers all accounts.
+        all_rows = _position_rows(symbol)
+        position = _position_metrics(symbol, _position_rows(symbol, bucket) if bucket else all_rows)
 
         # ---- 4. Order counts -----------------------------------------------
         ord_stats = execute_sql(
@@ -541,7 +562,7 @@ def get_stock_profile(
 
         now_str = datetime.utcnow().isoformat() + "Z"
 
-        held, position_weight_pct = _position_weight(symbol)
+        held, position_weight_pct = _position_weight(symbol, all_rows)
 
         # ---- 7. Return metrics (stored bars, then Yahoo) + company info (Yahoo) --------
         returns = get_return_metrics_batch([symbol], need=_RETURN_FIELDS, wait=YAHOO_WAIT).get(symbol, {})
@@ -575,11 +596,11 @@ def get_stock_profile(
                 else None
             ),
             # Position
-            currentPositionQty=pos_qty,
-            currentPositionValue=pos_val,
-            avgBuyPrice=round_price(avg_buy) if avg_buy else None,
-            unrealizedPnl=unr_pnl,
-            unrealizedPnlPct=unr_pnl_pct,
+            currentPositionQty=position["quantity"],
+            currentPositionValue=position["value"],
+            avgBuyPrice=round_price(position["avg_cost"]) if position["avg_cost"] else None,
+            unrealizedPnl=position["pnl"],
+            unrealizedPnlPct=position["pnl_pct"],
             # Orders
             totalOrdersCount=int(od.get("total") or 0),
             buyOrdersCount=int(od.get("buys") or 0),

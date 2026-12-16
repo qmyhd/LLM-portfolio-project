@@ -79,6 +79,8 @@ class World:
     def _bars(self, q, p):
         if "latest_dates" in q:  # the query GET /portfolio used before this change
             return [Row(symbol=s, close=self.bars[s][-1][1]) for s in p["symbols"] if s in self.bars]
+        if "LIMIT 1" in q:
+            return [Row(close=c) for _, c in self.bars.get(p["symbol"], [])[-1:]]
         if "LATERAL" in q:
             n = p.get("bars", 2)
             return [Row(symbol=s, date=d, close=c) for s in p["symbols"] for d, c in self.bars.get(s, [])[-n:]]
