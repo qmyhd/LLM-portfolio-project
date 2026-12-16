@@ -656,6 +656,8 @@ class SnapTradeCollector:
         df = pd.DataFrame(positions)
         if not df.empty:
             df = df.sort_values("equity", ascending=False)
+        # A position that could not be read is still held: see _reconcile_stale_positions.
+        df.attrs["incomplete"] = len(positions) < len(data) or "UNKNOWN" in {p["symbol"] for p in positions}
         logger.info(f"✅ Processed {len(df)} positions")
         return df
 
@@ -778,9 +780,10 @@ class SnapTradeCollector:
 
                 if isinstance(option_symbol, dict):
                     option_ticker = option_symbol.get("ticker")
-                    option_expiry = option_symbol.get("expiry")
-                    option_strike = option_symbol.get("strike")
-                    option_right = option_symbol.get("right")
+                    # SnapTrade's names; the short ones were never sent.
+                    option_expiry = str(option_symbol.get("expiration_date") or "") or None
+                    option_strike = option_symbol.get("strike_price")
+                    option_right = str(option_symbol.get("option_type") or "") or None
 
                 # Ensure child_brokerage_order_ids is proper JSON array or None
                 if child_brokerage_order_ids and len(child_brokerage_order_ids) > 0:
@@ -1393,14 +1396,16 @@ class SnapTradeCollector:
         try:
             balances_df = self.get_balances(account_id)
             if not balances_df.empty:
-                self.write_to_database(
+                if write_parquet:
+                    self.write_parquet_snapshot(balances_df, f"balances_{acct_short}")
+                if self.write_to_database(
                     balances_df,
                     "account_balances",
                     conflict_columns=["currency_code", "snapshot_date", "account_id"],
-                )
-                if write_parquet:
-                    self.write_parquet_snapshot(balances_df, f"balances_{acct_short}")
-                results["balances"] += len(balances_df)
+                ):
+                    results["balances"] += len(balances_df)
+                else:
+                    results["errors"].append(f"Balances[{acct_short}]: not saved")
         except Exception as e:
             logger.warning("Balances failed for %s (non-fatal): %s", acct_short, e)
             results["errors"].append(f"Balances[{acct_short}]: {e}")
@@ -1422,16 +1427,17 @@ class SnapTradeCollector:
                     positions_for_db = positions_df.drop(
                         columns=["raw_symbol", "type_code"], errors="ignore"
                     )
-                    self.write_to_database(
+                    if write_parquet:
+                        self.write_parquet_snapshot(positions_df, f"positions_{acct_short}")
+                    if self.write_to_database(
                         positions_for_db,
                         "positions",
                         conflict_columns=["symbol", "account_id"],
-                    )
-                    if write_parquet:
-                        self.write_parquet_snapshot(positions_df, f"positions_{acct_short}")
-                    results["positions"] += len(positions_df)
-
-                    self._reconcile_stale_positions(positions_df, account_id)
+                    ):
+                        results["positions"] += len(positions_df)
+                        self._reconcile_stale_positions(positions_df, account_id)
+                    else:
+                        results["errors"].append(f"Positions[{acct_short}]: not saved")
 
                 symbols_data = self._extract_symbols_from_positions(positions_df)
                 if symbols_data:
@@ -1455,12 +1461,14 @@ class SnapTradeCollector:
                         f"Orders missing account_id[{acct_short}]: {missing_account}"
                     )
                 else:
-                    self.write_to_database(
-                        orders_df, "orders", conflict_columns=["brokerage_order_id"]
-                    )
                     if write_parquet:
                         self.write_parquet_snapshot(orders_df, f"orders_{acct_short}")
-                    results["orders"] += len(orders_df)
+                    if self.write_to_database(
+                        orders_df, "orders", conflict_columns=["brokerage_order_id"]
+                    ):
+                        results["orders"] += len(orders_df)
+                    else:
+                        results["errors"].append(f"Orders[{acct_short}]: not saved")
 
                 symbols_data = self._extract_symbols_from_orders(orders_df)
                 if symbols_data:
@@ -1474,12 +1482,14 @@ class SnapTradeCollector:
         try:
             activities_df = self.get_activities(account_id)
             if not activities_df.empty:
-                self.write_to_database(
-                    activities_df, "activities", conflict_columns=["id"]
-                )
                 if write_parquet:
                     self.write_parquet_snapshot(activities_df, f"activities_{acct_short}")
-                results["activities"] += len(activities_df)
+                if self.write_to_database(
+                    activities_df, "activities", conflict_columns=["id"]
+                ):
+                    results["activities"] += len(activities_df)
+                else:
+                    results["errors"].append(f"Activities[{acct_short}]: not saved")
         except Exception as act_err:
             logger.warning("Activities failed for %s (non-fatal): %s", acct_short, act_err)
             results["errors"].append(f"Activities[{acct_short}]: {act_err}")
@@ -1509,6 +1519,13 @@ class SnapTradeCollector:
         from src.db import execute_sql
 
         acct_short = account_id[:8]
+
+        # --- Guard 0: every position in the response was read ---
+        if fresh_positions.attrs.get("incomplete"):
+            logger.warning(
+                "reconcile skip | account=%s reason=unreadable_position_in_response", acct_short
+            )
+            return
 
         try:
             # --- Guard 1: connection health ---
