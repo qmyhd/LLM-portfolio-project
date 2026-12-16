@@ -36,6 +36,25 @@ _last_refresh_time = None
 # NOTE: _auto_refresh_running removed — nightly-pipeline.timer is the canonical scheduler
 
 
+# data type -> (table, key columns)
+_ONE_TABLE = {
+    "positions": ("positions", ["symbol", "account_id"]),
+    "orders": ("orders", ["brokerage_order_id"]),
+    "balances": ("account_balances", ["account_id", "currency_code", "snapshot_date"]),
+}
+
+
+def sync_one(collector, data_type: str) -> dict:
+    """Fetch and save one kind of data. A save that fails is reported as an error, not counted."""
+    table, key = _ONE_TABLE[data_type]
+    df = getattr(collector, f"get_{data_type}")()
+    # Read from SnapTrade but not stored, as in the full sync: `positions` has no type_code column
+    df = df.drop(columns=["raw_symbol", "type_code"], errors="ignore")
+    if not df.empty and not collector.write_to_database(df, table, conflict_columns=key):
+        return {"success": False, "errors": [f"{len(df)} {data_type} fetched but not saved"]}
+    return {"success": True, data_type: len(df), "errors": []}
+
+
 def register(bot: commands.Bot):
     """Register SnapTrade commands with the bot."""
 
@@ -67,33 +86,8 @@ def register(bot: commands.Bot):
 
             if data_type == "all":
                 results = collector.collect_all_data(write_parquet=False)
-            elif data_type == "positions":
-                df = collector.get_positions()
-                if not df.empty:
-                    collector.write_to_database(
-                        df, "positions", conflict_columns=["symbol", "account_id"]
-                    )
-                results = {"success": True, "positions": len(df)}
-            elif data_type == "orders":
-                df = collector.get_orders()
-                if not df.empty:
-                    collector.write_to_database(
-                        df, "orders", conflict_columns=["brokerage_order_id"]
-                    )
-                results = {"success": True, "orders": len(df)}
-            elif data_type == "balances":
-                df = collector.get_balances()
-                if not df.empty:
-                    collector.write_to_database(
-                        df,
-                        "account_balances",
-                        conflict_columns=[
-                            "account_id",
-                            "currency_code",
-                            "snapshot_date",
-                        ],
-                    )
-                results = {"success": True, "balances": len(df)}
+            elif data_type in _ONE_TABLE:
+                results = sync_one(collector, data_type)
             else:
                 await status_msg.edit(
                     embed=EmbedFactory.error(
@@ -107,7 +101,7 @@ def register(bot: commands.Bot):
             elapsed = (datetime.now(timezone.utc) - start_time).total_seconds()
             _last_refresh_time = datetime.now(timezone.utc)
 
-            if results.get("success"):
+            if results.get("success") and not results.get("errors"):
                 # Build success embed with summary
                 summary_lines = []
                 if "accounts" in results:
@@ -130,7 +124,7 @@ def register(bot: commands.Bot):
                 )
                 await status_msg.edit(embed=embed)
             else:
-                errors = results.get("errors", ["Unknown error"])
+                errors = results.get("errors") or ["Unknown error"]
                 await status_msg.edit(
                     embed=EmbedFactory.warning(
                         title="Sync Completed with Errors",

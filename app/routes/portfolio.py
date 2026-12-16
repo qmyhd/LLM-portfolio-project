@@ -708,7 +708,7 @@ def sync_portfolio():
         results = collector.collect_all_data(write_parquet=False)
 
         error_list = results.get("errors", []) or []
-        success = bool(results.get("success"))
+        success = bool(results.get("success")) and not error_list
         auth_error = bool(results.get("authError"))
 
         if auth_error:
