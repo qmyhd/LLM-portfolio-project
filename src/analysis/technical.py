@@ -191,7 +191,6 @@ def _volatility_analysis(df: pd.DataFrame) -> tuple[str, float, dict]:
     Requires >= 21 bars. Returns (signal, confidence, metrics).
     """
     close = df["close"]
-    n = len(df)
 
     # Daily returns
     daily_returns = close.pct_change().dropna()
