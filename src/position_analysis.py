@@ -10,6 +10,10 @@ from typing import Dict, List
 logger = logging.getLogger(__name__)
 
 
+# Orders on record start well after this: the walk needs all of them to know the cost of what was held.
+_HISTORY_START = datetime(2000, 1, 1)
+
+
 def analyze_position_history(
     symbol: str, start_date: datetime, end_date: datetime
 ) -> Dict:
@@ -19,6 +23,12 @@ def analyze_position_history(
     - Cost basis tracking
     - Unrealized vs realized P/L
     - Trade frequency and patterns
+
+    Average cost, walked over every order on record up to `end_date`, so shares bought before
+    `start_date` keep their cost. Timelines, activity and realized P/L cover the window only.
+    Share counts and prices are on today's share count (splits applied), except each timeline
+    point, which is on the count of its own day to sit on the raw price chart. Shares sold
+    beyond the recorded purchases have no known cost and book no P/L.
 
     Args:
         symbol: Stock ticker symbol
@@ -31,130 +41,129 @@ def analyze_position_history(
 
     # Get trade data using shared query module (not bot layer)
     from src.trade_queries import query_trade_data
+    from src.trade_story.prices import adjust_factor, load_splits_by_symbol
 
-    trade_data = query_trade_data(symbol, start_date, end_date)
+    trade_data = query_trade_data(symbol, _HISTORY_START, end_date)
     if trade_data.empty:
         return {"error": "No trade data found"}
 
-    # Get current position from positions table
-    get_current_position_size(symbol)
+    splits = load_splits_by_symbol([symbol.upper()]).get(symbol.upper(), [])
+    split_days = [s.ex_date for s in splits if s.ex_date <= end_date.date()]
 
-    # Calculate position evolution
     position_timeline = []
     cost_basis_timeline = []
     pnl_timeline = []
 
-    running_shares = 0
-    total_cost = 0
-    total_realized_pnl = 0
+    shares_held = 0.0  # today's share count
+    total_cost = 0.0
+    total_realized_pnl = 0.0
+    cost_of_sold = 0.0
+    wins = sales = 0
+    buys: list[tuple[float, float]] = []  # (shares, dollars) in the window, today's share count
+    sells: list[tuple[float, float]] = []
+
+    def cost_point(when, day) -> dict:
+        factor = adjust_factor(splits, day)
+        return {
+            "date": when,
+            "avg_cost_basis": total_cost / shares_held / factor if shares_held > 0 else 0,
+            "total_cost": total_cost,
+        }
 
     for _, trade in trade_data.iterrows():
+        when = trade["execution_date"]
+        day = when.date()
+        while split_days and split_days[0] <= day:  # the cost per share moves on the split day
+            cost_basis_timeline.append(cost_point(datetime.combine(split_days[0], datetime.min.time()), split_days[0]))
+            split_days.pop(0)
+        in_window = day >= start_date.date()
+        factor = adjust_factor(splits, day)
         action = trade["action"].lower()
-        shares = float(trade["total_quantity"])
-        price = float(trade["execution_price"])
-        trade_value = shares * price
-        realized_pnl = 0.0  # a sell with no position in the window books no P/L
+        shares = float(trade["total_quantity"]) / factor
+        price = float(trade["execution_price"]) * factor
+        realized_pnl = 0.0  # a sell with no known cost books no P/L
 
         if action == "buy":
-            running_shares += shares
-            total_cost += trade_value
-            avg_cost_basis = total_cost / running_shares if running_shares > 0 else 0
+            shares_held += shares
+            total_cost += shares * price
+            if in_window:
+                buys.append((shares, shares * price))
 
         elif action == "sell":
-            # Calculate realized P/L (simplified - could use FIFO for precision)
-            if running_shares > 0:
-                avg_cost_basis = total_cost / running_shares
-                realized_pnl = (price - avg_cost_basis) * shares
-                total_realized_pnl += realized_pnl
+            if in_window:
+                sells.append((shares, shares * price))
+            known = min(shares, shares_held)
+            if known > 0:
+                cost = total_cost * known / shares_held
+                realized_pnl = known * price - cost
+                total_cost -= cost
+                shares_held -= known
+                if shares_held < 1e-6:
+                    shares_held = total_cost = 0.0
+                if in_window:
+                    total_realized_pnl += realized_pnl
+                    cost_of_sold += cost
+                    sales += 1
+                    wins += realized_pnl > 0
 
-                # Update position
-                running_shares -= shares
-                if running_shares > 0:
-                    # Proportionally reduce cost basis
-                    total_cost = total_cost * (
-                        running_shares / (running_shares + shares)
-                    )
-                else:
-                    total_cost = 0
-
-        # Record timeline point
+        cost_basis_timeline.append(cost_point(when, day))
+        if not in_window:
+            continue
         position_timeline.append(
             {
-                "date": trade["execution_date"],
-                "position_size": running_shares,
+                "date": when,
+                "position_size": shares_held * factor,
                 "action": action,
-                "trade_price": price,
-                "trade_shares": shares,
+                "trade_price": float(trade["execution_price"]),
+                "trade_shares": float(trade["total_quantity"]),
             }
         )
-
-        cost_basis_timeline.append(
-            {
-                "date": trade["execution_date"],
-                "avg_cost_basis": (
-                    total_cost / running_shares if running_shares > 0 else 0
-                ),
-                "total_cost": total_cost,
-            }
-        )
-
         pnl_timeline.append(
             {
-                "date": trade["execution_date"],
+                "date": when,
                 "realized_pnl": total_realized_pnl,
                 "trade_pnl": realized_pnl if action == "sell" else 0,
             }
         )
+    for day in split_days:
+        cost_basis_timeline.append(cost_point(datetime.combine(day, datetime.min.time()), day))
 
-    # Calculate current unrealized P/L if position exists
+    # No price on record means an unknown value, not a value of zero
     current_price = get_current_price(symbol)
-    current_cost_basis = total_cost / running_shares if running_shares > 0 else 0
-    unrealized_pnl = (
-        (current_price - current_cost_basis) * running_shares
-        if running_shares > 0
-        else 0
-    )
+    known_price = current_price > 0 or shares_held == 0
+    unrealized_pnl = shares_held * current_price - total_cost if known_price else None
 
-    # Trading pattern analysis
-    buy_trades = trade_data[trade_data["action"].str.lower() == "buy"]
-    sell_trades = trade_data[trade_data["action"].str.lower() == "sell"]
+    def average(trades: list[tuple[float, float]]) -> float:
+        shares = sum(q for q, _ in trades)
+        return sum(d for _, d in trades) / shares if shares else 0
 
-    analysis = {
+    return {
         "symbol": symbol,
         "analysis_period": {
             "start": start_date.isoformat(),
             "end": end_date.isoformat(),
         },
         "position_summary": {
-            "current_shares": running_shares,
-            "current_cost_basis": current_cost_basis,
-            "current_market_value": running_shares * current_price,
-            "total_invested": sum(
-                buy_trades["execution_price"] * buy_trades["total_quantity"]
-            ),
-            "total_divested": sum(
-                sell_trades["execution_price"] * sell_trades["total_quantity"]
-            ),
+            "current_shares": shares_held,
+            "current_cost_basis": total_cost / shares_held if shares_held > 0 else 0,
+            "current_market_value": shares_held * current_price if known_price else None,
+            "total_invested": sum(d for _, d in buys),
+            "total_divested": sum(d for _, d in sells),
             "realized_pnl": total_realized_pnl,
             "unrealized_pnl": unrealized_pnl,
-            "total_pnl": total_realized_pnl + unrealized_pnl,
+            "total_pnl": total_realized_pnl + (unrealized_pnl or 0),
+            # what the P/L above was earned on: shares still held plus shares sold in the window
+            "cost_of_pnl": total_cost + cost_of_sold,
+            "win_rate_pct": wins / sales * 100 if sales else None,
         },
         "trading_activity": {
-            "total_trades": len(trade_data),
-            "buy_trades": len(buy_trades),
-            "sell_trades": len(sell_trades),
-            "avg_buy_price": (
-                buy_trades["execution_price"].mean() if not buy_trades.empty else 0
-            ),
-            "avg_sell_price": (
-                sell_trades["execution_price"].mean() if not sell_trades.empty else 0
-            ),
-            "largest_buy": (
-                buy_trades["total_quantity"].max() if not buy_trades.empty else 0
-            ),
-            "largest_sell": (
-                sell_trades["total_quantity"].max() if not sell_trades.empty else 0
-            ),
+            "total_trades": len(buys) + len(sells),
+            "buy_trades": len(buys),
+            "sell_trades": len(sells),
+            "avg_buy_price": average(buys),
+            "avg_sell_price": average(sells),
+            "largest_buy": max((q for q, _ in buys), default=0),
+            "largest_sell": max((q for q, _ in sells), default=0),
         },
         "timeline_data": {
             "position_evolution": position_timeline,
@@ -162,8 +171,6 @@ def analyze_position_history(
             "pnl_evolution": pnl_timeline,
         },
     }
-
-    return analysis
 
 
 def get_current_position_size(symbol: str) -> float:
@@ -192,9 +199,14 @@ def get_current_position_size(symbol: str) -> float:
 
 
 def get_current_price(symbol: str) -> float:
-    """Get current price for a symbol from ohlcv_daily table (latest close)."""
+    """Latest close from ohlcv_daily; 0.0 when there is none. That table holds stocks only, and
+    a coin's ticker can be an unrelated stock's."""
     try:
         from src.db import execute_sql
+        from src.market_data_service import _CRYPTO_SYMBOLS
+
+        if symbol.upper() in _CRYPTO_SYMBOLS:
+            return 0.0
 
         result = execute_sql(
             """
@@ -333,16 +345,23 @@ def generate_position_report(
     summary = analysis["position_summary"]
     activity = analysis["trading_activity"]
 
+    def money(v) -> str:
+        return "no price" if v is None else f"${v:.2f}"
+
+    win_rate = summary["win_rate_pct"]
+    win_text = "no sales with a known cost" if win_rate is None else f"{win_rate:.0f}% of sales"
+    cost = summary["cost_of_pnl"]
+
     report = f"""
 📊 **Position Analysis Report: ${symbol}**
 
 **Position Summary:**
 • Current Shares: {summary['current_shares']:.0f}
 • Avg Cost Basis: ${summary['current_cost_basis']:.2f}
-• Market Value: ${summary['current_market_value']:.2f}
+• Market Value: {money(summary['current_market_value'])}
 • Total Invested: ${summary['total_invested']:.2f}
 • Realized P/L: ${summary['realized_pnl']:.2f}
-• Unrealized P/L: ${summary['unrealized_pnl']:.2f}
+• Unrealized P/L: {money(summary['unrealized_pnl'])}
 • **Total P/L: ${summary['total_pnl']:.2f}**
 
 **Trading Activity:**
@@ -353,8 +372,8 @@ def generate_position_report(
 • Largest Sell: {activity['largest_sell']:.0f} shares
 
 **Performance Metrics:**
-• Win Rate: {(summary['realized_pnl'] > 0) * 100:.0f}% (realized)
-• ROI: {(summary['total_pnl'] / summary['total_invested'] * 100) if summary['total_invested'] > 0 else 0:.1f}%
+• Win Rate: {win_text}
+• ROI: {(summary['total_pnl'] / cost * 100) if cost > 0 else 0:.1f}%
 """
 
     return report.strip()

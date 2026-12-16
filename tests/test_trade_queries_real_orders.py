@@ -36,6 +36,14 @@ def test_query_excludes_nan_prices_and_uses_filled_quantity():
     assert "execution_price * total_quantity" not in q
 
 
+def test_query_includes_the_last_day_and_no_options():
+    with patch("src.trade_queries.execute_sql", return_value=[]) as sql:
+        query_trade_data("AAPL", *WINDOW)
+    q = " ".join(sql.call_args.args[0].split())
+    assert "time_executed < CAST(:end_date AS date) + 1" in q  # BETWEEN stopped at midnight of that day
+    assert "option_ticker IS NULL" in q
+
+
 def test_first_trade_a_sell_does_not_crash_position_analysis():
     from src.position_analysis import analyze_position_history
 
@@ -46,7 +54,7 @@ def test_first_trade_a_sell_does_not_crash_position_analysis():
     df["execution_date"] = df["execution_date"].astype("datetime64[ns]")
     with (
         patch("src.trade_queries.query_trade_data", return_value=df),
-        patch("src.position_analysis.get_current_position_size", return_value=6.0),
+        patch("src.trade_story.prices.load_splits_by_symbol", return_value={}),
         patch("src.position_analysis.get_current_price", return_value=125.0),
     ):
         out = analyze_position_history("AAPL", *WINDOW)

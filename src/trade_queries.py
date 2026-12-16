@@ -23,7 +23,7 @@ def query_trade_data(
     Args:
         symbol: Stock ticker symbol
         start_date: Start date for trade query
-        end_date: End date for trade query
+        end_date: End date for trade query (the whole day is included)
         min_trade: Minimum trade size threshold
 
     Returns:
@@ -40,7 +40,9 @@ def query_trade_data(
             (execution_price * COALESCE(filled_quantity, total_quantity)) as trade_value
         FROM orders
         WHERE symbol = :symbol
-        AND time_executed BETWEEN :start_date AND :end_date
+        AND option_ticker IS NULL
+        AND time_executed >= :start_date
+        AND time_executed < CAST(:end_date AS date) + 1
         AND UPPER(status) IN ('EXECUTED', 'FILLED', 'PARTIAL')
         AND execution_price <> 'NaN'
         AND (execution_price * COALESCE(filled_quantity, total_quantity)) >= :min_trade
