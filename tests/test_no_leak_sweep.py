@@ -986,6 +986,9 @@ ROUTE_NUMERIC_OK: dict[str, frozenset[str]] = {
         }
     ),
     "GET /sentiment/messages": frozenset({"nextCursor"}),
+    # how many tickers no source has a price for, after merging accounts (the same a guest gets
+    # by counting the positions whose priceSource is 'avgcost')
+    "GET /portfolio": frozenset({"unpricedCount"}),
     "GET /stocks/{ticker}/story": frozenset(
         {
             "c", "h", "l", "value", "dir", "buyPrice", "refClose", "splitFactor", "ret", "lotReturn",
