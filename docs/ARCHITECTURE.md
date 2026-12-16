@@ -65,7 +65,9 @@ The LLM Portfolio Journal is a data-driven application integrating brokerage dat
 - **`message_cleaner.py`**: Discord message cleaning with ticker extraction, sentiment analysis, alias upsert
 - **`channel_processor.py`**: Production wrapper that fetches → cleans → writes to discord tables
 - **`twitter_analysis.py`**: Twitter/X sentiment analysis and data extraction
-- **`market_data_service.py`**: yfinance wrapper with TTL caching for real-time quotes, crypto identity mapping (`CRYPTO_IDENTITY`, `_CRYPTO_SYMBOLS`), and TradingView symbol resolution
+- **`swr_cache.py`**: Stale-while-revalidate cache (single flight, bounded wait) behind every market-data cache. Market data only: never put anything in it that depends on the caller's role
+- **`return_metrics.py`**: 1-week to 1-year returns and volatility from stored, split-adjusted bars in one query; Yahoo fills only what the bars cannot say
+- **`market_data_service.py`**: yfinance wrapper with stale-while-revalidate caching for real-time quotes, crypto identity mapping (`CRYPTO_IDENTITY`, `_CRYPTO_SYMBOLS`), and TradingView symbol resolution
 - **`discord_ingest.py`**: Incremental Discord message ingestion with cursor-based tracking and content hash deduplication
 - **`bucket.py`**: Strategy bucket utilities. Defines the `BucketName` enum (`long_term` / `swing` / `day` / `retirement` / `other`), `validate_bucket()` parser, `bucket_filter_sql(bucket, alias)` SQL-fragment builder, and the reusable `BucketQuery` FastAPI dependency. Every data endpoint accepts `?bucket=<name>` to scope positions/trades/risk to one strategy
 

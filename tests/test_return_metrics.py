@@ -22,7 +22,7 @@ def weekdays(count, last=date(2026, 12, 14)):
 
 
 def series(closes, last=date(2026, 12, 14)):
-    return list(zip(weekdays(len(closes), last), closes))
+    return list(zip(weekdays(len(closes), last), closes, strict=False))
 
 
 def stored(bars, splits=None):

@@ -14,6 +14,7 @@ from typing import Any, Optional
 from fastapi import APIRouter, Query, Request
 from pydantic import BaseModel
 
+from app.paging import known_total
 from app.portfolio_total import needs_total, positions_total_value
 from app.privacy import guest_order_filter, opaque_ids, redact, trade_pct, viewer_of
 from src.bucket import BucketQuery, validate_bucket
@@ -222,7 +223,8 @@ def get_orders(
                 )
             )
 
-        # Get total count for pagination — same JOIN + filter set so totals stay
+        # Total for pagination. Counted only when this page does not settle it, with the
+        # same JOIN + filter set so totals stay
         # consistent with the paginated result.
         count_query = f"""
             SELECT COUNT(*) as total
@@ -232,8 +234,11 @@ def get_orders(
         """
         # Remove limit/offset from params for count query
         count_params = {k: v for k, v in params.items() if k not in ["limit", "offset"]}
-        count_result = execute_sql(count_query, params=count_params, fetch_results=True)
-        if count_result:
+        known = known_total(offset, len(orders_data or []), limit + 1)
+        count_result = execute_sql(count_query, params=count_params, fetch_results=True) if known is None else None
+        if known is not None:
+            total = known
+        elif count_result:
             count_row: dict[str, Any] = dict(count_result[0]._mapping) if hasattr(count_result[0], "_mapping") else dict(count_result[0])  # type: ignore[arg-type]
             total = int(count_row["total"])
         else:

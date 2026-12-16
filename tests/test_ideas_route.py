@@ -56,8 +56,7 @@ class TestListIdeas:
     def test_list_empty(self, mock_sql, client):
         """Empty list returns zero ideas."""
         mock_sql.side_effect = [
-            [_mock_row({"cnt": 0})],  # count query
-            [],  # data query
+            [],  # data query; an empty first page needs no count
         ]
         resp = client.get("/ideas")
         assert resp.status_code == 200
@@ -70,7 +69,6 @@ class TestListIdeas:
     def test_list_with_ideas(self, mock_sql, client):
         """Returns ideas with correct structure."""
         mock_sql.side_effect = [
-            [_mock_row({"cnt": 1})],
             [_mock_row(SAMPLE_IDEA_ROW)],
         ]
         resp = client.get("/ideas")
@@ -88,7 +86,6 @@ class TestListIdeas:
     def test_list_filters_symbol(self, mock_sql, client):
         """Symbol filter is applied."""
         mock_sql.side_effect = [
-            [_mock_row({"cnt": 1})],
             [_mock_row(SAMPLE_IDEA_ROW)],
         ]
         resp = client.get("/ideas?symbol=AAPL")
@@ -102,7 +99,6 @@ class TestListIdeas:
     def test_list_filters_source(self, mock_sql, client):
         """Source filter is applied."""
         mock_sql.side_effect = [
-            [_mock_row({"cnt": 0})],
             [],
         ]
         resp = client.get("/ideas?source=discord")

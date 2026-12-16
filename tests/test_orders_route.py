@@ -118,11 +118,11 @@ class TestDefaultActionFilter:
     def test_action_filter_applied_to_count_query(self, mock_sql, client):
         """The action filter should also be applied to the COUNT query."""
         mock_sql.side_effect = [
-            [],  # main query — no results
+            [],  # main query — a page past the end, so the total has to be counted
             [_count_row(0)],  # count query
         ]
 
-        response = client.get("/orders")
+        response = client.get("/orders?offset=50")
         assert response.status_code == 200
 
         # Both the main query and count query should have the action filter

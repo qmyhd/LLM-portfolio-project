@@ -85,7 +85,7 @@ def test_stock_ideas(client):
         return rows(["cnt"], (53,)) if "COUNT(*)" in query else rows(cols, row)
 
     with patch("app.routes.stocks.execute_sql", side_effect=sql):
-        resp = client.get("/stocks/NVDA/ideas")
+        resp = client.get("/stocks/NVDA/ideas?limit=1")
     assert resp.status_code == 200, resp.text
     body = resp.json()
     assert body["total"] == 53

@@ -1341,9 +1341,10 @@ def test_non_owner_sql_carries_the_filter(get_as):
 
     for role in ROLES:
         for url, flt in (
-            (ACTIVITIES_URL, guest_activity_filter("a")),
-            (STOCK_ACTS, guest_activity_filter("a")),
-            (ORDERS_URL, guest_order_filter("o")),
+            # pages that do not settle the total, so the COUNT query runs too
+            (f"{ACTIVITIES_URL}&limit=1", guest_activity_filter("a")),
+            (f"{STOCK_ACTS}?limit=1", guest_activity_filter("a")),
+            (f"{ORDERS_URL}?offset=50", guest_order_filter("o")),
         ):
             calls: list = []
             get_as(role, url, calls=calls)

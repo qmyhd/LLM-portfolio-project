@@ -22,6 +22,7 @@ from openai import OpenAI
 from pydantic import BaseModel, Field
 from sqlalchemy import text
 
+from app.paging import known_total
 from app.privacy import guest_human_message_clause, redact, viewer_of
 from src.db import execute_sql, transaction
 from src.discord_ingest import compute_content_hash
@@ -371,15 +372,6 @@ def list_ideas(
 
         where_clause = (" WHERE " + " AND ".join(conditions)) if conditions else ""
 
-        # Count total
-        count_sql = f"SELECT COUNT(*) as cnt FROM user_ideas{where_clause}"
-        count_params = {k: v for k, v in params.items() if k not in ("limit", "offset")}
-        count_rows = execute_sql(count_sql, params=count_params, fetch_results=True)
-        total = 0
-        if count_rows:
-            rd = dict(count_rows[0]._mapping) if hasattr(count_rows[0], "_mapping") else dict(count_rows[0])
-            total = int(rd["cnt"])
-
         # Fetch ideas
         data_sql = f"""
             SELECT {_idea_select_columns()}
@@ -388,6 +380,17 @@ def list_ideas(
             LIMIT :limit OFFSET :offset
         """
         rows = execute_sql(data_sql, params=params, fetch_results=True)
+
+        # Total: counted only when this page does not settle it
+        total = known_total(offset, len(rows or []), limit + 1)
+        if total is None:
+            count_sql = f"SELECT COUNT(*) as cnt FROM user_ideas{where_clause}"
+            count_params = {k: v for k, v in params.items() if k not in ("limit", "offset")}
+            count_rows = execute_sql(count_sql, params=count_params, fetch_results=True)
+            total = 0
+            if count_rows:
+                rd = dict(count_rows[0]._mapping) if hasattr(count_rows[0], "_mapping") else dict(count_rows[0])
+                total = int(rd["cnt"])
 
         ideas_list = [_row_to_idea(row) for row in (rows or [])[:limit]]
         has_more = len(rows or []) > limit

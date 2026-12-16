@@ -122,6 +122,6 @@ def metrics_from_closes(series: Series) -> dict | None:
         out[field] = round((w[-1][1] / w[0][1] - 1) * 100, 2) if w else None
     for field, n in VOLATILITY_CLOSES.items():
         w = window(n - 1) if len(series) > n else None
-        changes = [b[1] / a[1] - 1 for a, b in zip(w, w[1:])] if w else []
+        changes = [b[1] / a[1] - 1 for a, b in zip(w, w[1:], strict=False)] if w else []
         out[field] = round(statistics.stdev(changes) * math.sqrt(252) * 100, 2) if changes else None
     return out if any(v is not None for v in out.values()) else None

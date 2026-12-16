@@ -27,6 +27,7 @@ from app.portfolio_total import (
     positions_total_value,
     positions_where,
 )
+from app.paging import known_total
 from app.privacy import (
     guest_activity_clause,
     guest_human_message_clause,
@@ -746,7 +747,7 @@ def get_stock_ideas(
         if skipped:
             logger.warning(f"Skipped {skipped} unparseable idea row(s) for {symbol}", exc_info=True)
 
-        # Get total count (may be more than returned due to limit)
+        # Total (may be more than returned due to limit); counted only when the page is full
         count_join = (
             ""
             if viewer.sees_money
@@ -761,8 +762,10 @@ def get_stock_ideas(
         """
         if direction:
             count_q += " AND dpi.direction = :direction"
-        count_rows = execute_sql(count_q, params=params, fetch_results=True)
-        total = int(row_to_dict(count_rows[0])["cnt"]) if count_rows else len(ideas)
+        total = known_total(0, len(ideas_data or []), limit)
+        if total is None:
+            count_rows = execute_sql(count_q, params=params, fetch_results=True)
+            total = int(row_to_dict(count_rows[0])["cnt"]) if count_rows else len(ideas)
 
         return IdeasResponse(
             ticker=symbol,
@@ -1049,11 +1052,6 @@ def get_stock_activities(
               {guest_clause}
               {bucket_clause}
         """
-        count_rows = execute_sql(
-            count_q, params={"ticker": clean, **bucket_params, **guest_params}, fetch_results=True
-        )
-        total = int(row_to_dict(count_rows[0])["cnt"]) if count_rows else 0
-
         query = f"""
             SELECT a.id, a.activity_type, a.trade_date, a.price, a.units, a.amount, a.fee, a.description
             FROM activities a
@@ -1076,6 +1074,12 @@ def get_stock_activities(
             },
             fetch_results=True,
         ) or []
+        total = known_total(offset, len(rows), limit)
+        if total is None:
+            count_rows = execute_sql(
+                count_q, params={"ticker": clean, **bucket_params, **guest_params}, fetch_results=True
+            )
+            total = int(row_to_dict(count_rows[0])["cnt"]) if count_rows else 0
 
         total_value = 0.0
         if needs_total(

@@ -13,6 +13,7 @@ from typing import Any, Optional
 from fastapi import APIRouter, Query, Request
 from pydantic import BaseModel
 
+from app.paging import known_total
 from app.portfolio_total import needs_total, positions_total_value
 from app.privacy import guest_activity_filter, guest_option_desc_filter, opaque_ids, redact, trade_pct, viewer_of
 from src.bucket import BucketQuery, validate_bucket
@@ -150,7 +151,8 @@ def get_activities(
 
         where_clause = " AND ".join(conditions)
 
-        # Count total matching rows — same JOIN + filter as page query.
+        # Count total matching rows (run only when the page does not settle it) — same JOIN +
+        # filter as page query.
         # LEFT JOIN so legacy rows with orphan account_id still surface when
         # no bucket filter is set (matches the pre-bucket behavior).
         count_query = (
@@ -161,8 +163,6 @@ def get_activities(
         # The count query doesn't reference limit/offset; strip them so any
         # strict driver doesn't complain about unused bind params.
         count_params = {k: v for k, v in params.items() if k not in ("limit", "offset")}
-        count_rows = execute_sql(count_query, params=count_params, fetch_results=True)
-        total = int(row_to_dict(count_rows[0])["cnt"]) if count_rows else 0
 
         # Fetch page
         query = f"""
@@ -189,6 +189,10 @@ def get_activities(
             LIMIT :limit OFFSET :offset
         """
         rows = [row_to_dict(r) for r in execute_sql(query, params=params, fetch_results=True) or []]
+        total = known_total(offset, len(rows), limit)
+        if total is None:
+            count_rows = execute_sql(count_query, params=count_params, fetch_results=True)
+            total = int(row_to_dict(count_rows[0])["cnt"]) if count_rows else 0
 
         total_value = 0.0
         if needs_total([(safe_float_optional(r.get("amount")), r.get("activity_type")) for r in rows]):

@@ -131,7 +131,8 @@ ROUTES = {
     "sentiment_summary": ("app.routes.sentiment", "/sentiment/summary?ticker=NVDA"),
     "sentiment_messages": ("app.routes.sentiment", "/sentiment/messages?ticker=NVDA"),
     "sentiment_feed": ("app.routes.sentiment", "/sentiment/feed"),
-    "stock_ideas": ("app.routes.stocks", "/stocks/NVDA/ideas"),
+    # a full page, so the COUNT query runs too
+    "stock_ideas": ("app.routes.stocks", "/stocks/NVDA/ideas?limit=1"),
     "stock_context": ("app.routes.stocks", "/stocks/NVDA/ideas/900/context"),
 }
 # Routes whose body text can carry a bot message (the summary only returns counts).

@@ -31,10 +31,9 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 
-from app.auth import assert_auth_configured, is_development, require_api_key
 from app import warm
 from app.access import enforce_access
-from app.auth import auth_validation_error_handler
+from app.auth import assert_auth_configured, auth_validation_error_handler, is_development, require_api_key
 from app.auth import router as auth_router
 from app.compression import LEVEL, MINIMUM_SIZE, JsonGZipMiddleware
 from app.routes import (
