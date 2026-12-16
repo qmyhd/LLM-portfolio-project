@@ -202,6 +202,59 @@ def run_build_batch(
     return stats
 
 
+# Id of a batch that was submitted but not ingested yet. The nightly run stops waiting after
+# 20 minutes and a batch can take hours: without this its results were lost and the same
+# messages were submitted, and paid for, again the next night.
+OPEN_BATCH = "open_batch.json"
+
+
+def _finish_batch(client, batch_id: str, output_dir: Path, poll_seconds: int) -> Dict[str, Any]:
+    """Wait for a submitted batch and download its results."""
+    from scripts.nlp.run_batch import download_batch_output, poll_batch_status
+
+    result = poll_batch_status(client, batch_id, poll_seconds=poll_seconds)
+
+    if result["status"] != "completed":
+        logger.error(f"Batch failed with status: {result['status']}")
+        return result
+
+    # Download output
+    if result.get("output_file_id"):
+        output_path = output_dir / f"batch_output_{batch_id}.jsonl"
+        download_batch_output(client, result["output_file_id"], output_path)
+        result["output_path"] = str(output_path)
+        logger.info(f"Downloaded output to: {output_path}")
+
+    # Download errors if present
+    if result.get("error_file_id"):
+        error_path = output_dir / f"batch_errors_{batch_id}.jsonl"
+        download_batch_output(client, result["error_file_id"], error_path)
+        result["error_path"] = str(error_path)
+        logger.warning(f"Downloaded errors to: {error_path}")
+
+    return result
+
+
+def finish_open_batch(output_dir: Path, poll_seconds: int = 30) -> None:
+    """Wait for and ingest the batch an earlier run left behind, if there is one."""
+    marker = output_dir / OPEN_BATCH
+    if not marker.exists():
+        return
+
+    from openai import NotFoundError, OpenAI
+
+    batch_id = json.loads(marker.read_text(encoding="utf-8"))["batch_id"]
+    logger.info(f"Finishing batch {batch_id}, submitted by an earlier run")
+    try:
+        result = _finish_batch(OpenAI(), batch_id, output_dir, poll_seconds)
+    except NotFoundError:
+        logger.warning(f"Batch {batch_id} no longer exists; its messages are parsed again")
+        result = {}
+    if result.get("output_path"):
+        run_ingestion(output_path=Path(result["output_path"]))
+    marker.unlink()
+
+
 def run_batch_job(
     input_path: Path,
     output_dir: Path,
@@ -228,8 +281,6 @@ def run_batch_job(
     from scripts.nlp.run_batch import (
         upload_batch_file,
         create_batch,
-        poll_batch_status,
-        download_batch_output,
     )
 
     client = OpenAI()
@@ -244,28 +295,9 @@ def run_batch_job(
         description=f"Discord backfill {datetime.now(timezone.utc).isoformat()}",
     )
 
-    # Poll until complete
-    result = poll_batch_status(client, batch_id, poll_seconds=poll_seconds)
+    (output_dir / OPEN_BATCH).write_text(json.dumps({"batch_id": batch_id}), encoding="utf-8")
 
-    if result["status"] != "completed":
-        logger.error(f"Batch failed with status: {result['status']}")
-        return result
-
-    # Download output
-    if result.get("output_file_id"):
-        output_path = output_dir / f"batch_output_{batch_id}.jsonl"
-        download_batch_output(client, result["output_file_id"], output_path)
-        result["output_path"] = str(output_path)
-        logger.info(f"Downloaded output to: {output_path}")
-
-    # Download errors if present
-    if result.get("error_file_id"):
-        error_path = output_dir / f"batch_errors_{batch_id}.jsonl"
-        download_batch_output(client, result["error_file_id"], error_path)
-        result["error_path"] = str(error_path)
-        logger.warning(f"Downloaded errors to: {error_path}")
-
-    return result
+    return _finish_batch(client, batch_id, output_dir, poll_seconds)
 
 
 def run_ingestion(
@@ -498,6 +530,9 @@ def main():
     initial_stats = get_pending_stats()
     logger.info(f"Initial parse_status distribution: {initial_stats}")
 
+    if not args.dry_run:
+        finish_open_batch(output_dir, poll_seconds=args.poll_seconds)
+
     # Step 2: Build batch file
     build_stats = run_build_batch(
         output_path=batch_input_path,
@@ -556,12 +591,16 @@ def main():
                     output_path=Path(output_path),
                     dry_run=False,
                 )
+        (output_dir / OPEN_BATCH).unlink(missing_ok=True)
 
     # Step 5: Integrity checks
     integrity = run_integrity_checks()
 
     # Step 6: Print summary
     print_summary(build_stats, batch_result, ingest_stats, integrity, args.dry_run)
+
+    if not args.dry_run and (batch_result or {}).get("status") != "completed":
+        sys.exit(1)  # the nightly run must not report a failed batch as a success
 
 
 if __name__ == "__main__":

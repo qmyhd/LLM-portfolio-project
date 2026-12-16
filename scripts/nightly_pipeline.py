@@ -27,6 +27,7 @@ import os
 import re
 import subprocess
 import sys
+import threading
 from datetime import date, datetime, timedelta
 from pathlib import Path
 
@@ -59,16 +60,20 @@ STOCK_REFRESH_TIMEOUT = int(
 
 
 def run_snaptrade_sync(timeout: int = 600) -> bool:
-    """Run SnapTrade sync to fetch accounts, positions, orders, balances.
+    """Run the SnapTrade sync, giving up after `timeout` seconds so a connection that hangs
+    can't use up the night for every later step. True if the sync succeeded."""
+    done: list[bool] = []
+    worker = threading.Thread(target=lambda: done.append(_snaptrade_sync()), daemon=True)
+    worker.start()
+    worker.join(timeout)
+    if worker.is_alive():
+        logger.error("⏰ SnapTrade sync timed out after %ss", timeout)
+        return False
+    return bool(done and done[0])
 
-    Includes a user auth smoke test before attempting data collection.
 
-    Args:
-        timeout: Maximum execution time in seconds
-
-    Returns:
-        True if sync succeeded, False otherwise
-    """
+def _snaptrade_sync() -> bool:
+    """Fetch accounts, positions, orders, balances, after a user auth smoke test."""
     try:
         from src.snaptrade_collector import SnapTradeCollector
 
