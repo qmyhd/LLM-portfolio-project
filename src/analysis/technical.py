@@ -198,16 +198,18 @@ def _volatility_analysis(df: pd.DataFrame) -> tuple[str, float, dict]:
 
     # Historical volatility: 21-day rolling std of returns, annualised
     hv_21 = daily_returns.rolling(window=21).std() * np.sqrt(252)
-    hv_current = float(hv_21.iloc[-1]) if not pd.isna(hv_21.iloc[-1]) else 0.0
+    if pd.isna(hv_21.iloc[-1]):  # 21 bars give 20 returns
+        return "neutral", 0.0, {"annualized_vol": None, "vol_regime": None, "vol_z_score": None, "atr_ratio": None}
+    hv_current = float(hv_21.iloc[-1])
 
     # Volatility regime = current HV / 63-day MA of HV
-    if n >= 63:
+    if hv_21.count() >= 63:
         hv_ma_63 = hv_21.rolling(window=63).mean()
         hv_ma_val = float(hv_ma_63.iloc[-1]) if not pd.isna(hv_ma_63.iloc[-1]) else hv_current
         hv_std_63 = hv_21.rolling(window=63).std()
         hv_std_val = float(hv_std_63.iloc[-1]) if not pd.isna(hv_std_63.iloc[-1]) else 1.0
     else:
-        # Fallback: use 21-day stats
+        # Fallback: the readings there are
         hv_ma_val = float(hv_21.mean()) if not hv_21.isna().all() else hv_current
         hv_std_val = float(hv_21.std()) if not hv_21.isna().all() else 1.0
 
@@ -290,7 +292,12 @@ _SIGNAL_MAP: dict[str, float] = {"bullish": 1.0, "neutral": 0.0, "bearish": -1.0
 
 
 def _weighted_signal_combination(strategies: dict[str, tuple[str, float, dict]]) -> tuple[str, float]:
-    """Combine strategy signals using weights. Returns (signal, confidence)."""
+    """Combine strategy signals using weights. Returns (signal, confidence).
+
+    Confidence is the agreement among the strategies that ran, times the share of the weights
+    they carry: one strategy agreeing with itself on a month of prices is not certainty.
+    """
+    coverage = sum(STRATEGY_WEIGHTS.get(name, 0.0) for name in strategies)
     total_weighted_signal = 0.0
     total_weight = 0.0
 
@@ -304,10 +311,10 @@ def _weighted_signal_combination(strategies: dict[str, tuple[str, float, dict]])
 
     normalized = total_weighted_signal / total_weight
     if normalized > 0.2:
-        return "bullish", min(abs(normalized), 1.0)
+        return "bullish", min(abs(normalized), 1.0) * coverage
     elif normalized < -0.2:
-        return "bearish", min(abs(normalized), 1.0)
-    return "neutral", min(1.0 - abs(normalized), 1.0)
+        return "bearish", min(abs(normalized), 1.0) * coverage
+    return "neutral", min(1.0 - abs(normalized), 1.0) * coverage
 
 
 # ---------------------------------------------------------------------------

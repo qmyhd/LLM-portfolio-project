@@ -197,11 +197,11 @@ def _assemble_input(
         except Exception:
             logger.warning("Failed to fetch OHLCV for %s", ticker_upper, exc_info=True)
 
-    # 2. Fundamentals
+    # 2. Fundamentals (a coin has none, and its ticker can be an unrelated company's)
     try:
         from src.openbb_service import get_fundamentals
 
-        fundamentals_data = get_fundamentals(ticker_upper)
+        fundamentals_data = None if _is_crypto(ticker_upper) else get_fundamentals(ticker_upper)
         if fundamentals_data:
             data_sources.append("OpenBB/FMP fundamentals")
     except Exception:

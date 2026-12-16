@@ -38,11 +38,14 @@ def _get_current_price(input: AnalysisInput) -> float | None:
 
 def _calculate_wacc(f: dict) -> float:
     """WACC via CAPM. Risk-free 4.5% + beta * 6% equity premium. Floor 6%, cap 20%."""
-    beta = _safe_get(f, "beta") or 1.0
+    beta = _safe_get(f, "beta")
+    beta = 1.0 if beta is None else beta
     cost_of_equity = 0.045 + beta * 0.06
 
     # Simplified: assume 30% debt weight, 70% equity weight
-    debt_to_equity = _safe_get(f, "debtToEquity") or 0.5
+    debt_to_equity = _safe_get(f, "debtToEquity")  # 0 is a company without debt, not a gap
+    if debt_to_equity is None or debt_to_equity < 0:
+        debt_to_equity = 0.5
     debt_weight = debt_to_equity / (1 + debt_to_equity)
     equity_weight = 1 - debt_weight
 
@@ -184,7 +187,8 @@ def _residual_income_model(f: dict, current_price: float) -> tuple[float | None,
     if book_value_ps is None or roe is None:
         return None, {"model": "residual_income", "status": "insufficient_data"}
 
-    cost_of_equity = 0.045 + (_safe_get(f, "beta") or 1.0) * 0.06
+    beta = _safe_get(f, "beta")
+    cost_of_equity = 0.045 + (1.0 if beta is None else beta) * 0.06
 
     # 5-year residual income projection
     bv = book_value_ps
@@ -231,6 +235,15 @@ async def run(input: AnalysisInput) -> AnalystSignal:
         )
 
     f = input.fundamentals
+    currency = f.get("reportedCurrency")
+    if currency and currency != "USD":
+        return AnalystSignal(
+            agent_id="valuation",
+            signal="neutral",
+            confidence=0.0,
+            reasoning=f"Reports in {currency}: per-share values can't be compared with a dollar price",
+            metrics={"reported_currency": currency},
+        )
     models: dict[str, tuple[float | None, dict]] = {}
 
     models["owner_earnings"] = _owner_earnings_model(f, current_price)
@@ -270,7 +283,8 @@ async def run(input: AnalysisInput) -> AnalystSignal:
     else:
         signal = "neutral"
 
-    confidence = min(abs(weighted_gap) / 0.5, 1.0)  # Scale: 50% gap = max confidence
+    # Scale: 50% gap = max confidence, times the share of the model weights that had data
+    confidence = min(abs(weighted_gap) / 0.5, 1.0) * total_weight
 
     # Collect all metrics
     all_metrics: dict = {

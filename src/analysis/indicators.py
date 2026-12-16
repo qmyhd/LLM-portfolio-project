@@ -7,6 +7,8 @@ Series or scalar values. No side effects.
 
 from __future__ import annotations
 
+import math
+
 import numpy as np
 import pandas as pd
 
@@ -182,57 +184,47 @@ def calculate_adx(
 # ---------------------------------------------------------------------------
 
 
+def _expected_rs(n: int) -> float:
+    """Anis-Lloyd: the R/S that ``n`` independent normal values give on average."""
+    return (
+        math.gamma((n - 1) / 2) / (math.sqrt(math.pi) * math.gamma(n / 2))
+        * sum(math.sqrt((n - i) / i) for i in range(1, n))
+    )
+
+
 def calculate_hurst_exponent(series: pd.Series, max_lag: int = 20) -> float:
-    """Hurst exponent via the Rescaled Range (R/S) method.
+    """Hurst exponent of a price series via the Rescaled Range (R/S) method.
 
     * ``H < 0.5`` -- mean-reverting
     * ``H = 0.5`` -- random walk
     * ``H > 0.5`` -- trending
 
+    R/S is taken on the daily log returns (on the prices themselves every stock reads as
+    trending), and compared with what independent returns give at the same short lengths
+    (Anis-Lloyd), which is above the long-run slope of 0.5.
+
     Returns 0.5 if the series has insufficient data for a meaningful estimate.
     """
-    vals = series.dropna().values
+    prices = series.dropna()
+    vals = np.diff(np.log(prices[prices > 0].to_numpy(dtype=float)))
     n = len(vals)
 
     if n < max_lag + 2:
         return 0.5
 
-    lags = range(2, max_lag + 1)
-    rs_values = []
+    log_lags, log_excess = [], []
+    for lag in range(2, max_lag + 1):
+        chunks = vals[: n - n % lag].reshape(-1, lag)  # non-overlapping
+        s = chunks.std(axis=1)
+        path = np.cumsum(chunks - chunks.mean(axis=1, keepdims=True), axis=1)
+        r = path.max(axis=1) - path.min(axis=1)
+        ok = s > 0
+        if ok.any():
+            log_lags.append(math.log(lag))
+            log_excess.append(math.log((r[ok] / s[ok]).mean() / _expected_rs(lag)))
 
-    for lag in lags:
-        # Partition into non-overlapping chunks of length `lag`
-        chunks = [vals[i : i + lag] for i in range(0, n - lag + 1, lag)]
-        rs_chunk = []
-        for chunk in chunks:
-            if len(chunk) < 2:
-                continue
-            mean_c = np.mean(chunk)
-            deviations = chunk - mean_c
-            cumulative = np.cumsum(deviations)
-            r = np.max(cumulative) - np.min(cumulative)
-            s = np.std(chunk, ddof=1)
-            if s > 0:
-                rs_chunk.append(r / s)
-        if rs_chunk:
-            rs_values.append(np.mean(rs_chunk))
-        else:
-            rs_values.append(np.nan)
-
-    # Log-log regression: log(R/S) vs log(lag)
-    log_lags = np.log(np.array(list(lags), dtype=float))
-    log_rs = np.log(np.array(rs_values, dtype=float))
-
-    # Filter out NaN / inf
-    valid = np.isfinite(log_lags) & np.isfinite(log_rs)
-    if valid.sum() < 2:
+    if len(log_lags) < 2:
         return 0.5
 
-    log_lags = log_lags[valid]
-    log_rs = log_rs[valid]
-
-    # OLS slope
-    slope, _ = np.polyfit(log_lags, log_rs, 1)
-
-    # Clamp to [0, 1]
-    return float(np.clip(slope, 0.0, 1.0))
+    slope, _ = np.polyfit(log_lags, log_excess, 1)
+    return float(np.clip(0.5 + slope, 0.0, 1.0))

@@ -31,6 +31,11 @@ def _safe_get(d: dict, key: str) -> float | None:
         return None
 
 
+def _negative_equity(f: dict) -> bool:
+    """True when the company owes more than it owns, which flips the sign of equity ratios."""
+    return any((v := _safe_get(f, k)) is not None and v < 0 for k in ("debtToEquity", "priceToBook", "bookValuePerShare"))
+
+
 def _direction(bullish: int, bearish: int) -> str:
     """Derive an overall direction from bullish/bearish vote counts."""
     if bullish > bearish:
@@ -56,7 +61,8 @@ def _score_profitability(f: dict) -> tuple[str, float, dict]:
     scores: dict[str, str] = {}
 
     roe = _safe_get(f, "returnOnEquity")
-    if roe is not None:
+    # With negative equity, a loss divided by it reads as a high positive ROE.
+    if roe is not None and not _negative_equity(f):
         evaluated += 1
         if roe > 0.15:
             bullish += 1
@@ -111,7 +117,7 @@ def _score_growth(f: dict) -> tuple[str, float, dict]:
     peg = _safe_get(f, "pegRatio")
     div_yield = _safe_get(f, "dividendYield")
 
-    if peg is None:
+    if peg is None or peg <= 0:  # negative: a loss or shrinking earnings, not a cheap stock
         return ("neutral", 0.0, {"peg_ratio": peg, "dividend_yield": div_yield})
 
     bullish_points = 0
@@ -167,16 +173,16 @@ def _score_financial_health(f: dict) -> tuple[str, float, dict]:
     debt_to_equity = _safe_get(f, "debtToEquity")
     if debt_to_equity is not None:
         evaluated += 1
-        if debt_to_equity < 0.5:
-            bullish += 1
-        elif debt_to_equity > 2.0:
+        if debt_to_equity < 0 or debt_to_equity > 2.0:  # below 0: debts exceed all assets
             bearish += 1
+        elif debt_to_equity < 0.5:
+            bullish += 1
 
     # FCF quality: freeCashFlowPerShare / epsActual
     fcf_ps = _safe_get(f, "freeCashFlowPerShare")
     eps = _safe_get(f, "epsActual")
     fcf_to_eps: float | None = None
-    if fcf_ps is not None and eps is not None and eps != 0:
+    if fcf_ps is not None and eps is not None and eps > 0:  # two losses divide to a "good" ratio
         fcf_to_eps = fcf_ps / eps
         evaluated += 1
         if fcf_to_eps > 0.8:
@@ -207,7 +213,8 @@ def _score_financial_health(f: dict) -> tuple[str, float, dict]:
 
 
 def _score_valuation(f: dict) -> tuple[str, float, dict]:
-    """Score valuation using P/E, P/B, and P/S multiples.
+    """Score valuation using P/E, P/B, and P/S multiples. A multiple of zero or less (a loss,
+    negative equity) means nothing and is left out rather than read as cheap.
 
     Returns (signal, confidence, metrics_dict).
     """
@@ -216,7 +223,7 @@ def _score_valuation(f: dict) -> tuple[str, float, dict]:
     evaluated = 0
 
     pe = _safe_get(f, "peRatio")
-    if pe is not None:
+    if pe is not None and pe > 0:
         evaluated += 1
         if pe > 25:
             bearish += 1
@@ -224,7 +231,7 @@ def _score_valuation(f: dict) -> tuple[str, float, dict]:
             bullish += 1
 
     ptb = _safe_get(f, "priceToBook")
-    if ptb is not None:
+    if ptb is not None and ptb > 0:
         evaluated += 1
         if ptb > 3:
             bearish += 1
@@ -279,20 +286,23 @@ async def run(input: AnalysisInput) -> AnalystSignal:
     # Aggregate: count pillar signals
     bullish = sum(1 for _, (sig, _, _) in pillars.items() if sig == "bullish")
     bearish = sum(1 for _, (sig, _, _) in pillars.items() if sig == "bearish")
-    evaluated = sum(1 for _, (_, conf, _) in pillars.items() if conf > 0)
+    # Pillars with any data. Confidence is out of all four, so missing data lowers it.
+    evaluated = sum(
+        1 for _, _, m in pillars.values() if any(v is not None for k, v in m.items() if k != "scores")
+    )
 
     if evaluated == 0:
         overall_signal = "neutral"
         overall_confidence = 0.0
     elif bullish > bearish:
         overall_signal = "bullish"
-        overall_confidence = bullish / max(evaluated, 1)
+        overall_confidence = bullish / len(pillars)
     elif bearish > bullish:
         overall_signal = "bearish"
-        overall_confidence = bearish / max(evaluated, 1)
+        overall_confidence = bearish / len(pillars)
     else:
         overall_signal = "neutral"
-        overall_confidence = 0.5
+        overall_confidence = 0.5 * evaluated / len(pillars)
 
     # Collect metrics
     all_metrics: dict = {}

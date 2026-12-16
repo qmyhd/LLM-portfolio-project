@@ -50,7 +50,15 @@ async def run(input: AnalysisInput) -> AnalystSignal:
     # Annualized volatility: 60d rolling std * sqrt(252)
     window = min(60, len(daily_returns))
     rolling_vol = daily_returns.rolling(window=window).std() * np.sqrt(252)
-    ann_vol = float(rolling_vol.iloc[-1]) if not pd.isna(rolling_vol.iloc[-1]) else 0.0
+    ann_vol = float(rolling_vol.iloc[-1])
+    if not np.isfinite(ann_vol):  # an unknown volatility is not a volatility of zero
+        return AnalystSignal(
+            agent_id="risk",
+            signal="neutral",
+            confidence=0.0,
+            reasoning="Unusable prices: volatility can't be computed",
+            metrics={"bars_available": len(df)},
+        )
 
     # Volatility percentile: current vol rank vs available history
     vol_values = rolling_vol.dropna()
@@ -59,11 +67,8 @@ async def run(input: AnalysisInput) -> AnalystSignal:
     else:
         vol_percentile = 0.5
 
-    # Max drawdown
-    cumulative = (1 + daily_returns).cumprod()
-    running_max = cumulative.cummax()
-    drawdown = (cumulative - running_max) / running_max
-    max_drawdown = float(drawdown.min()) if len(drawdown) > 0 else 0.0
+    # Max drawdown from any earlier close, the first one included
+    max_drawdown = float((close / close.cummax() - 1).min())
 
     # Position size recommendation (volatility-adjusted)
     if ann_vol < 0.15:
