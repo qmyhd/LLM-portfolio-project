@@ -107,26 +107,54 @@ def run_snaptrade_sync(timeout: int = 600) -> bool:
         return False
 
 
-def snapshot_positions() -> bool:
+def snapshot_positions(now: datetime | None = None) -> bool:
     """Snapshot current positions for historical P/L tracking.
 
-    Inserts one row per (account_id, symbol) into position_snapshots.
-    Uses ON CONFLICT to update if already snapshotted today.
+    Writes one row per (account_id, symbol) into position_snapshots, dated with the trading
+    session the values belong to: the 1 AM run on Tuesday describes Monday's close.
+    A second run for the same session replaces it, including holdings sold in between. Nothing
+    is written when no position was synced since that session opened (old values must not be
+    filed as a new day), or on the second and later nights after a session already on record
+    (by Sunday the coins have moved on from Friday).
     Only includes positions from non-deleted accounts.
     """
     try:
         from src.db import execute_sql
+        from src.market_session import ET, session_date, session_open
+
+        now = now or datetime.now(ET)
+        session = session_date(now)
+        row = execute_sql(
+            "SELECT (SELECT MAX(sync_timestamp) FROM positions) AS synced, "
+            "EXISTS (SELECT 1 FROM position_snapshots WHERE snapshot_date = :session) AS saved",
+            {"session": session},
+            fetch_results=True,
+        )[0]._mapping
+        if row["synced"] is None or row["synced"] < session_open(session):
+            logger.error("Position snapshot skipped: no position synced since the %s session opened", session)
+            return False
+        if row["saved"] and (now.astimezone(ET).date() - session).days > 1:
+            logger.info("Position snapshot for %s is already on record", session)
+            return True
 
         logger.info("Snapshotting positions for historical P/L...")
         execute_sql(
             """
+            WITH gone AS (
+                DELETE FROM position_snapshots ps
+                WHERE ps.snapshot_date = :session
+                  AND NOT EXISTS (
+                      SELECT 1 FROM positions p
+                      WHERE p.account_id = ps.account_id AND p.symbol = ps.symbol AND p.quantity > 0
+                  )
+            )
             INSERT INTO position_snapshots
                 (account_id, symbol, snapshot_date, quantity, average_buy_price,
                  current_price, equity, total_portfolio_value)
             SELECT
                 p.account_id,
                 p.symbol,
-                CURRENT_DATE,
+                :session,
                 p.quantity,
                 p.average_buy_price,
                 COALESCE(p.current_price, p.price),
@@ -148,9 +176,10 @@ def snapshot_positions() -> bool:
                 equity = EXCLUDED.equity,
                 total_portfolio_value = EXCLUDED.total_portfolio_value
             """,
+            {"session": session},
             fetch_results=False,
         )
-        logger.info("Position snapshot complete")
+        logger.info("Position snapshot complete for the %s session", session)
         return True
     except Exception as e:
         logger.error(f"Position snapshot failed: {e}")
