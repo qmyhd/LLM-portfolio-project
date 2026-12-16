@@ -1162,7 +1162,7 @@ class ReturnSeriesResponse(BaseModel):
 
     period: str
     asOf: str
-    periodReturnPct: float
+    periodReturnPct: float | None  # null when points is empty
     points: list[ReturnSeriesPoint]
     missing: list[str] = []  # held symbols with no price in the window: the curve is without them
 
@@ -1241,7 +1241,7 @@ def get_return_series(
     return ReturnSeriesResponse(
         period=period.upper(),
         asOf=today.isoformat(),
-        periodReturnPct=period_return,
+        periodReturnPct=period_return if points else None,
         points=[ReturnSeriesPoint(date=p["date"], returnPct=p["returnPct"]) for p in points],
         missing=missing,
     )

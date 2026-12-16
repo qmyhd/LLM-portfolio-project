@@ -85,7 +85,7 @@ def test_return_series_empty_portfolio(mock_sql, mock_closes, mock_crypto, clien
     assert resp.status_code == 200
     data = resp.json()
     assert data["points"] == []
-    assert data["periodReturnPct"] == 0.0
+    assert data["periodReturnPct"] is None  # nothing to measure is not a flat month
 
 
 @patch("app.routes.portfolio.load_splits_by_symbol")
@@ -138,4 +138,7 @@ def test_return_series_missing_is_empty_when_complete_and_everything_when_nothin
     assert _series(client, ["AAPL", "BTC"], closes, crypto)["missing"] == []
     nothing = _series(client, ["AAPL", "BTC"], {}, {})
     assert nothing["missing"] == ["AAPL", "BTC"] and nothing["points"] == []
+    assert nothing["periodReturnPct"] is None
+    flat = _series(client, ["AAPL"], {"AAPL": {"2026-05-01": 100.0, "2026-05-02": 100.0}}, {})
+    assert flat["periodReturnPct"] == 0.0  # a real zero stays a zero
     assert _series(client, [], {}, {})["missing"] == []
