@@ -11,7 +11,14 @@ from __future__ import annotations
 from datetime import datetime
 from typing import Any
 
-from app.routes.trades import _compute_historical_basis, _merge_and_dedup, _row_to_dict
+from app.routes.trades import (
+    _compute_historical_basis,
+    _is_option_row,
+    _load_splits,
+    _merge_and_dedup,
+    _row_to_dict,
+    _safe_float_optional,
+)
 from src.db import execute_sql
 
 _HIST_LIMIT = 5000
@@ -64,7 +71,7 @@ def compute_stock_track_record(symbol: str, bucket: str | None) -> dict[str, Any
         f"""
         SELECT a.id, a.symbol, UPPER(a.activity_type) AS side, a.price, a.units,
                COALESCE(a.amount, 0) AS amount, COALESCE(a.fee, 0) AS fee,
-               a.trade_date AS executed_at, a.description
+               a.trade_date AS executed_at, a.description, a.account_id, a.option_type
         FROM activities a
         LEFT JOIN accounts acc ON acc.id = a.account_id
         WHERE UPPER(a.symbol) = :symbol
@@ -81,7 +88,8 @@ def compute_stock_track_record(symbol: str, bucket: str | None) -> dict[str, Any
         SELECT o.brokerage_order_id AS id, o.symbol, UPPER(o.action) AS side,
                o.execution_price AS price, o.filled_quantity AS units,
                COALESCE(o.execution_price * o.filled_quantity, 0) AS amount,
-               0 AS fee, o.time_executed AS executed_at, NULL AS description
+               0 AS fee, o.time_executed AS executed_at, NULL AS description,
+               o.account_id, o.option_ticker
         FROM orders o
         LEFT JOIN accounts acc ON acc.id = o.account_id
         WHERE UPPER(o.symbol) = :symbol
@@ -98,26 +106,20 @@ def compute_stock_track_record(symbol: str, bucket: str | None) -> dict[str, Any
     acts = [{**_row_to_dict(r), "source": "activity"} for r in activities]
     ords = [{**_row_to_dict(r), "source": "order"} for r in orders]
     merged = _merge_and_dedup(acts, ords)
-    _compute_historical_basis(merged)
+    # Dividends, fees and transfers are not trades.
+    merged = [t for t in merged if "BUY" in (t.get("side") or "").upper() or "SELL" in (t.get("side") or "").upper()]
+    _compute_historical_basis(merged, _load_splits({sym}))
 
     # Aggregate realized P/L over SELLs that have a basis.
     realized_pcts: list[float] = []
     wins = 0
     holds: list[int] = []
-    buy_dates = sorted(
-        d for d in (
-            _parse_dt(t.get("executed_at"))
-            for t in merged
-            if (t.get("side") or "").upper() == "BUY"
-        ) if d
-    )
-    first_buy = buy_dates[0] if buy_dates else None
 
     for t in merged:
         side = (t.get("side") or "").upper()
         basis = t.get("basis_at_trade")
-        price = t.get("price")
-        if side == "SELL" and basis and price and basis > 0:
+        price = _safe_float_optional(t.get("price"))  # numeric columns arrive as Decimal
+        if side == "SELL" and basis and price and basis > 0 and not t.get("basis_unknown") and not _is_option_row(t):
             ratio = price / basis
             if 0.1 <= ratio <= 10:  # same split guardrail as _enrich_trade
                 pct = (price - basis) / basis * 100
@@ -125,8 +127,9 @@ def compute_stock_track_record(symbol: str, bucket: str | None) -> dict[str, Any
                 if pct >= 0:
                     wins += 1
                 sell_dt = _parse_dt(t.get("executed_at"))
-                if sell_dt and first_buy:
-                    holds.append((sell_dt - first_buy).days)
+                opened = _parse_dt(t.get("opened_at"))  # when this holding was opened from zero
+                if sell_dt and opened:
+                    holds.append((sell_dt - opened).days)
 
     dates = [d for d in (_parse_dt(t.get("executed_at")) for t in merged) if d]
     realized_pnl_pct = round(sum(realized_pcts) / len(realized_pcts), 2) if realized_pcts else 0.0
