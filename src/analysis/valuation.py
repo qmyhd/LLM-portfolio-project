@@ -210,6 +210,9 @@ def _residual_income_model(f: dict, current_price: float) -> tuple[float | None,
     return intrinsic, metrics
 
 
+MIN_MODELS = 2  # one model's answer is not a valuation
+
+
 async def run(input: AnalysisInput) -> AnalystSignal:
     """Run valuation analysis using 4 weighted models.
 
@@ -271,6 +274,22 @@ async def run(input: AnalysisInput) -> AnalystSignal:
             confidence=0.0,
             reasoning="Insufficient data for any valuation model",
             metrics={name: m for name, (_, m) in models.items()},
+        )
+
+    if len(valid_models) < MIN_MODELS:
+        (only,) = valid_models
+        reason = f"Not shown: only 1 of {len(models)} valuation models ({only.replace('_', ' ')}) had the data it needs"
+        return AnalystSignal(
+            agent_id="valuation",
+            signal="neutral",
+            confidence=0.0,
+            reasoning=reason,
+            metrics={
+                "current_price": current_price,
+                "weighted_gap_pct": None,
+                "models_used": list(valid_models),
+                "hidden_reason": reason,
+            },
         )
 
     weighted_gap = total_weighted_gap / total_weight

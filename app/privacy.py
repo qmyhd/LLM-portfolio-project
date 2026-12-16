@@ -400,7 +400,7 @@ GUEST_METRICS_KEYS: dict[str, frozenset[str]] = {
     ),
     "fundamental": _fs("profitability", "growth", "financial_health", "valuation"),
     "valuation": _fs(
-        "current_price", "weighted_gap_pct", "models_used",
+        "current_price", "weighted_gap_pct", "models_used", "hidden_reason",
         "owner_earnings", "dcf", "ev_ebitda", "residual_income",
     ),
     "sentiment": _fs("discord_ideas", "discord_sentiment", "news", "credibility"),
@@ -468,9 +468,11 @@ GUEST_RISK_KEYS = _fs(
     "correlation_matrix",
     "top_risk_contributors",
     "sector_exposure",
+    "coverage",
     "computed_at",
     "data_sources",
 )
+GUEST_RISK_COVERAGE_KEYS = _fs("stocks_counted", "holdings_total", "portfolio_pct", "coins_left_out")
 # One entry of top_risk_contributors.
 GUEST_RISK_CONTRIBUTOR_KEYS = _fs("ticker", "weight_pct", "annualized_vol", "contribution_pct")
 
@@ -544,6 +546,8 @@ def guest_analysis(report: dict[str, Any]) -> dict[str, Any]:
 def guest_risk(report: dict[str, Any]) -> dict[str, Any]:
     """A cached PortfolioRiskReport as a non-owner may see it."""
     out = _keep(report, GUEST_RISK_KEYS)
+    if "coverage" in out:
+        out["coverage"] = _keep(out["coverage"], GUEST_RISK_COVERAGE_KEYS) or None
     if "top_risk_contributors" in out:
         rows = out["top_risk_contributors"]
         out["top_risk_contributors"] = (

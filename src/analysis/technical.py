@@ -293,10 +293,10 @@ _SIGNAL_MAP: dict[str, float] = {"bullish": 1.0, "neutral": 0.0, "bearish": -1.0
 def _weighted_signal_combination(strategies: dict[str, tuple[str, float, dict]]) -> tuple[str, float]:
     """Combine strategy signals using weights. Returns (signal, confidence).
 
-    Confidence is the agreement among the strategies that ran, times the share of the weights
-    they carry: one strategy agreeing with itself on a month of prices is not certainty.
+    Confidence is the agreement among the strategies times the strength of their signals (their
+    own confidence, weighted over all five). Weak signals that agree stay weak, and a strategy
+    without enough data counts as no signal.
     """
-    coverage = sum(STRATEGY_WEIGHTS.get(name, 0.0) for name in strategies)
     total_weighted_signal = 0.0
     total_weight = 0.0
 
@@ -310,10 +310,10 @@ def _weighted_signal_combination(strategies: dict[str, tuple[str, float, dict]])
 
     normalized = total_weighted_signal / total_weight
     if normalized > 0.2:
-        return "bullish", min(abs(normalized), 1.0) * coverage
+        return "bullish", min(abs(normalized), 1.0) * total_weight
     elif normalized < -0.2:
-        return "bearish", min(abs(normalized), 1.0) * coverage
-    return "neutral", min(1.0 - abs(normalized), 1.0) * coverage
+        return "bearish", min(abs(normalized), 1.0) * total_weight
+    return "neutral", min(1.0 - abs(normalized), 1.0) * total_weight
 
 
 # ---------------------------------------------------------------------------

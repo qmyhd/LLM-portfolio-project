@@ -86,9 +86,30 @@ def test_fundamental_confidence_is_out_of_all_four_pillars():
 
 
 def test_valuation_confidence_counts_the_models_that_ran():
-    # Only the residual income model (weight 10%) has its inputs. Was 100%.
+    # EV/EBITDA (weight 20%) and residual income (10%), both far under the price: 30%.
+    f = {"bookValuePerShare": 10.0, "returnOnEquity": 0.1, "ebitda": 1e6, "sharesOutstanding": 1e6}
+    out = _run(valuation, _input([100.0], fundamentals=f))
+    assert out.signal == "bearish" and out.confidence == pytest.approx(0.30)
+
+
+def test_valuation_on_one_model_is_not_shown():
     out = _run(valuation, _input([100.0], fundamentals={"bookValuePerShare": 10.0, "returnOnEquity": 0.1}))
-    assert out.signal == "bearish" and out.confidence == pytest.approx(0.10)
+    assert (out.signal, out.confidence) == ("neutral", 0.0)
+    assert out.metrics["weighted_gap_pct"] is None
+    assert out.metrics["hidden_reason"] == (
+        "Not shown: only 1 of 4 valuation models (residual income) had the data it needs")
+    assert "residual_income" not in out.metrics  # nor its number
+    from app.privacy import guest_metrics
+
+    assert guest_metrics("valuation", out.metrics) == out.metrics
+
+
+def test_technical_confidence_scales_with_signal_strength():
+    # One bullish strategy (weight 25%) at 20% of its own confidence, nothing else: 5%, not 100%.
+    combine = technical._weighted_signal_combination
+    nothing = {n: ("neutral", 0.0, {}) for n in ("mean_reversion", "momentum", "volatility", "stat_arb")}
+    assert combine({"trend": ("bullish", 0.2, {}), **nothing}) == ("bullish", pytest.approx(0.05))
+    assert combine({n: ("bearish", 1.0, {}) for n in technical.STRATEGY_WEIGHTS}) == ("bearish", pytest.approx(1.0))
 
 
 def test_wacc_of_a_company_without_debt_is_its_cost_of_equity():
