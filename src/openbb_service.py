@@ -295,21 +295,32 @@ def _fetch_fundamentals(symbol: str) -> dict | None:
     item = response.results[0]
     d = item.__dict__ if hasattr(item, "__dict__") else {}
 
+    # The multiples and per-share figures are in FMP's ratios, not its key metrics. Without
+    # them the metrics are still worth returning.
+    r: dict = {}
+    try:
+        ratios = obb.equity.fundamental.ratios(symbol=symbol, provider="fmp")
+        if ratios and ratios.results:
+            r = getattr(ratios.results[0], "__dict__", {})
+    except Exception as e:
+        logger.warning("OpenBB ratios failed for %s: %s", symbol, e)
+
     return {
         "marketCap": d.get("market_cap"),
-        "peRatio": d.get("pe_ratio"),
-        "pegRatio": d.get("peg_ratio"),
-        "epsActual": d.get("earnings_per_share") or d.get("eps"),
-        "revenuePerShare": d.get("revenue_per_share"),
-        "debtToEquity": d.get("debt_to_equity"),
+        "peRatio": r.get("price_to_earnings"),
+        "pegRatio": r.get("price_to_earnings_growth"),
+        "epsActual": r.get("net_income_per_share"),
+        "revenuePerShare": r.get("revenue_per_share"),
+        "debtToEquity": r.get("debt_to_equity"),
         "currentRatio": d.get("current_ratio"),
         "returnOnEquity": d.get("return_on_equity"),
         "returnOnAssets": d.get("return_on_assets"),
-        "dividendYield": d.get("dividend_yield"),
-        "priceToBook": d.get("price_to_book"),
-        "priceToSales": d.get("price_to_sales_ratio"),
-        "bookValuePerShare": d.get("book_value_per_share"),
-        "freeCashFlowPerShare": d.get("free_cash_flow_per_share"),
+        "dividendYield": r.get("dividend_yield"),
+        "priceToBook": r.get("price_to_book"),
+        "priceToSales": r.get("price_to_sales"),
+        "bookValuePerShare": r.get("book_value_per_share"),
+        "freeCashFlowPerShare": r.get("free_cash_flow_per_share"),
+        "reportedCurrency": d.get("currency") or r.get("currency"),
     }
 
 
