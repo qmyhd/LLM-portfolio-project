@@ -41,7 +41,7 @@ def test_unreadable_position_blocks_reconciling(collector):
 
 def test_failed_write_is_reported_and_not_reconciled(collector):
     df = pd.DataFrame([{"symbol": "AAPL", "account_id": "acct"}])
-    results = {k: 0 for k in ("balances", "positions", "orders", "activities", "symbols")} | {"errors": []}
+    results = dict.fromkeys(("balances", "positions", "orders", "activities", "symbols"), 0) | {"errors": []}
     with (
         patch.object(collector, "get_balances", return_value=df),
         patch.object(collector, "get_positions", return_value=df),
@@ -66,3 +66,16 @@ def test_option_order_details_are_read(collector):
     }])
     o = collector.get_orders("acct").iloc[0]
     assert (o["option_strike"], o["option_expiry"], o["option_right"]) == (200.0, "2026-12-18", "CALL")
+
+
+def test_stock_orders_next_to_option_orders_have_no_nan(collector):
+    _respond(collector, "get_user_account_orders", [
+        {"brokerage_order_id": "o1", "status": "EXECUTED", "action": "BUY_OPEN", "symbol": "NVDA",
+         "option_symbol": {"ticker": "NVDA  261218C00200000", "option_type": "CALL", "strike_price": 200,
+                           "expiration_date": "2026-12-18"}},
+        {"brokerage_order_id": "o2", "status": "EXECUTED", "action": "SELL", "symbol": "AMD"},
+    ])
+    from src.db import df_to_records
+
+    stock = df_to_records(collector.get_orders("acct"))[1]
+    assert [stock[k] for k in ("option_ticker", "option_expiry", "option_strike", "option_right")] == [None] * 4

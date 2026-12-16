@@ -309,6 +309,8 @@ def _handle_event(event_type: str, account_id: str | None, payload: dict) -> str
 
         try:
             positions_df = collector.get_positions(account_id)
+            if positions_df.attrs.get("empty_list"):
+                synced_positions = positions_df
             if not positions_df.empty:
                 positions_for_db = positions_df.drop(
                     columns=["raw_symbol", "type_code"], errors="ignore"

@@ -637,7 +637,10 @@ class SnapTradeCollector:
 
         if not data:
             logger.warning("No positions data found")
-            return pd.DataFrame()
+            empty = pd.DataFrame()
+            # A readable, empty list: everything may have been sold. Anything else is no answer.
+            empty.attrs["empty_list"] = is_list
+            return empty
 
         if not is_list:
             data = [data]
@@ -843,6 +846,11 @@ class SnapTradeCollector:
                 continue
 
         df = pd.DataFrame(orders)
+        # pandas fills the option fields of stock orders with NaN, which a date column rejects
+        # and a text column stores as the word NaN.
+        for col in ("option_ticker", "option_expiry", "option_strike", "option_right"):
+            if col in df:
+                df[col] = df[col].astype(object).where(df[col].notna(), None)
         logger.info(f"✅ Processed {len(df)} orders")
         return df
 
@@ -1414,6 +1422,8 @@ class SnapTradeCollector:
         synced_positions = None
         try:
             positions_df = self.get_positions(account_id)
+            if positions_df.attrs.get("empty_list"):
+                synced_positions = positions_df
             if not positions_df.empty:
                 missing_account = positions_df["account_id"].isna().sum()
                 if missing_account > 0:
@@ -1508,25 +1518,25 @@ class SnapTradeCollector:
     _RECONCILE_ENABLED = os.environ.get("RECONCILE_POSITIONS", "0") == "1"
 
     def _reconcile_stale_positions(
-        self, fresh_positions: pd.DataFrame, account_id: str
+        self, fresh_positions: pd.DataFrame, account_id: Optional[str]
     ) -> None:
         """Set DB positions that the latest SnapTrade answer no longer has to 0 shares.
 
         Call it after the orders and activities of the same sync are stored.
         Nothing is touched unless every position in the answer was read, the account is
         connected and its last successful sync is at most 7 days old. Then:
-          - a missing position with an executed sell since it was last seen is zeroed, however
-            many there are (src/sold_positions.py);
-          - one without a sell is zeroed only with RECONCILE_POSITIONS=1 and when those are at
-            most 30% of the account. Otherwise it is logged.
+          - a missing position whose whole quantity was sold since it was last seen is zeroed,
+            however many there are (src/sold_positions.py);
+          - any other is zeroed only with RECONCILE_POSITIONS=1 and when those are at most 30% of
+            the account. Otherwise it is logged.
         """
         from src.db import execute_sql
-        from src.sold_positions import SoldPosition, find_sold, zero_positions
+        from src.sold_positions import find_sold, load_held, zero_positions
 
-        acct_short = account_id[:8]
-
-        if fresh_positions.empty or fresh_positions.attrs.get("incomplete"):
-            logger.warning("reconcile skip | account=%s reason=unreadable_position_in_response", acct_short)
+        acct_short = (account_id or "?")[:8]
+        nothing_held = fresh_positions.empty and fresh_positions.attrs.get("empty_list")
+        if not account_id or fresh_positions.attrs.get("incomplete") or (fresh_positions.empty and not nothing_held):
+            logger.warning("reconcile skip | account=%s reason=no_complete_answer", acct_short)
             return
 
         try:
@@ -1546,37 +1556,39 @@ class SnapTradeCollector:
                 logger.info("reconcile skip | account=%s reason=stale_sync age_days=%d", acct_short, age.days)
                 return
 
-            fresh_symbols = set(fresh_positions["symbol"].str.strip())
-            db_rows = execute_sql(
-                "SELECT symbol, sync_timestamp FROM positions WHERE account_id = :acct AND quantity > 0",
-                {"acct": account_id},
-                fetch_results=True,
-            )
-            held = {str(r[0]).strip(): r[1] for r in (db_rows or [])}
-            missing = set(held) - fresh_symbols
+            fresh_symbols = set() if nothing_held else set(fresh_positions["symbol"].str.strip())
+            held = load_held(account_id)
+            missing = [p for p in held if p.symbol.strip() not in fresh_symbols]
+            if not nothing_held:
+                # Written by another sync since this answer was fetched (a buy-back): not missing.
+                fetched = fresh_positions["sync_timestamp"].min()
+                missing = [p for p in missing if p.last_seen < fetched]
             if not missing:
                 return
 
-            sold = [p for p in find_sold(account_id) if p.symbol.strip() in missing]
+            sold = find_sold(missing, account_id)
             zeroed = zero_positions(sold)
             logger.info(
                 "reconcile sold | account=%s zeroed=%d symbols=%s", acct_short, zeroed, [p.symbol for p in sold]
             )
 
-            unexplained = sorted(missing - {p.symbol.strip() for p in sold})
+            proven = {p.symbol for p in sold}
+            unexplained = [p for p in missing if p.symbol not in proven]
             if not unexplained:
                 return
-            ratio = len(unexplained) / len(held)
-            if not self._RECONCILE_ENABLED or ratio > self._RECONCILE_MAX_DROP_RATIO:
+            names = sorted(p.symbol for p in unexplained)
+            if (
+                nothing_held
+                or not self._RECONCILE_ENABLED
+                or len(unexplained) / len(held) > self._RECONCILE_MAX_DROP_RATIO
+            ):
                 logger.warning(
-                    "reconcile kept | account=%s missing_without_a_sell=%d of %d enabled=%s symbols=%s",
-                    acct_short, len(unexplained), len(held), self._RECONCILE_ENABLED, unexplained[:20],
+                    "reconcile kept | account=%s missing_without_a_full_sell=%d of %d enabled=%s symbols=%s",
+                    acct_short, len(names), len(held), self._RECONCILE_ENABLED, names[:20],
                 )
                 return
-            zero_positions([SoldPosition(account_id, sym, held[sym]) for sym in unexplained])
-            logger.info(
-                "reconcile unexplained | account=%s zeroed=%d symbols=%s", acct_short, len(unexplained), unexplained
-            )
+            zeroed = zero_positions(unexplained)
+            logger.info("reconcile unexplained | account=%s zeroed=%d symbols=%s", acct_short, zeroed, names)
         except Exception as e:
             logger.warning("reconcile ERROR | account=%s error=%s", acct_short, e)
 
