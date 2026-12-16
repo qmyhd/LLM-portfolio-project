@@ -4,7 +4,6 @@ from datetime import date, datetime
 from unittest.mock import patch
 
 import pandas as pd
-import pytest
 
 from src.position_analysis import analyze_position_history, generate_position_report
 from src.yahoo_history import Split
@@ -68,5 +67,6 @@ def test_average_price_is_per_share_and_win_rate_is_per_sale():
 def test_coin_is_not_priced_from_a_stock():
     from src.position_analysis import get_current_price
 
-    with patch("src.db.execute_sql", side_effect=AssertionError("no query")):
-        assert get_current_price("SOL") == pytest.approx(0.0)
+    with patch("src.db.execute_sql", return_value=[(22.5,)]) as sql:
+        assert get_current_price("SOL") == 0.0
+    sql.assert_not_called()
