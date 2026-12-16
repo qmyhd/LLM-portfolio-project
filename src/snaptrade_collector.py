@@ -1411,6 +1411,7 @@ class SnapTradeCollector:
             results["errors"].append(f"Balances[{acct_short}]: {e}")
 
         # Collect positions
+        synced_positions = None
         try:
             positions_df = self.get_positions(account_id)
             if not positions_df.empty:
@@ -1435,7 +1436,7 @@ class SnapTradeCollector:
                         conflict_columns=["symbol", "account_id"],
                     ):
                         results["positions"] += len(positions_df)
-                        self._reconcile_stale_positions(positions_df, account_id)
+                        synced_positions = positions_df
                     else:
                         results["errors"].append(f"Positions[{acct_short}]: not saved")
 
@@ -1494,170 +1495,90 @@ class SnapTradeCollector:
             logger.warning("Activities failed for %s (non-fatal): %s", acct_short, act_err)
             results["errors"].append(f"Activities[{acct_short}]: {act_err}")
 
-    # Maximum fraction of DB positions that can disappear before we abort
-    # reconciliation.  If more than 30% of DB positions are missing from the
-    # fresh API response, assume partial/failed fetch and skip.
+        # Last, because a sold stock is recognised by its sell order or activity
+        if synced_positions is not None:
+            self._reconcile_stale_positions(synced_positions, account_id)
+
+    # Applies only to positions that vanished WITHOUT a recorded sell: if more than 30% of the
+    # account did, assume a partial answer and leave them alone.
     _RECONCILE_MAX_DROP_RATIO = 0.30
 
-    # Env flag: set RECONCILE_POSITIONS=1 to enable actual writes.
-    # Default 0 → dry-run mode (logs what *would* be zeroed but doesn't write).
+    # Env flag for those same unexplained positions: RECONCILE_POSITIONS=1 zeroes them too.
+    # Default 0: they are only logged. Positions with a recorded sell are always zeroed.
     _RECONCILE_ENABLED = os.environ.get("RECONCILE_POSITIONS", "0") == "1"
 
     def _reconcile_stale_positions(
         self, fresh_positions: pd.DataFrame, account_id: str
     ) -> None:
-        """Zero out DB positions not present in the latest SnapTrade API response.
+        """Set DB positions that the latest SnapTrade answer no longer has to 0 shares.
 
-        Safety guards (ALL must pass before any rows are zeroed):
-          1. RECONCILE_POSITIONS=1 env flag is set (default: dry-run).
-          2. Account connection is healthy (status = 'connected').
-          3. Fresh position count is >= 70% of DB count (prevents partial-response damage).
-          4. Last successful sync is within 7 days.
-
-        Always logs a structured summary regardless of dry-run mode.
+        Call it after the orders and activities of the same sync are stored.
+        Nothing is touched unless every position in the answer was read, the account is
+        connected and its last successful sync is at most 7 days old. Then:
+          - a missing position with an executed sell since it was last seen is zeroed, however
+            many there are (src/sold_positions.py);
+          - one without a sell is zeroed only with RECONCILE_POSITIONS=1 and when those are at
+            most 30% of the account. Otherwise it is logged.
         """
         from src.db import execute_sql
+        from src.sold_positions import SoldPosition, find_sold, zero_positions
 
         acct_short = account_id[:8]
 
-        # --- Guard 0: every position in the response was read ---
-        if fresh_positions.attrs.get("incomplete"):
-            logger.warning(
-                "reconcile skip | account=%s reason=unreadable_position_in_response", acct_short
-            )
+        if fresh_positions.empty or fresh_positions.attrs.get("incomplete"):
+            logger.warning("reconcile skip | account=%s reason=unreadable_position_in_response", acct_short)
             return
 
         try:
-            # --- Guard 1: connection health ---
-            try:
-                conn_rows = execute_sql(
-                    "SELECT connection_status FROM accounts WHERE id = :acct",
-                    {"acct": account_id},
-                    fetch_results=True,
-                )
-                if conn_rows:
-                    status = str(conn_rows[0][0] or "connected")
-                    if status != "connected":
-                        logger.info(
-                            "reconcile skip | account=%s reason=connection_unhealthy "
-                            "status=%s",
-                            acct_short, status,
-                        )
-                        return
-            except Exception:
-                pass  # Column may not exist pre-migration-066; proceed
-
-            # --- Guard 2: position count sanity ---
-            fresh_symbols = set(fresh_positions["symbol"].str.strip())
-            db_rows = execute_sql(
-                "SELECT symbol FROM positions WHERE account_id = :acct AND quantity > 0",
+            rows = execute_sql(
+                "SELECT connection_status, last_successful_sync FROM accounts WHERE id = :acct",
                 {"acct": account_id},
                 fetch_results=True,
             )
-            db_symbols = {str(r[0]).strip() for r in (db_rows or [])}
-
-            stale = db_symbols - fresh_symbols
-            if not stale:
+            status, last_sync = (rows[0][0] or "connected", rows[0][1]) if rows else (None, None)
+            if status != "connected" or not last_sync:
+                logger.info("reconcile skip | account=%s status=%s last_sync=%s", acct_short, status, last_sync)
                 return
-
-            db_count = len(db_symbols)
-            api_count = len(fresh_symbols)
-            drop_ratio = len(stale) / db_count if db_count > 0 else 0
-
-            if drop_ratio > self._RECONCILE_MAX_DROP_RATIO:
-                logger.warning(
-                    "reconcile ABORT | account=%s api_symbols=%d db_symbols=%d "
-                    "would_zero=%d drop_ratio=%.0f%% threshold=%.0f%% "
-                    "reason=exceeds_threshold sample=%s",
-                    acct_short, api_count, db_count, len(stale),
-                    drop_ratio * 100, self._RECONCILE_MAX_DROP_RATIO * 100,
-                    sorted(stale)[:5],
-                )
-                return
-
-            # --- Guard 3: recent sync ---
-            # Refuse to reconcile if we can't confirm the sync is recent.
-            # Failing OPEN (proceeding when the check itself errors) would
-            # mean a column-missing scenario could let a stale-sync wipe
-            # legitimate positions. Fail SAFE (skip reconcile) instead.
-            try:
-                sync_rows = execute_sql(
-                    "SELECT last_successful_sync FROM accounts WHERE id = :acct",
-                    {"acct": account_id},
-                    fetch_results=True,
-                )
-            except Exception as e:
-                logger.warning(
-                    "reconcile skip | account=%s reason=guard3_check_failed err=%s",
-                    acct_short, e,
-                )
-                return
-
-            if not sync_rows or not sync_rows[0][0]:
-                # No last_successful_sync recorded yet — can't prove the sync
-                # is fresh, so don't risk zeroing positions.
-                logger.info(
-                    "reconcile skip | account=%s reason=no_sync_timestamp",
-                    acct_short,
-                )
-                return
-
-            last_sync = sync_rows[0][0]
-            try:
-                if hasattr(last_sync, "tzinfo") and last_sync.tzinfo is None:
-                    last_sync = last_sync.replace(tzinfo=timezone.utc)
-                age = datetime.now(timezone.utc) - last_sync
-            except Exception as e:
-                logger.warning(
-                    "reconcile skip | account=%s reason=guard3_parse_failed err=%s",
-                    acct_short, e,
-                )
-                return
-
+            if last_sync.tzinfo is None:
+                last_sync = last_sync.replace(tzinfo=timezone.utc)
+            age = datetime.now(timezone.utc) - last_sync
             if age > timedelta(days=7):
-                logger.info(
-                    "reconcile skip | account=%s reason=stale_sync age_days=%d",
-                    acct_short, age.days,
-                )
+                logger.info("reconcile skip | account=%s reason=stale_sync age_days=%d", acct_short, age.days)
                 return
 
-            # --- Structured summary (always logged) ---
+            fresh_symbols = set(fresh_positions["symbol"].str.strip())
+            db_rows = execute_sql(
+                "SELECT symbol, sync_timestamp FROM positions WHERE account_id = :acct AND quantity > 0",
+                {"acct": account_id},
+                fetch_results=True,
+            )
+            held = {str(r[0]).strip(): r[1] for r in (db_rows or [])}
+            missing = set(held) - fresh_symbols
+            if not missing:
+                return
+
+            sold = [p for p in find_sold(account_id) if p.symbol.strip() in missing]
+            zeroed = zero_positions(sold)
             logger.info(
-                "reconcile summary | account=%s api_symbols=%d db_symbols=%d "
-                "stale=%d drop_ratio=%.0f%% dry_run=%s sample=%s",
-                acct_short, api_count, db_count, len(stale),
-                drop_ratio * 100, not self._RECONCILE_ENABLED,
-                sorted(stale)[:5],
+                "reconcile sold | account=%s zeroed=%d symbols=%s", acct_short, zeroed, [p.symbol for p in sold]
             )
 
-            # --- Dry-run gate ---
-            if not self._RECONCILE_ENABLED:
-                logger.info(
-                    "reconcile DRY-RUN | Set RECONCILE_POSITIONS=1 to enable writes. "
-                    "Would zero: %s",
-                    sorted(stale),
+            unexplained = sorted(missing - {p.symbol.strip() for p in sold})
+            if not unexplained:
+                return
+            ratio = len(unexplained) / len(held)
+            if not self._RECONCILE_ENABLED or ratio > self._RECONCILE_MAX_DROP_RATIO:
+                logger.warning(
+                    "reconcile kept | account=%s missing_without_a_sell=%d of %d enabled=%s symbols=%s",
+                    acct_short, len(unexplained), len(held), self._RECONCILE_ENABLED, unexplained[:20],
                 )
                 return
-
-            # --- All guards passed + enabled: reconcile ---
-            for sym in stale:
-                execute_sql(
-                    """
-                    UPDATE positions
-                    SET quantity = 0, equity = 0, open_pnl = 0,
-                        sync_timestamp = NOW()
-                    WHERE symbol = :sym AND account_id = :acct
-                    """,
-                    {"sym": sym, "acct": account_id},
-                )
+            zero_positions([SoldPosition(account_id, sym, held[sym]) for sym in unexplained])
             logger.info(
-                "reconcile DONE | account=%s zeroed=%d symbols=%s",
-                acct_short, len(stale), sorted(stale),
+                "reconcile unexplained | account=%s zeroed=%d symbols=%s", acct_short, len(unexplained), unexplained
             )
         except Exception as e:
-            logger.warning(
-                "reconcile ERROR | account=%s error=%s", acct_short, e
-            )
+            logger.warning("reconcile ERROR | account=%s error=%s", acct_short, e)
 
     def _extract_symbols_from_positions(self, positions_df: pd.DataFrame) -> List[Dict]:
         """Extract symbol metadata from positions DataFrame with complete field mapping."""
