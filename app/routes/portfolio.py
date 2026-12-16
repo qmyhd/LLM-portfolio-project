@@ -1164,6 +1164,7 @@ class ReturnSeriesResponse(BaseModel):
     asOf: str
     periodReturnPct: float
     points: list[ReturnSeriesPoint]
+    missing: list[str] = []  # held symbols with no price in the window: the curve is without them
 
 
 @router.get("/return-series", response_model=ReturnSeriesResponse)
@@ -1233,11 +1234,16 @@ def get_return_series(
         }
 
     points, period_return = compute_return_series(quantities, price_series)
+    # compute_return_series skips a symbol without a single positive close.
+    missing = sorted(
+        s for s in quantities if not any(math.isfinite(c) and c > 0 for c in price_series.get(s, {}).values())
+    )
     return ReturnSeriesResponse(
         period=period.upper(),
         asOf=today.isoformat(),
         periodReturnPct=period_return,
         points=[ReturnSeriesPoint(date=p["date"], returnPct=p["returnPct"]) for p in points],
+        missing=missing,
     )
 
 

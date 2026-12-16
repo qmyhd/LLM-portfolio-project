@@ -111,3 +111,31 @@ def test_sparklines_adjust_raw_closes_for_a_split(mock_sql, mock_closes_sql, moc
     line = resp.json()["sparklines"][0]
     assert line["dates"] == ["2026-06-05", "2026-06-09"]
     assert line["closes"] == [100.0, 110.0]
+
+
+def _series(client, held, closes, crypto):
+    with (
+        patch("app.routes.portfolio.execute_sql", return_value=[_mock_row({"symbol": s, "quantity": 1}) for s in held]),
+        patch("app.routes.portfolio.load_splits_by_symbol", return_value={}),
+        patch("app.routes.portfolio.get_closes_batch", return_value=closes),
+        patch("app.routes.portfolio.get_crypto_price_series_batch", return_value=crypto),
+    ):
+        resp = client.get("/portfolio/return-series?period=1M")
+    assert resp.status_code == 200
+    return resp.json()
+
+
+def test_return_series_names_what_the_curve_leaves_out(client):
+    closes = {"AAPL": {"2026-05-01": 100.0, "2026-05-02": 110.0}, "ZERO": {"2026-05-01": 0.0}}
+    data = _series(client, ["SOL", "AAPL", "ZERO", "NEWCO", "BTC"], closes, {"SOL": {}})
+    assert data["missing"] == ["BTC", "NEWCO", "SOL", "ZERO"]  # no series, an empty one, or no usable close
+    assert data["periodReturnPct"] == 10.0
+
+
+def test_return_series_missing_is_empty_when_complete_and_everything_when_nothing_is_known(client):
+    closes = {"AAPL": {"2026-05-01": 100.0, "2026-05-02": 110.0}}
+    crypto = {"BTC": {"2026-05-01": 100.0, "2026-05-02": 110.0}}
+    assert _series(client, ["AAPL", "BTC"], closes, crypto)["missing"] == []
+    nothing = _series(client, ["AAPL", "BTC"], {}, {})
+    assert nothing["missing"] == ["AAPL", "BTC"] and nothing["points"] == []
+    assert _series(client, [], {}, {})["missing"] == []

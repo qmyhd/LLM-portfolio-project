@@ -111,13 +111,16 @@ def test_return_series_waits_for_unknown_crypto_history_once_at_most(world, clie
     without = get(client, "/portfolio/return-series?period=3M")()
     first = time.perf_counter() - started
     assert 0.9 < first < 2.0
+    assert without["missing"] == ["BTC", NO_BARS, "SOL"]
     started = time.perf_counter()
     get(client, "/portfolio/return-series?period=1M")()
     assert time.perf_counter() - started < 0.5  # the same hanging fetch is not waited for again
 
     world.gate.set()
     settle()
-    assert get(client, "/portfolio/return-series?period=3M")()["periodReturnPct"] != without["periodReturnPct"]
+    complete = get(client, "/portfolio/return-series?period=3M")()
+    assert complete["periodReturnPct"] != without["periodReturnPct"]
+    assert complete["missing"] == [NO_BARS]
 
 
 def test_the_owners_cached_numbers_never_reach_a_guest(world, client):
