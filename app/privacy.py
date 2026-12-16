@@ -138,6 +138,7 @@ PUBLIC: dict[str, frozenset[str]] = {
         "unrealizedPLPercent",
         "dayChangePercent",
         "positionsCount",
+        "unpricedCount",
         "assetBreakdownPct",
         "cryptoWeightPct",
         "cryptoPnlPct",

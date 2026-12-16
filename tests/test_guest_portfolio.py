@@ -268,7 +268,7 @@ def _without(d: dict, keys) -> dict:
     return {k: v for k, v in d.items() if k not in keys}
 
 
-NEW_SUMMARY = {"assetBreakdownPct", "cryptoWeightPct", "cryptoPnlPct", "cashWeightPct"}
+NEW_SUMMARY = {"unpricedCount", "assetBreakdownPct", "cryptoWeightPct", "cryptoPnlPct", "cashWeightPct"}
 SUMMARY_DOLLARS = (
     "totalValue", "totalEquity", "totalCost", "unrealizedPL", "dayChange",
     "cashBalance", "buyingPower", "assetBreakdown", "cryptoValue", "cryptoPnl",
@@ -286,6 +286,8 @@ POSITION_PUBLIC = (
 
 def test_owner_portfolio_unchanged_plus_new_fields(get_as):
     data = get_as("owner", "/portfolio?recon=1").json()
+    sources = [p.pop("priceSource") for p in data["positions"]]
+    assert sources == ["databento", "databento", "databento", "snaptrade"]
     assert data["positions"] == OWNER_PORTFOLIO_BEFORE["positions"]
     assert data["recon"] == OWNER_PORTFOLIO_BEFORE["recon"]
     assert _without(data["summary"], NEW_SUMMARY) == OWNER_PORTFOLIO_BEFORE["summary"]

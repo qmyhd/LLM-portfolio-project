@@ -24,6 +24,10 @@ from src.price_service import get_latest_closes_batch
 
 logger = logging.getLogger(__name__)
 
+# pick_price's source when nobody has a price: the value stands in at cost, and any P/L
+# against it would be a made-up 0.
+UNPRICED = "avgcost"
+
 
 def pick_price(
     symbol: str,
@@ -50,7 +54,7 @@ def pick_price(
         logger.warning(f"⚠️ {symbol}: No price sources, falling back to avg_cost=${price:.2f}")
     else:
         logger.warning(f"⚠️ {symbol}: No price sources and no avg_cost, using $0.00")
-    return price, "avgcost"
+    return price, UNPRICED
 
 
 def positions_where(bucket: str | None, account_id: str | None = None) -> tuple[str, dict[str, Any]]:

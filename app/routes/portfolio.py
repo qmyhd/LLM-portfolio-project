@@ -21,7 +21,13 @@ from fastapi.responses import JSONResponse
 from pydantic import BaseModel
 
 from app.price_round import round_price
-from app.portfolio_total import equity_by_symbol, fetch_price_inputs, pick_price, positions_where
+from app.portfolio_total import (
+    UNPRICED,
+    equity_by_symbol,
+    fetch_price_inputs,
+    pick_price,
+    positions_where,
+)
 from app.privacy import redact, viewer_of
 from src.bucket import BucketQuery, bucket_filter_sql, validate_bucket
 from src.db import execute_sql
@@ -126,16 +132,20 @@ def r4n(x: Any) -> float | None:
 
 # Response models (match frontend types/api.ts)
 class Position(BaseModel):
-    """Individual portfolio position (matches api.ts Position)."""
+    """Individual portfolio position (matches api.ts Position).
+
+    priceSource 'avgcost' means no source has a price: equity stands in at average cost, the
+    P/L and day change fields are null (unknown), and non-owners get no currentPrice.
+    """
 
     symbol: str
     accountId: str | None
     quantity: float | None
     averageBuyPrice: float
-    currentPrice: float
+    currentPrice: float | None
     equity: float | None
     openPnl: float | None
-    openPnlPercent: float
+    openPnlPercent: float | None
     dayChange: float | None
     dayChangePercent: float | None
     rawSymbol: str | None
@@ -145,20 +155,26 @@ class Position(BaseModel):
     assetType: str | None = None  # 'equity' | 'etf' | 'crypto' | 'option'
     tvSymbol: str | None = None  # TradingView widget symbol (e.g. "COINBASE:BTCUSD", "NASDAQ:AAPL")
     weekChangePct: float | None = None  # 5-session return % (src/return_metrics.py)
+    priceSource: str | None = None  # 'databento' | 'snaptrade' | 'yfinance' | 'avgcost'
 
 
 class PortfolioSummary(BaseModel):
-    """Portfolio summary metrics (matches api.ts PortfolioSummary)."""
+    """Portfolio summary metrics (matches api.ts PortfolioSummary).
+
+    Values and totalCost cover every holding. The unrealized and crypto P/L leave out what is
+    priced at cost, value and cost alike; P/L and day change are null when nothing is priced.
+    """
 
     totalValue: float | None
     totalEquity: float | None  # Equity-only (positions market value, no cash)
     totalCost: float | None
     unrealizedPL: float | None
-    unrealizedPLPercent: float
+    unrealizedPLPercent: float | None
     dayChange: float | None
-    dayChangePercent: float
+    dayChangePercent: float | None
     cashBalance: float | None
     positionsCount: int
+    unpricedCount: int = 0  # holdings with no price from any source, valued at cost
     lastSync: str  # ISO timestamp
     source: str  # Data source: 'snaptrade' | 'cache'
     buyingPower: float | None = None  # From account_balances.buying_power
@@ -354,6 +370,9 @@ def get_portfolio(
         # Unrounded cost basis per (symbol, assetType): averageBuyPrice is rounded to cents,
         # which zeroes a sub-cent cost (SHIB, PEPE) and drifts the totals.
         raw_cost: dict[tuple[str, str | None], float] = defaultdict(float)
+        # The part of each holding priced at cost: (value rounded as in equity, unrounded cost).
+        unpriced_value: dict[tuple[str, str | None], float] = defaultdict(float)
+        unpriced_cost: dict[tuple[str, str | None], float] = defaultdict(float)
 
         if not viewer.sees_money:
             position_rows = _canonical_row_order(position_rows)
@@ -422,6 +441,13 @@ def get_portfolio(
 
             week_change_pct = r2n(returns.get(symbol, {}).get("return1w"))
 
+            priced = price_source != UNPRICED
+            if not priced:
+                day_change = day_change_pct = None
+                key = (symbol, row_dict.get("asset_type", "equity"))
+                unpriced_value[key] += r2(market_value)
+                unpriced_cost[key] += cost_basis
+
             positions.append(
                 Position(
                     symbol=symbol,
@@ -430,8 +456,8 @@ def get_portfolio(
                     averageBuyPrice=rp(avg_cost),
                     currentPrice=rp(current_price),
                     equity=r2(market_value),
-                    openPnl=r2(total_gain_loss),
-                    openPnlPercent=r2(total_gain_loss_pct),
+                    openPnl=r2(total_gain_loss) if priced else None,
+                    openPnlPercent=r2(total_gain_loss_pct) if priced else None,
                     dayChange=r2n(day_change),
                     dayChangePercent=r2n(day_change_pct),
                     rawSymbol=row_dict.get("raw_symbol"),
@@ -439,6 +465,7 @@ def get_portfolio(
                     assetType=row_dict.get("asset_type", "equity"),
                     tvSymbol=_resolve_tv_symbol(symbol, row_dict.get("exchange_code")),
                     weekChangePct=week_change_pct,
+                    priceSource=price_source,
                 )
             )
 
@@ -475,12 +502,15 @@ def get_portfolio(
                 # Merge: sum quantities, equities, P/L; weighted avg cost
                 total_qty = sum(p.quantity for p in group)
                 total_eq = sum(p.equity for p in group)
-                total_pnl = sum(p.openPnl for p in group)
+                # P/L, price and day change come from the rows that have a price.
+                priced_rows = [p for p in group if p.priceSource != UNPRICED]
+                total_pnl = sum(p.openPnl for p in priced_rows)
                 total_dc = sum(p.dayChange or 0 for p in group)
                 total_cost_basis = raw_cost[(_sym, _at)]
                 w_avg_cost = (total_cost_basis / total_qty) if total_qty > 0 else 0
-                pnl_pct = (total_pnl / total_cost_basis * 100) if total_cost_basis > 0 else 0
-                first = group[0]
+                priced_cost = total_cost_basis - unpriced_cost[(_sym, _at)]
+                pnl_pct = (total_pnl / priced_cost * 100) if priced_cost > 0 else 0
+                first = (priced_rows or group)[0]
                 dc_pct = first.dayChangePercent  # same % for same ticker
                 merged_positions.append(
                     Position(
@@ -490,8 +520,8 @@ def get_portfolio(
                         averageBuyPrice=rp(w_avg_cost),
                         currentPrice=first.currentPrice,
                         equity=r2(total_eq),
-                        openPnl=r2(total_pnl),
-                        openPnlPercent=r2(pnl_pct),
+                        openPnl=r2(total_pnl) if priced_rows else None,
+                        openPnlPercent=r2(pnl_pct) if priced_rows else None,
                         dayChange=r2n(total_dc) if any(p.dayChange is not None for p in group) else None,
                         dayChangePercent=dc_pct,
                         rawSymbol=first.rawSymbol,
@@ -499,6 +529,7 @@ def get_portfolio(
                         assetType=first.assetType,
                         tvSymbol=first.tvSymbol,
                         weekChangePct=first.weekChangePct,
+                        priceSource=first.priceSource,
                     )
                 )
         positions = merged_positions
@@ -517,6 +548,8 @@ def get_portfolio(
         total_value = sum(p.equity for p in positions)
         total_cost = sum(raw_cost[(p.symbol, p.assetType)] for p in positions)
         total_day_change = sum(p.dayChange or 0 for p in positions)
+        unpriced_count = sum(p.priceSource == UNPRICED for p in positions)
+        pnl_known = unpriced_count < len(positions) or not positions
 
         # total_value here is equity-only (sum of positions market values)
         total_equity = total_value
@@ -526,13 +559,17 @@ def get_portfolio(
         crypto_value = 0.0
         crypto_pnl = 0.0
         crypto_cost = 0.0
+        crypto_priced = False
         for pos in positions:
             at = pos.assetType or "equity"
             asset_breakdown[at] += pos.equity
             if at.lower() in ("crypto", "cryptocurrency"):
                 crypto_value += pos.equity
-                crypto_pnl += pos.openPnl
-                crypto_cost += raw_cost[(pos.symbol, pos.assetType)]
+                if pos.openPnl is not None:
+                    key = (pos.symbol, pos.assetType)
+                    crypto_priced = True
+                    crypto_pnl += pos.openPnl
+                    crypto_cost += raw_cost[key] - unpriced_cost[key]
 
         # Compute portfolio diversity for each position
         if total_equity > 0:
@@ -569,9 +606,11 @@ def get_portfolio(
             )
 
         # Calculate summary metrics
-        total_gain_loss = total_value - total_cost
+        keys = [(p.symbol, p.assetType) for p in positions]
+        priced_cost = total_cost - sum(unpriced_cost[k] for k in keys)
+        total_gain_loss = total_value - sum(unpriced_value[k] for k in keys) - priced_cost
         total_gain_loss_pct = (
-            (total_gain_loss / total_cost * 100) if total_cost > 0 else 0
+            (total_gain_loss / priced_cost * 100) if priced_cost > 0 else 0
         )
         day_change_pct = (
             (total_day_change / (total_portfolio_value - total_day_change) * 100)
@@ -626,18 +665,19 @@ def get_portfolio(
             totalValue=r2(total_portfolio_value),
             totalEquity=r2(total_equity),
             totalCost=r2(total_cost),
-            unrealizedPL=r2(total_gain_loss),
-            unrealizedPLPercent=r2(total_gain_loss_pct),
-            dayChange=r2(total_day_change),
-            dayChangePercent=r2(day_change_pct),
+            unrealizedPL=r2(total_gain_loss) if pnl_known else None,
+            unrealizedPLPercent=r2(total_gain_loss_pct) if pnl_known else None,
+            dayChange=r2(total_day_change) if pnl_known else None,
+            dayChangePercent=r2(day_change_pct) if pnl_known else None,
             cashBalance=r2(cash_for_display),
             positionsCount=len(positions),
+            unpricedCount=unpriced_count,
             lastSync=last_update_str,
             source="snaptrade",
             buyingPower=raw_buying_power,
             assetBreakdown={k: r2(v) for k, v in asset_breakdown.items()} if asset_breakdown else None,
             cryptoValue=r2(crypto_value) if crypto_value > 0 else None,
-            cryptoPnl=r2(crypto_pnl) if crypto_value > 0 else None,
+            cryptoPnl=r2(crypto_pnl) if crypto_value > 0 and crypto_priced else None,
             connectionStatus=connection_status,
             assetBreakdownPct=(
                 {k: r2(v / total_equity * 100) for k, v in asset_breakdown.items()}
@@ -671,6 +711,9 @@ def get_portfolio(
         )
         if viewer.sees_money:
             return response
+        for pos in positions:
+            if pos.priceSource == UNPRICED:
+                pos.currentPrice = None  # it is the cost basis
         # `recon` is absent (not null) for non-owners.
         return JSONResponse(redact(response, viewer).model_dump(mode="json", exclude={"recon"}))
 
@@ -797,7 +840,8 @@ def get_movers(
     Get top gainers and losers from current positions.
 
     Uses intraday day-change when available, falls back to unrealized P/L %.
-    Only includes positions with valid price data.
+    Holdings with no price from any source are left out (their P/L is unknown), but still
+    count in the total the weights are taken against.
     """
     viewer = viewer_of(request)
     try:
@@ -853,13 +897,16 @@ def get_movers(
             yf_quote = yf_quotes.get(symbol)
 
             # Same cascade as GET /portfolio, so the first row of a ticker agrees with it.
-            current_price, _ = pick_price(
+            current_price, price_source = pick_price(
                 symbol,
                 avg_cost,
                 snaptrade_price,
                 databento_price,
                 yf_quote["price"] if yf_quote else None,
             )
+
+            if price_source == UNPRICED:
+                continue
 
             equity = qty * current_price
 
