@@ -443,38 +443,38 @@ class TestHelperFunctions:
     """Tests for the internal helper functions."""
 
     def test_round_minute(self):
-        """_round_minute truncates to minute precision."""
-        from app.routes.trades import _round_minute
+        """round_minute truncates to minute precision."""
+        from src.cost_basis import round_minute
 
-        assert _round_minute("2026-02-28 10:30:45") == "2026-02-28 10:30"
-        assert _round_minute("2026-02-28T10:30:45.123456") == "2026-02-28 10:30"
-        assert _round_minute("2026-02-28T10:30:45+00:00") == "2026-02-28 10:30"
-        assert _round_minute(None) is None
-        assert _round_minute("") is None
+        assert round_minute("2026-02-28 10:30:45") == "2026-02-28 10:30"
+        assert round_minute("2026-02-28T10:30:45.123456") == "2026-02-28 10:30"
+        assert round_minute("2026-02-28T10:30:45+00:00") == "2026-02-28 10:30"
+        assert round_minute(None) is None
+        assert round_minute("") is None
 
     def test_dedup_key(self):
-        """_dedup_key generates consistent keys."""
-        from app.routes.trades import _dedup_key
+        """dedup_key generates consistent keys."""
+        from src.cost_basis import dedup_key
 
         # Signature is now (symbol, executed_at, side, units, amount). The key
         # uses units when available (matches across activity/order sources),
         # so same-symbol/same-minute/same-side/same-units trades dedup.
-        key1 = _dedup_key("AAPL", "2026-02-28 10:30:45", "BUY", 10.0, 1500.0)
-        key2 = _dedup_key("aapl", "2026-02-28 10:30:59", "BUY", 10.0, 1500.0)
+        key1 = dedup_key("AAPL", "2026-02-28 10:30:45", "BUY", 10.0, 1500.0)
+        key2 = dedup_key("aapl", "2026-02-28 10:30:59", "BUY", 10.0, 1500.0)
         # Same symbol (case-insensitive), same minute, same side, same units => same key
         assert key1 == key2
 
-        key3 = _dedup_key("AAPL", "2026-02-28 10:31:00", "BUY", 10.0, 1500.0)
+        key3 = dedup_key("AAPL", "2026-02-28 10:31:00", "BUY", 10.0, 1500.0)
         # Different minute => different key
         assert key1 != key3
 
-        key4 = _dedup_key("AAPL", "2026-02-28 10:30:45", "SELL", 10.0, 1500.0)
+        key4 = dedup_key("AAPL", "2026-02-28 10:30:45", "SELL", 10.0, 1500.0)
         # Different side => different key (prevents DIVIDEND/BUY collisions etc.)
         assert key1 != key4
 
     def test_merge_and_dedup_prefers_activities(self):
-        """_merge_and_dedup keeps activity when both match."""
-        from app.routes.trades import _merge_and_dedup
+        """merge_and_dedup keeps activity when both match."""
+        from src.cost_basis import merge_and_dedup
 
         activity = {
             "id": "act-001",
@@ -499,14 +499,14 @@ class TestHelperFunctions:
             "source": "order",
         }
 
-        result = _merge_and_dedup([activity], [order])
+        result = merge_and_dedup([activity], [order])
         assert len(result) == 1
         assert result[0]["source"] == "activity"
         assert result[0]["fee"] == 1.5
 
     def test_merge_and_dedup_keeps_unique_orders(self):
-        """_merge_and_dedup keeps orders that have no matching activity."""
-        from app.routes.trades import _merge_and_dedup
+        """merge_and_dedup keeps orders that have no matching activity."""
+        from src.cost_basis import merge_and_dedup
 
         activity = {
             "id": "act-001",
@@ -523,34 +523,34 @@ class TestHelperFunctions:
             "source": "order",
         }
 
-        result = _merge_and_dedup([activity], [order])
+        result = merge_and_dedup([activity], [order])
         assert len(result) == 2
         sources = {r["source"] for r in result}
         assert sources == {"activity", "order"}
 
     def test_is_option_row(self):
         """Option contracts are detected from their description text."""
-        from app.routes.trades import _is_option_row
+        from src.cost_basis import is_option_row
 
         # Real shapes from the NVDA activities table
-        assert _is_option_row({
+        assert is_option_row({
             "description": "2024-05-17 00:00:00 LONG CALL 1.000 units of NVDA @ $123.00 (OPEN)"
         })
-        assert _is_option_row({
+        assert is_option_row({
             "description": "2024-04-26 00:00:00 LONG CALL 1.000 units of NVDA @ $83.00 (CLOSE)"
         })
         # Other option variants
-        assert _is_option_row({"description": "SHORT PUT 2.000 units of TSLA @ $200.00"})
-        assert _is_option_row({"description": "long call open"})  # case-insensitive
+        assert is_option_row({"description": "SHORT PUT 2.000 units of TSLA @ $200.00"})
+        assert is_option_row({"description": "long call open"})  # case-insensitive
 
         # Stock trades — NOT options
-        assert not _is_option_row({
+        assert not is_option_row({
             "description": "BUY 0.009556 units of NVDA @ $523.64000000"
         })
-        assert not _is_option_row({"description": "SELL 10 units of AAPL @ $150"})
-        assert not _is_option_row({"description": None})
-        assert not _is_option_row({"description": ""})
-        assert not _is_option_row({})
+        assert not is_option_row({"description": "SELL 10 units of AAPL @ $150"})
+        assert not is_option_row({"description": None})
+        assert not is_option_row({"description": ""})
+        assert not is_option_row({})
 
     def test_compute_historical_basis_skips_options(self):
         """Options under the same symbol don't pollute the stock basis walk.
@@ -560,7 +560,7 @@ class TestHelperFunctions:
         running qty_held got 14 phantom shares added at near-zero cost,
         producing realized P/L numbers in the +900% range.
         """
-        from app.routes.trades import _compute_historical_basis
+        from src.cost_basis import walk_cost_basis
 
         trades = [
             {"symbol": "NVDA", "side": "BUY", "units": 1.0, "price": 500.0,
@@ -572,7 +572,7 @@ class TestHelperFunctions:
             {"symbol": "NVDA", "side": "SELL", "units": -1.0, "price": 600.0,
              "executed_at": "2024-03-01", "description": "SELL 1 units of NVDA @ $600"},
         ]
-        _compute_historical_basis(trades)
+        walk_cost_basis(trades)
 
         # The BUY's basis_at_trade should be 500 (just that BUY, not polluted
         # by the option's $1.23 average).

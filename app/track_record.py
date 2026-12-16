@@ -11,14 +11,8 @@ from __future__ import annotations
 from datetime import datetime
 from typing import Any
 
-from app.routes.trades import (
-    _compute_historical_basis,
-    _is_option_row,
-    _load_splits,
-    _merge_and_dedup,
-    _row_to_dict,
-    _safe_float_optional,
-)
+from app.routes.trades import _load_splits, _row_to_dict
+from src.cost_basis import TRADE_SIDES, merge_and_dedup, realized_sales, side_of, walk_cost_basis
 from src.db import execute_sql
 
 _HIST_LIMIT = 5000
@@ -105,35 +99,26 @@ def compute_stock_track_record(symbol: str, bucket: str | None) -> dict[str, Any
 
     acts = [{**_row_to_dict(r), "source": "activity"} for r in activities]
     ords = [{**_row_to_dict(r), "source": "order"} for r in orders]
-    merged = _merge_and_dedup(acts, ords)
-    # Dividends, fees and transfers are not trades.
-    merged = [t for t in merged if "BUY" in (t.get("side") or "").upper() or "SELL" in (t.get("side") or "").upper()]
-    _compute_historical_basis(merged, _load_splits({sym}))
+    merged = merge_and_dedup(acts, ords)
+    walk_cost_basis(merged, _load_splits({sym}))
+    sales = realized_sales(merged)
+    # Dividends, reinvestments, fees and transfers are not trades (option trades are).
+    trades = [t for t in merged if any(side in side_of(t) for side in TRADE_SIDES)]
 
-    # Aggregate realized P/L over SELLs that have a basis.
-    realized_pcts: list[float] = []
-    wins = 0
-    holds: list[int] = []
+    cost_sold = sum(s.cost for s in sales)
+    realized_pnl_pct = round(sum(s.pnl for s in sales) / cost_sold * 100, 2) if sales else 0.0
+    pcts = [s.pct for s in sales]
+    # Within half a cent of break-even is neither a win nor a loss.
+    wins = sum(s.pnl >= 0.005 for s in sales)
+    losses = sum(s.pnl <= -0.005 for s in sales)
+    win_rate = round(wins / (wins + losses) * 100, 1) if wins + losses else None
 
-    for t in merged:
-        side = (t.get("side") or "").upper()
-        basis = t.get("basis_at_trade")
-        price = _safe_float_optional(t.get("price"))  # numeric columns arrive as Decimal
-        if side == "SELL" and basis and price and basis > 0 and not t.get("basis_unknown") and not _is_option_row(t):
-            ratio = price / basis
-            if 0.1 <= ratio <= 10:  # same split guardrail as _enrich_trade
-                pct = (price - basis) / basis * 100
-                realized_pcts.append(pct)
-                if pct >= 0:
-                    wins += 1
-                sell_dt = _parse_dt(t.get("executed_at"))
-                opened = _parse_dt(t.get("opened_at"))  # when this holding was opened from zero
-                if sell_dt and opened:
-                    holds.append((sell_dt - opened).days)
-
-    dates = [d for d in (_parse_dt(t.get("executed_at")) for t in merged) if d]
-    realized_pnl_pct = round(sum(realized_pcts) / len(realized_pcts), 2) if realized_pcts else 0.0
-    win_rate = round(wins / len(realized_pcts) * 100, 1) if realized_pcts else 0.0
+    holds = []  # days from the first purchase of the holding to the sale
+    for s in sales:
+        sold, opened = _parse_dt(s.trade.get("executed_at")), _parse_dt(s.trade.get("opened_at"))
+        if sold and opened:
+            holds.append((sold - opened).days)
+    dates = [d for d in (_parse_dt(t.get("executed_at")) for t in trades) if d]
 
     # Current position (bucket-scoped), for currentQty + weight.
     pos = execute_sql(
@@ -171,12 +156,12 @@ def compute_stock_track_record(symbol: str, bucket: str | None) -> dict[str, Any
     return {
         "symbol": sym,
         "bucket": bucket or "all",
-        "tradeCount": len(merged),
+        "tradeCount": len(trades),
         "realizedPnlPct": realized_pnl_pct,
         "winRate": win_rate,
         "avgHoldDays": round(sum(holds) / len(holds)) if holds else 0,
-        "best": round(max(realized_pcts), 2) if realized_pcts else 0.0,
-        "worst": round(min(realized_pcts), 2) if realized_pcts else 0.0,
+        "best": round(max(pcts), 2) if pcts else 0.0,
+        "worst": round(min(pcts), 2) if pcts else 0.0,
         "currentQty": cur_qty,
         "currentWeightPct": weight,
         "firstTradeDate": min(dates).isoformat() if dates else None,

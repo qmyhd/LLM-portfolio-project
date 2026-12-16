@@ -1,6 +1,6 @@
 from datetime import date, datetime
 from decimal import Decimal
-from unittest.mock import MagicMock, patch
+from unittest.mock import patch
 
 import pytest
 
@@ -13,10 +13,19 @@ def splits():
         yield m
 
 
+class _Row(dict):
+    """A SQLAlchemy-like row that tests can amend with |."""
+
+    @property
+    def _mapping(self):
+        return dict(self)
+
+    def __or__(self, other):
+        return _Row({**self, **other})
+
+
 def _row(d):
-    r = MagicMock()
-    r._mapping = d
-    return r
+    return _Row(d)
 
 
 @patch("app.track_record.execute_sql")
@@ -50,7 +59,7 @@ def test_track_record_empty(mock_sql):
     tr = compute_stock_track_record("ZZZZ", None)
     assert tr["tradeCount"] == 0
     assert tr["realizedPnlPct"] == 0.0
-    assert tr["winRate"] == 0.0
+    assert tr["winRate"] is None  # no closed sale, so no rate
 
 
 def _t(side, units, price, when, **kw):
@@ -94,6 +103,39 @@ def test_split_between_purchase_and_sale(splits):
 def test_a_sale_with_unknown_cost_is_left_out():
     tr = _record([_t("BUY", 1, 100.0, datetime(2026, 1, 1)), _t("SELL", 10, 200.0, datetime(2026, 1, 5))])
     assert tr["tradeCount"] == 2 and tr["realizedPnlPct"] == 0.0 and tr["best"] == 0.0
+    assert tr["winRate"] is None
+
+
+def test_return_is_total_profit_over_total_cost():
+    # 1 @ $100 sold @ $50 (-$50), 9 @ $100 sold @ $110 (+$90): +$40 on $1,000 = +4% (the plain
+    # average of -50% and +10% was -20%).
+    tr = _record([_t("BUY", 10, 100.0, datetime(2026, 1, 1)), _t("SELL", -1, 50.0, datetime(2026, 1, 2)),
+                  _t("SELL", -9, 110.0, datetime(2026, 1, 3))])
+    assert (tr["realizedPnlPct"], tr["winRate"], tr["best"], tr["worst"]) == (4.0, 50.0, 10.0, -50.0)
+
+
+def test_break_even_is_neither_a_win_nor_a_loss():
+    buys = [_t("BUY", 3, 100.0, datetime(2026, 1, 1))]
+    even, up = _t("SELL", -1, 100.004, datetime(2026, 1, 2)), _t("SELL", -1, 110.0, datetime(2026, 1, 3))
+    assert _record([*buys, even, up])["winRate"] == 100.0
+    assert _record([*buys, even])["winRate"] is None
+
+
+def test_reinvested_dividends_count_in_cost_but_are_not_trades():
+    # 10 @ $100, then a $22 dividend buys 0.2 more: $1,022 for 10.2 shares. All sold @ $110 = $1,122:
+    # +9.78% (blank without the 0.2). One purchase, one sale, held 30 days.
+    tr = _record([_t("BUY", 10, 100.0, datetime(2026, 1, 1)),
+                  _t("REI", 0.2, 110.0, datetime(2026, 1, 15)) | {"amount": -22.0},
+                  _t("SELL", -10.2, 110.0, datetime(2026, 1, 31))])
+    assert (tr["tradeCount"], tr["realizedPnlPct"], tr["winRate"], tr["avgHoldDays"]) == (2, 9.78, 100.0, 30)
+
+
+def test_a_leftover_reinvestment_is_not_an_entry():
+    # A dividend paid after the 2021 sale buys 0.01 share. The holding starts with the 2026 purchase.
+    tr = _record([_t("BUY", 10, 100.0, datetime(2021, 1, 1)), _t("SELL", -10, 100.0, datetime(2021, 1, 11)),
+                  _t("REI", 0.01, 100.0, datetime(2021, 2, 1)) | {"amount": 1.0},
+                  _t("BUY", 10, 100.0, datetime(2026, 1, 1)), _t("SELL", -10, 120.0, datetime(2026, 1, 11))])
+    assert tr["avgHoldDays"] == 10
 
 
 def test_prices_as_the_database_returns_them():

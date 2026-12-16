@@ -21,24 +21,13 @@ from fastapi import Request
 from pydantic import BaseModel
 
 from app.identity import PENDING_VIEWER, Viewer
+from src.cost_basis import OPTION_DESC_MARKERS
 from src.sql_clauses import guest_human_message_clause  # noqa: F401  (re-export)
 
 # Non-owners only ever see these activity types (everything else is owner-only).
 GUEST_ACTIVITY_TYPES = frozenset({"BUY", "SELL", "DIVIDEND", "REI"})
 # Non-owners only ever see these order actions (BUY_OPEN, SELL_CLOSE, DRIP, ... are option or reinvestment orders).
 GUEST_ORDER_ACTIONS = frozenset({"BUY", "SELL"})
-
-# Option-contract description markers. SnapTrade rolls option trades into `activities` with
-# the underlying as `symbol`; the description text ("LONG CALL 1.000 units of NVDA @ $123.00
-# (OPEN)") is the reliable signal when `option_type` is empty.
-OPTION_DESC_MARKERS = (
-    "LONG CALL",
-    "SHORT CALL",
-    "LONG PUT",
-    "SHORT PUT",
-    "(OPEN)",
-    "(CLOSE)",
-)
 
 
 def _fs(*names: str) -> frozenset[str]:

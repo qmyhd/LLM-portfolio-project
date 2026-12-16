@@ -7,20 +7,7 @@ windows that open with a SELL (a position bought before the window).
 from datetime import datetime
 from unittest.mock import patch
 
-from sqlalchemy.engine.result import IteratorResult, SimpleResultMetaData
-
 from src.trade_queries import query_trade_data
-
-COLS = ["symbol", "action", "execution_date", "execution_price", "total_quantity", "trade_value"]
-
-
-def _rows(*values):
-    return IteratorResult(SimpleResultMetaData(COLS), iter(values)).all()
-
-
-def _row(action, day, price, qty):
-    return ("AAPL", action, datetime(2026, 12, day), price, qty, price * qty)
-
 
 WINDOW = (datetime(2026, 12, 1), datetime(2026, 12, 31))
 
@@ -42,25 +29,6 @@ def test_query_includes_the_last_day_and_no_options():
     q = " ".join(sql.call_args.args[0].split())
     assert "time_executed < CAST(:end_date AS date) + 1" in q  # BETWEEN stopped at midnight of that day
     assert "option_ticker IS NULL" in q
-
-
-def test_first_trade_a_sell_does_not_crash_position_analysis():
-    from src.position_analysis import analyze_position_history
-
-    df = query_trade_data.__globals__["pd"].DataFrame(
-        _rows(_row("SELL", 2, 110.0, 5.0), _row("BUY", 3, 100.0, 10.0), _row("SELL", 4, 120.0, 4.0)),
-        columns=COLS,
-    )
-    df["execution_date"] = df["execution_date"].astype("datetime64[ns]")
-    with (
-        patch("src.trade_queries.query_trade_data", return_value=df),
-        patch("src.trade_story.prices.load_splits_by_symbol", return_value={}),
-        patch("src.position_analysis.get_current_price", return_value=125.0),
-    ):
-        out = analyze_position_history("AAPL", *WINDOW)
-    # the opening sell has no cost basis in the window: no P/L is booked for it
-    assert out["timeline_data"]["pnl_evolution"][0]["trade_pnl"] == 0
-    assert out["position_summary"]["realized_pnl"] == (120.0 - 100.0) * 4.0
 
 
 def test_backfill_order_size_uses_filled_quantity():
