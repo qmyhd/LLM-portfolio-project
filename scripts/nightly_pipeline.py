@@ -181,7 +181,8 @@ def snapshot_positions(now: datetime | None = None) -> bool:
                 average_buy_price = EXCLUDED.average_buy_price,
                 current_price = EXCLUDED.current_price,
                 equity = EXCLUDED.equity,
-                total_portfolio_value = EXCLUDED.total_portfolio_value
+                total_portfolio_value = EXCLUDED.total_portfolio_value,
+                created_at = NOW()
             """,
             {"session": session},
             fetch_results=False,

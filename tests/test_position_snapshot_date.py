@@ -56,6 +56,8 @@ def test_the_1am_run_is_filed_under_the_session_that_closed():
     ok, writes = _run(NIGHT, NIGHT - timedelta(minutes=1))
     assert ok and len(writes) == 1
     assert "CURRENT_DATE" not in writes[0][0]
+    # repair_snapshot_dates.py tells new rows from old ones by it
+    assert "created_at = NOW()" in writes[0][0].split("DO UPDATE SET")[1]
     assert writes[0][1] == {"session": date(2026, 12, 14)}
 
 
