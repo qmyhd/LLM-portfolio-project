@@ -213,7 +213,9 @@ Open points for the design:
 
 ## Inbox (new requests land here first)
 
--
+- **Parked 12/16: AI model findings.** AI stock summaries always use the backup text, and OpenAI calls crash in the
+  local `.venv`. Also worth trying: GPT-6 Luna directly through OpenAI. The Experiential Labs gateway was tested and
+  skipped. Details and next steps: `docs/plans/2026-12-16-model-gateway-evaluation.md`.
 
 ## Checked 11/13 (after the first nightly run since the restart)
 
