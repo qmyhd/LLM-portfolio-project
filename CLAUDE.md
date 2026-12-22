@@ -180,3 +180,4 @@ The `LEFT JOIN` + `COALESCE` pattern keeps legacy rows with orphan `account_id` 
 - **docs/ARCHITECTURE.md** — System architecture deep-dive
 - **.github/copilot-instructions.md** — Code patterns and integration examples
 - **docs/integrations/robinhood-mcp.md** — Robinhood Trading MCP (`.mcp.json` → `robinhood-trading`): **read-only**. Live tool list pinned in `docs/integrations/robinhood-mcp-tools.json`; guard = `.claude/settings.json` deny rules + `.claude/hooks/robinhood_readonly_guard.py`, checked by `tests/test_robinhood_guard.py`. Never place, cancel or exercise orders through it.
+- **.claude/skills/discord-posts/SKILL.md** — Turns pasted links, charts and notes into checked Discord messages for the owner to paste, and learns from how past drafts were edited. This repo is public: posts, drafts and real examples stay in the private desk folder, never here.
