@@ -35,7 +35,7 @@ class SearchResponse(BaseModel):
 
 
 @router.get("", response_model=SearchResponse)
-async def search_symbols(
+def search_symbols(
     q: str = Query(..., min_length=1, description="Search query"),
     limit: int = Query(10, ge=1, le=50, description="Maximum results"),
 ):

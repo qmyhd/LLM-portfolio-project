@@ -349,3 +349,52 @@ class TestTvSymbol:
         data = response.json()
         rare = next(p for p in data["positions"] if p["symbol"] == "RARE")
         assert rare["tvSymbol"] == "RARE"  # bare symbol when no exchange
+
+
+class TestTotalsUseUnroundedCost:
+    """Summary totals come from the unrounded cost basis, not from the 2-place averageBuyPrice."""
+
+    @patch("app.routes.portfolio.get_return_metrics", return_value=None)
+    @patch("app.routes.portfolio.get_realtime_quotes_batch")
+    @patch("app.routes.portfolio.get_previous_closes_batch")
+    @patch("app.routes.portfolio.get_latest_closes_batch")
+    @patch("app.routes.portfolio.execute_sql")
+    def test_sub_cent_cost_basis_counts_in_totals(
+        self, mock_sql, mock_latest, mock_prev, mock_yf, _rm, client
+    ):
+        def pos(symbol, qty, avg, account):
+            return _mock_row({
+                "symbol": symbol, "quantity": qty, "average_cost": avg,
+                "snaptrade_price": 0, "raw_symbol": symbol,
+                "account_id": account, "asset_type": "Cryptocurrency",
+                "company_name": symbol,
+            })
+
+        mock_sql.side_effect = [
+            [
+                # 10M SHIB at $0.0000123 cost $123, held in two accounts (the merge path)
+                pos("SHIB", 6_000_000, 0.0000123, "acc1"),
+                pos("SHIB", 4_000_000, 0.0000123, "acc2"),
+                # 1,000 PEPE at $0.004 cost $4
+                pos("PEPE", 1_000, 0.004, "acc1"),
+            ],
+            [_mock_row({"total_cash": 0, "total_buying_power": 0})],
+            [_mock_row({"last_update": "2026-03-01T18:00:00+00:00"})],
+            [_mock_row({"status": "connected"})],
+        ]
+        mock_latest.return_value = {}
+        mock_prev.return_value = {}
+        mock_yf.return_value = {
+            "SHIB": {"price": 0.0000246, "previousClose": 0.0000246, "dayChangePct": 0.0},
+            "PEPE": {"price": 0.008, "previousClose": 0.008, "dayChangePct": 0.0},
+        }
+
+        data = client.get("/portfolio").json()
+        s = data["summary"]
+        assert s["totalEquity"] == 254.0  # 246 + 8
+        assert s["totalCost"] == 127.0  # 123 + 4, not 0
+        assert s["unrealizedPL"] == 127.0
+        assert s["unrealizedPLPercent"] == 100.0
+        assert s["cryptoPnlPct"] == 100.0
+        shib = next(p for p in data["positions"] if p["symbol"] == "SHIB")
+        assert shib["openPnlPercent"] == 100.0

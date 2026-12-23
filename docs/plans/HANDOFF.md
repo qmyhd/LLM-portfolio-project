@@ -1,93 +1,45 @@
-# Handoff: where the LLM-portfolio work stands (written 11/16/2026)
+# Handoff: where the LLM-portfolio work stands (updated 12/21/2026)
 
-Read this first when picking the work up on another machine or in a new Claude chat. It replaces the chat
-history: everything a new session needs is in this file or in the files it points to.
+Read this first when picking the work up on another machine or in a new Claude chat.
 
-**To start a new chat, say:** "Read `docs/plans/HANDOFF.md` in the LLM-portfolio-project repo and continue from it."
+**This repo is public.** The detailed state (rollout steps, build ledgers, agent reports, screenshots, decisions)
+is in Qais's private TFA Hub repo, folder `10-builds/llm-portfolio/`. **Read its `README.md` next**; it says exactly
+where things stand and what to do. If you can't find that folder on this machine, ask Qais for the Hub's location
+or to clone it. Never copy anything from it into this repo.
 
-## The four files that hold the state
+## The short version
 
-| File | What it is |
-|---|---|
-| `docs/plans/2026-11-12-next-round-backlog.md` | The master list: every request Qais made, sections A to G, progress board, items carried forward |
-| `docs/superpowers/specs/2026-11-12-roles-privacy-options-cost-design.md` | The approved design for section A (roles, %-only view, options, AI cap) |
-| `docs/superpowers/plans/2026-11-12-roles-approval-plan.md` | Plan 1 of 4: the build plan and the rollout steps (Task 12) |
-| `docs/plans/2026-11-13-roles-build-ledger.md` | The build ledger: every ruling made during the build and every finding deferred as minor |
-
-## Where things are
-
-- **Live now (since 11/12):** the security hardening. Backend `459417f`, frontend `0f86fbe`. The server runs with
-  `ENVIRONMENT=production`; nginx allows PATCH; the nightly pipeline is on.
-- **Built, reviewed, not live:** Plan 1 (four roles, sign-in approval, password accounts, Users page, Discord
-  alerts), on branch `feat/roles-approval` in both repos.
-  - Backend head `8bf2ce9` plus docs commits; 976 tests pass.
-  - Frontend head `e958701`; 152 tests pass; lint, type check, route-guard check and build pass.
-  - Nobody has opened the two new pages (`/pending`, `/settings/users`) in a browser yet.
-- **Next step:** the rollout, plan Task 12. It was at "stage 1" on 11/16: push both branches, pick a Discord
-  channel and copy its id, add `APPROVAL_ALERT_CHANNEL_ID` to the AWS secret `qqqAppsecrets`. Check which of
-  those are done before continuing (see "How to check" below).
-- **Not started:** Plan 2 (%-only view), Plan 3 (AI cap), Plan 4 (options), then sections B, C, D, G, with E and F
-  in between. Each plan is written when the one before it is live.
-
-## Rollout order and the cautions that go with it
-
-The steps are in the plan's Task 12. Reviewers added these, and they matter:
-
-1. Before adding the temporary flag to the server's env file, check the file ends with a newline
-   (`sudo tail -c 1 /etc/llm-portfolio/llm.env | xxd`), or the flag gets glued onto the last variable.
-2. Apply migration 080 through Supabase's migration tool so it runs in one transaction; a second run must change nothing.
-3. The Vercel preview can't be used until the new backend is deployed (the old backend has no `/auth/me`). Do
-   the preview checks between the backend merge and the frontend merge.
-4. Do the backend merge, the frontend merge and the flag removal in one sitting.
-5. After the frontend deploys, Qais's existing login is sent to the sign-in page. He signs in again with Google.
-6. If the frontend ever has to be rolled back after the flag is removed, put the flag back first.
-7. After rollout: send one real alert to confirm the bot can post in the channel; create the `dev` owner password
-   account on the Users page; delete `AUTH_USERS` and `ALLOWED_EMAILS` on Vercel.
-8. **No guest or family approvals until Plans 2 and 3 are live.** The API still returns dollar amounts, and guests
-   could trigger paid AI work.
-
-## Standing rules (from Qais)
-
-- Commit only when he says go. He pushes and merges, in the browser; nothing is pushed or merged for him unless he asks.
-- When a step needs him at a terminal, say which terminal (PowerShell on the PC, or the browser server terminal
-  on AWS), where, and which language. He is not a developer; give exact commands and what good output looks like.
-- Never loosen the Robinhood read-only guards (`.claude/hooks/robinhood_readonly_guard.py`).
-- Never commit `data/security-review-2026-11-10.md` (it contains an exploit recipe; it is gitignored).
-- Ask before anything that spends OpenAI money on purpose (re-parsing, re-tagging, backfills).
-- Work in `C:\github\dev\...` only. **Never use an old copy of either repo under OneDrive.**
-
-## His decisions (don't re-ask)
-
-- Only qaisme100@gmail.com is owner, plus a `dev` password account.
-- Guest and family get the same view: % of portfolio, % P&L, price levels; no dollar amounts, no share counts;
-  removed on the server; always the real portfolio.
-- Guests see his raw notes unmasked, with exact percentages. He was shown that one note stating a size lets a
-  guest work out the portfolio's value, and accepted it.
-- Guests and family get 10 AI chats a day each. AI cap starting point: 2,000 calls a day for the pipeline, 500 for the app.
-- New sign-ins alert him on Discord. The two old viewer accounts go back to pending.
-- Options come out of P&L and trades for everyone; he gets a separate Options tab.
-
-## What is NOT in git and has to be set up per machine
-
-| Thing | Why it matters | What to do on a new machine |
+| Release | Branches | State on 12/21 |
 |---|---|---|
-| `.env` in the backend repo, and any `.env.local` in `frontend/` | Local settings and keys; never committed | Only needed to run the apps locally. Copy them over by hand through a private channel, or skip: the tests don't need them |
-| `.venv` (backend) and `node_modules` (frontend) | Installed packages | `python -m venv .venv` then `.venv\Scripts\python -m pip install -r requirements.txt`; in `frontend/`, `npm ci` |
-| `data/` (research files, the security review) | Gitignored on purpose | Copy by hand only if needed. Never commit the security review |
-| `~/.ssh/llm-ec2` (SSH key for the server) | Created on the first PC 11/12 | Not required: the browser terminal in the AWS console works from anywhere |
-| Claude's chat history and its saved memory | Stored on the PC where the chat ran | This file and the four files above replace them |
-| `.superpowers/` (build scratch folder) | Local scratch | Its ledger is copied to `docs/plans/2026-11-13-roles-build-ledger.md` |
+| Plan 1, roles and sign-in | merged | Live since 11/16 |
+| **Release 1**: guest view, trade stories, sentiment, vitals, fixes | `swarm/integration` in both repos | Built, reviewed and tested. Rolled out by Qais, step by step, from the Hub's `ROLLOUT-1.md` |
+| **Release 2**: new look, speed, calculation fixes | `polish/speed` and `polish/calculations` here, `polish/foundation` in the frontend | Base finished; the remaining pages, the merge and a review are not |
+| Note reads | `feat/note-reads` | Planned, waits |
 
-## What Claude could reach (checked 11/12)
+## How to check instead of trusting this file
 
-Supabase project `hlpboklskvnwotsgeetv` (SQL, migrations) and Vercel project `llm-portfolio-frontend`: yes,
-through connectors on Qais's Claude account. GitHub: fetch and push over HTTPS only; Qais opens and merges pull
-requests. The server and AWS secrets: no; Qais runs those steps. A new session should re-check this before relying on it.
+- Release 1 backend live: `git fetch origin`, then `git merge-base --is-ancestor origin/swarm/integration origin/main` succeeds.
+- Database step done: `select version from schema_migrations order by version desc limit 5;` shows 081, 082 and 083.
 
-## How to check where the rollout stands
+## Standing rules
 
-- **Branches pushed?** `git ls-remote --heads origin feat/roles-approval` in each repo prints a line if yes.
-- **Merged?** `git fetch origin` then `git log --oneline -1 origin/main` in each repo.
-- **Migration 080 applied?** In Supabase: `select version from schema_migrations where version like '080%';`
-- **Live site on the new build?** Signed out, open the site: the sign-in page shows the line "New here? Sign in
-  with Google, then the owner approves your account."
+- Qais pushes, merges and runs every live step. Nothing goes to the live database, server or `main` without a clear go.
+- Commit only on feature branches. Don't rewrite history unasked.
+- When a step needs Qais at a terminal, say which terminal, which folder and which language, with exact commands and what
+  good output looks like.
+- Never read or print `.env`. Never commit `data/security-review-2026-11-10.md`.
+- Never loosen the Robinhood read-only guard (`.claude/hooks/robinhood_readonly_guard.py`).
+- Ask before anything that spends OpenAI money.
+- Work in `C:\github\dev\...` only, never in an old copy under OneDrive.
+- No sample data in the app. The `market-sims` channel is never parsed.
+
+## Setting up a new machine
+
+| Thing | What to do |
+|---|---|
+| `.venv` | `py -3.12 -m venv .venv`, then `.venv\Scripts\python -m pip install -r requirements.txt -r requirements-dev.txt -c constraints.txt` |
+| Frontend packages | `npm ci` in the frontend repo's `frontend/` folder |
+| `.env` | Only needed for scripts that touch the live database. The tests don't need it. Qais copies it by hand |
+| `data/` | Gitignored on purpose |
+
+Older context: `docs/plans/2026-11-12-next-round-backlog.md` (master list; new requests go in its Inbox).

@@ -11,7 +11,14 @@ from functools import wraps
 from pathlib import Path
 
 from sqlalchemy import create_engine, event, text
-from sqlalchemy.exc import DisconnectionError, SQLAlchemyError
+from sqlalchemy.exc import (
+    DBAPIError,
+    DisconnectionError,
+    InterfaceError,
+    InternalError,
+    OperationalError,
+    SQLAlchemyError,
+)
 from sqlalchemy.ext.asyncio import AsyncEngine, create_async_engine
 from sqlalchemy.engine import CursorResult, Row
 from typing import Any, Dict, List, Optional, Union, overload, Literal
@@ -404,17 +411,39 @@ def save_parsed_ideas_atomic(
 def retry_on_connection_error(max_retries=3, delay=1):
     """
     Decorator to retry database operations on connection errors.
+
+    Only connection-level failures are retried: DisconnectionError, OperationalError,
+    InterfaceError, InternalError (reads only: a write may already have run), or any DBAPI
+    error that invalidated the connection. A statement error
+    (syntax, missing table, constraint) fails the same way every time, so it is raised at
+    once instead of after two sleeps.
     """
+
+    def _is_read(args, kwargs) -> bool:
+        query = args[0] if args else kwargs.get("query")
+        return query is not None and not _needs_commit(str(query))
+
+    def _is_connection_error(e: SQLAlchemyError, is_read: bool) -> bool:
+        if isinstance(e, InternalError):
+            # The pooler surfaces some dropped connections as InternalError. A read can be
+            # replayed safely; a write may already have run, so it is raised at once.
+            return is_read
+        return isinstance(e, (DisconnectionError, OperationalError, InterfaceError)) or (
+            isinstance(e, DBAPIError) and bool(getattr(e, "connection_invalidated", False))
+        )
 
     def decorator(func):
         @wraps(func)
         def wrapper(*args, **kwargs):
             last_exception = None
+            is_read = _is_read(args, kwargs)
 
             for attempt in range(max_retries):
                 try:
                     return func(*args, **kwargs)
                 except (DisconnectionError, SQLAlchemyError) as e:
+                    if not _is_connection_error(e, is_read):
+                        raise
                     last_exception = e
                     if attempt < max_retries - 1:
                         logger.warning(
@@ -803,6 +832,14 @@ def execute_sql(
     except Exception as e:
         logger.error(f"Supabase query failed: {e}")
         raise  # Always re-raise for proper error surfacing
+
+
+def row_to_dict(row) -> dict:
+    """A result row as a dict. SQLAlchemy 2 rows are tuples: `row["col"]` raises TypeError,
+    `row.get` AttributeError and `dict(row)` fails, so go through `_mapping`. Dicts (tests)
+    pass through."""
+    mapping = getattr(row, "_mapping", None)
+    return dict(mapping) if mapping is not None else dict(row)
 
 
 def df_to_records(df, utc_columns=None):

@@ -10,13 +10,18 @@ Endpoints:
 from __future__ import annotations
 
 import logging
+import math
 from collections import defaultdict
 from datetime import date, timedelta
 from typing import Any
 
-from fastapi import APIRouter, HTTPException, Query
+from fastapi import APIRouter, HTTPException, Query, Request
+from fastapi.responses import JSONResponse
 from pydantic import BaseModel
 
+from app.price_round import round_price
+from app.portfolio_total import equity_by_symbol, fetch_price_inputs, pick_price, positions_where
+from app.privacy import redact, viewer_of
 from src.bucket import BucketQuery, bucket_filter_sql, validate_bucket
 from src.db import execute_sql
 from src.market_data_service import (
@@ -29,9 +34,28 @@ from src.market_data_service import (
 from src.portfolio_returns import compute_return_series, period_window
 from src.price_service import get_latest_closes_batch, get_ohlcv, get_previous_closes_batch
 from src.snaptrade_collector import SnapTradeCollector
+from src.trade_story.prices import adjust_series, load_splits_by_symbol
 
 logger = logging.getLogger(__name__)
 router = APIRouter()
+
+
+def _canonical_row_order(rows: list[dict]) -> list[dict]:
+    """Order-independent row order for non-owner merges: symbol (in first-seen order), then the larger holding
+    first, then account id. The merge takes per-row fields (previous close, day change)
+    from the first row of a ticker, so /portfolio and /portfolio/movers both sort with
+    this and agree whatever order the database returned the rows in."""
+    rank: dict[str, int] = {}
+    for r in rows:
+        rank.setdefault(str(r.get("symbol") or ""), len(rank))
+    return sorted(
+        rows,
+        key=lambda r: (
+            rank[str(r.get("symbol") or "")],
+            -float(r.get("quantity") or 0),
+            str(r.get("account_id") or ""),
+        ),
+    )
 
 
 def _resolve_tv_symbol(symbol: str, exchange_code: str | None = None) -> str:
@@ -52,24 +76,48 @@ def _resolve_tv_symbol(symbol: str, exchange_code: str | None = None) -> str:
     return symbol
 
 
+def _round_finite(x: Any, places: int) -> float | None:
+    if x is None:
+        return None
+    try:
+        f = float(x)
+    except (TypeError, ValueError):
+        return None
+    return round(f, places) if math.isfinite(f) else None
+
+
+def rp(x: Any, places: int = 2) -> float:
+    """Per-share price for the wire: 2 decimals from $1 up, 4 significant digits below it
+    (a sub-cent price never becomes 0). None, NaN and infinity become 0.0."""
+    v = round_price(x, places)
+    return 0.0 if v is None else v
+
+
+def rpn(x: Any, places: int = 2) -> float | None:
+    """Like `rp`, but None for None, NaN and infinity."""
+    return round_price(x, places)
+
+
 def r2(x: Any) -> float:
-    """Round to 2 decimal places, coercing None → 0.0."""
-    return 0.0 if x is None else round(float(x), 2)
+    """Round to 2 decimal places, coercing None, NaN and infinity to 0.0."""
+    v = _round_finite(x, 2)
+    return 0.0 if v is None else v
 
 
 def r4(x: Any) -> float:
-    """Round to 4 decimal places, coercing None → 0.0."""
-    return 0.0 if x is None else round(float(x), 4)
+    """Round to 4 decimal places, coercing None, NaN and infinity to 0.0."""
+    v = _round_finite(x, 4)
+    return 0.0 if v is None else v
 
 
 def r2n(x: Any) -> float | None:
-    """Round to 2 decimal places, preserving None."""
-    return None if x is None else round(float(x), 2)
+    """Round to 2 decimal places; None for None and for NaN or infinity."""
+    return _round_finite(x, 2)
 
 
 def r4n(x: Any) -> float | None:
-    """Round to 4 decimal places, preserving None."""
-    return None if x is None else round(float(x), 4)
+    """Round to 4 decimal places; None for None and for NaN or infinity."""
+    return _round_finite(x, 4)
 
 
 # Response models (match frontend types/api.ts)
@@ -77,12 +125,12 @@ class Position(BaseModel):
     """Individual portfolio position (matches api.ts Position)."""
 
     symbol: str
-    accountId: str
-    quantity: float
+    accountId: str | None
+    quantity: float | None
     averageBuyPrice: float
     currentPrice: float
-    equity: float
-    openPnl: float
+    equity: float | None
+    openPnl: float | None
     openPnlPercent: float
     dayChange: float | None
     dayChangePercent: float | None
@@ -98,14 +146,14 @@ class Position(BaseModel):
 class PortfolioSummary(BaseModel):
     """Portfolio summary metrics (matches api.ts PortfolioSummary)."""
 
-    totalValue: float
-    totalEquity: float  # Equity-only (positions market value, no cash)
-    totalCost: float
-    unrealizedPL: float
+    totalValue: float | None
+    totalEquity: float | None  # Equity-only (positions market value, no cash)
+    totalCost: float | None
+    unrealizedPL: float | None
     unrealizedPLPercent: float
-    dayChange: float
+    dayChange: float | None
     dayChangePercent: float
-    cashBalance: float
+    cashBalance: float | None
     positionsCount: int
     lastSync: str  # ISO timestamp
     source: str  # Data source: 'snaptrade' | 'cache'
@@ -114,6 +162,11 @@ class PortfolioSummary(BaseModel):
     cryptoValue: float | None = None  # Total crypto equity
     cryptoPnl: float | None = None  # Total crypto unrealized P/L
     connectionStatus: str | None = None  # 'connected' | 'disconnected' | 'error' | 'deleted'
+    # Percentages only, sent to every role (computed before redaction)
+    assetBreakdownPct: dict[str, float] = {}  # {assetType: share of total equity}, sums to 100
+    cryptoWeightPct: float | None = None  # crypto equity / total equity
+    cryptoPnlPct: float | None = None  # crypto unrealized P/L / crypto cost basis
+    cashWeightPct: float | None = None  # positive cash / (equity + positive cash)
 
 
 class ReconPositionMeta(BaseModel):
@@ -133,10 +186,10 @@ class ReconMeta(BaseModel):
     """Portfolio-level debug metadata — only returned when ?recon=1."""
 
     positions: list[ReconPositionMeta]
-    cashRaw: float
-    cashForTotal: float
-    totalEquityComputed: float
-    totalCostComputed: float
+    cashRaw: float | None
+    cashForTotal: float | None
+    totalEquityComputed: float | None
+    totalCostComputed: float | None
     priceSourceBreakdown: dict[str, int]
 
 
@@ -149,7 +202,8 @@ class PortfolioResponse(BaseModel):
 
 
 @router.get("", response_model=PortfolioResponse)
-async def get_portfolio(
+def get_portfolio(
+    request: Request,
     recon: bool = Query(False, description="Include debug metadata for reconciliation"),
     asset_class: str | None = Query(
         None,
@@ -168,6 +222,11 @@ async def get_portfolio(
     Pass ?asset_class=equity for stocks/ETFs only, or ?asset_class=crypto for crypto only.
     Pass ?account_id=<id> to filter to a single account.
     """
+    viewer = viewer_of(request)
+    if not viewer.sees_money:
+        # Non-owners get the whole portfolio as percentages: no per-account view, no debug dollars.
+        account_id = None
+        recon = False
     try:
         # Normalize 'all' to None for simpler logic
         if asset_class and asset_class.lower() == "all":
@@ -179,30 +238,7 @@ async def get_portfolio(
         # Get positions from database (join symbols for asset_type + company name).
         # Exclude positions from accounts marked as 'deleted' (orphaned re-links)
         # unless a specific account_id is requested.
-        pos_where = "p.quantity > 0"
-        pos_params: dict[str, Any] = {}
-        if account_id:
-            pos_where += " AND p.account_id = :account_id"
-            pos_params["account_id"] = account_id
-        else:
-            pos_where += (
-                " AND NOT EXISTS ("
-                "   SELECT 1 FROM accounts a"
-                "   WHERE a.id = p.account_id"
-                "   AND a.connection_status = 'deleted'"
-                " )"
-            )
-
-        # Bucket filter — composes with the deleted-account subquery above.
-        if bucket:
-            pos_where += (
-                " AND EXISTS ("
-                "   SELECT 1 FROM accounts ab"
-                "   WHERE ab.id = p.account_id"
-                "   AND ab.bucket = :bucket"
-                " )"
-            )
-            pos_params["bucket"] = bucket
+        pos_where, pos_params = positions_where(bucket, account_id)
 
         positions_data = execute_sql(
             f"""
@@ -221,7 +257,7 @@ async def get_portfolio(
             WHERE {pos_where}
             ORDER BY p.symbol
             """,
-            params=pos_params if pos_params else None,
+            params=pos_params or None,
             fetch_results=True,
         )
 
@@ -292,24 +328,13 @@ async def get_portfolio(
             symbols_to_fetch.append(sym)
 
         # ---- Phase 1B: Batch fetch prices ----
-        # CRITICAL: Split by asset type to avoid crypto/equity ticker collisions.
-        # Databento ohlcv_daily has equity tickers (BTC=Grayscale, ETH=Ethan Allen)
-        # that collide with crypto symbols. Never send crypto to Databento.
-        crypto_syms = [s for s in symbols_to_fetch if s in _CRYPTO_SYMBOLS]
-        equity_syms = [s for s in symbols_to_fetch if s not in _CRYPTO_SYMBOLS]
-
-        # Databento ONLY for equities
-        prices_map = get_latest_closes_batch(equity_syms) if equity_syms else {}
-        prev_closes_map = get_previous_closes_batch(equity_syms) if equity_syms else {}
-
-        # yfinance for ALL crypto + equity symbols Databento doesn't cover
-        yf_quotes: dict[str, dict] = {}
-        yf_needed = crypto_syms + [s for s in equity_syms if s not in prices_map]
-        if yf_needed:
-            try:
-                yf_quotes = get_realtime_quotes_batch(yf_needed)
-            except Exception as exc:
-                logger.debug("yfinance batch quotes skipped: %s", exc)
+        # CRITICAL: crypto never goes to Databento (ticker collisions, see fetch_price_inputs).
+        prices_map, prev_closes_map, yf_quotes = fetch_price_inputs(
+            symbols_to_fetch,
+            latest_closes=get_latest_closes_batch,
+            previous_closes=get_previous_closes_batch,
+            realtime_quotes=get_realtime_quotes_batch,
+        )
 
         positions = []
         total_value = 0.0
@@ -318,47 +343,27 @@ async def get_portfolio(
         # Recon tracking
         recon_positions: list[ReconPositionMeta] = []
         source_counts: dict[str, int] = defaultdict(int)
+        # Unrounded cost basis per (symbol, assetType): averageBuyPrice is rounded to cents,
+        # which zeroes a sub-cent cost (SHIB, PEPE) and drifts the totals.
+        raw_cost: dict[tuple[str, str | None], float] = defaultdict(float)
+
+        if not viewer.sees_money:
+            position_rows = _canonical_row_order(position_rows)
 
         for row_dict in position_rows:
             symbol = row_dict["symbol"]
             quantity = float(row_dict["quantity"] or 0)
             avg_cost = float(row_dict["average_cost"] or 0)
 
-            # Get current price: Databento → SnapTrade → yfinance → avg_cost → 0
+            # Get current price: Databento → SnapTrade → yfinance → avg_cost → 0 (see pick_price)
             snaptrade_price = float(row_dict.get("snaptrade_price") or 0)
             databento_price = prices_map.get(symbol)
             yf_quote = yf_quotes.get(symbol)
             yf_price = yf_quote["price"] if yf_quote else None
 
-            if databento_price:
-                current_price = float(databento_price)
-                price_source = "databento"
-            elif snaptrade_price > 0:
-                logger.info(
-                    f"💱 {symbol}: Databento missing, using SnapTrade price "
-                    f"${snaptrade_price:.2f} (avg_cost=${avg_cost:.2f})"
-                )
-                current_price = snaptrade_price
-                price_source = "snaptrade"
-            elif yf_price:
-                current_price = float(yf_price)
-                logger.info(
-                    f"📊 {symbol}: Using yfinance price ${current_price:.2f}"
-                )
-                price_source = "yfinance"
-            else:
-                current_price = avg_cost or 0.0
-                if current_price > 0:
-                    logger.warning(
-                        f"⚠️ {symbol}: No price sources, "
-                        f"falling back to avg_cost=${current_price:.2f}"
-                    )
-                else:
-                    logger.warning(
-                        f"⚠️ {symbol}: No price sources and no avg_cost, "
-                        f"using $0.00"
-                    )
-                price_source = "avgcost"
+            current_price, price_source = pick_price(
+                symbol, avg_cost, snaptrade_price, databento_price, yf_price
+            )
 
             source_counts[price_source] += 1
 
@@ -421,8 +426,8 @@ async def get_portfolio(
                     symbol=symbol,
                     accountId=str(row_dict.get("account_id") or ""),
                     quantity=quantity,
-                    averageBuyPrice=r2(avg_cost),
-                    currentPrice=r2(current_price),
+                    averageBuyPrice=rp(avg_cost),
+                    currentPrice=rp(current_price),
                     equity=r2(market_value),
                     openPnl=r2(total_gain_loss),
                     openPnlPercent=r2(total_gain_loss_pct),
@@ -438,6 +443,7 @@ async def get_portfolio(
 
             total_value += market_value
             total_cost += cost_basis
+            raw_cost[(symbol, row_dict.get("asset_type", "equity"))] += cost_basis
             total_day_change += day_change or 0.0
 
             if recon:
@@ -445,12 +451,12 @@ async def get_portfolio(
                     ReconPositionMeta(
                         symbol=symbol,
                         priceSource=price_source,
-                        priceUsed=r4(current_price),
-                        databentoPrice=r4n(databento_price),
-                        snaptradePrice=r4(snaptrade_price) if snaptrade_price > 0 else None,
-                        yfinancePrice=r4n(yf_price),
+                        priceUsed=rp(current_price, 4),
+                        databentoPrice=rpn(databento_price, 4),
+                        snaptradePrice=rp(snaptrade_price, 4) if snaptrade_price > 0 else None,
+                        yfinancePrice=rpn(yf_price, 4),
                         prevCloseSource=prev_close_source,
-                        prevCloseValue=r4n(prev_close),
+                        prevCloseValue=rpn(prev_close, 4),
                     )
                 )
 
@@ -470,7 +476,7 @@ async def get_portfolio(
                 total_eq = sum(p.equity for p in group)
                 total_pnl = sum(p.openPnl for p in group)
                 total_dc = sum(p.dayChange or 0 for p in group)
-                total_cost_basis = sum(p.quantity * p.averageBuyPrice for p in group)
+                total_cost_basis = raw_cost[(_sym, _at)]
                 w_avg_cost = (total_cost_basis / total_qty) if total_qty > 0 else 0
                 pnl_pct = (total_pnl / total_cost_basis * 100) if total_cost_basis > 0 else 0
                 first = group[0]
@@ -480,7 +486,7 @@ async def get_portfolio(
                         symbol=first.symbol,
                         accountId=",".join(p.accountId for p in group if p.accountId),
                         quantity=total_qty,
-                        averageBuyPrice=r2(w_avg_cost),
+                        averageBuyPrice=rp(w_avg_cost),
                         currentPrice=first.currentPrice,
                         equity=r2(total_eq),
                         openPnl=r2(total_pnl),
@@ -508,7 +514,7 @@ async def get_portfolio(
 
         # Recompute totals from merged positions
         total_value = sum(p.equity for p in positions)
-        total_cost = sum(p.quantity * p.averageBuyPrice for p in positions)
+        total_cost = sum(raw_cost[(p.symbol, p.assetType)] for p in positions)
         total_day_change = sum(p.dayChange or 0 for p in positions)
 
         # total_value here is equity-only (sum of positions market values)
@@ -518,12 +524,14 @@ async def get_portfolio(
         asset_breakdown: dict[str, float] = defaultdict(float)
         crypto_value = 0.0
         crypto_pnl = 0.0
+        crypto_cost = 0.0
         for pos in positions:
             at = pos.assetType or "equity"
             asset_breakdown[at] += pos.equity
             if at.lower() in ("crypto", "cryptocurrency"):
                 crypto_value += pos.equity
                 crypto_pnl += pos.openPnl
+                crypto_cost += raw_cost[(pos.symbol, pos.assetType)]
 
         # Compute portfolio diversity for each position
         if total_equity > 0:
@@ -630,6 +638,18 @@ async def get_portfolio(
             cryptoValue=r2(crypto_value) if crypto_value > 0 else None,
             cryptoPnl=r2(crypto_pnl) if crypto_value > 0 else None,
             connectionStatus=connection_status,
+            assetBreakdownPct=(
+                {k: r2(v / total_equity * 100) for k, v in asset_breakdown.items()}
+                if total_equity > 0
+                else {}
+            ),
+            cryptoWeightPct=(
+                r2(crypto_value / total_equity * 100) if crypto_value > 0 and total_equity > 0 else None
+            ),
+            cryptoPnlPct=r2(crypto_pnl / crypto_cost * 100) if crypto_cost > 0 else None,
+            cashWeightPct=(
+                r2(cash_for_total / total_portfolio_value * 100) if total_portfolio_value > 0 else None
+            ),
         )
 
         recon_meta = None
@@ -643,11 +663,15 @@ async def get_portfolio(
                 priceSourceBreakdown=dict(source_counts),
             )
 
-        return PortfolioResponse(
+        response = PortfolioResponse(
             summary=summary,
             positions=positions,
             recon=recon_meta,
         )
+        if viewer.sees_money:
+            return response
+        # `recon` is absent (not null) for non-owners.
+        return JSONResponse(redact(response, viewer).model_dump(mode="json", exclude={"recon"}))
 
     except Exception as e:
         logger.error(f"Error fetching portfolio: {e}", exc_info=True)
@@ -671,7 +695,7 @@ class SyncResult(BaseModel):
 
 
 @router.post("/sync", response_model=SyncResult)
-async def sync_portfolio():
+def sync_portfolio():
     """
     Trigger a SnapTrade sync to refresh portfolio data.
 
@@ -745,8 +769,9 @@ class MoverItem(BaseModel):
     dayChange: float | None
     dayChangePct: float | None  # null = no intraday data
     openPnlPct: float  # always present (0.0 if no cost basis)
-    quantity: float
-    equity: float
+    quantity: float | None
+    equity: float | None
+    weightPct: float | None = None  # share of all positions' equity in the bucket (all roles)
 
 
 class MoversResponse(BaseModel):
@@ -762,7 +787,8 @@ class MoversResponse(BaseModel):
 
 
 @router.get("/movers", response_model=MoversResponse)
-async def get_movers(
+def get_movers(
+    request: Request,
     limit: int = Query(10, ge=1, le=50),
     bucket: str | None = BucketQuery,
 ):
@@ -772,38 +798,25 @@ async def get_movers(
     Uses intraday day-change when available, falls back to unrealized P/L %.
     Only includes positions with valid price data.
     """
+    viewer = viewer_of(request)
     try:
         bucket = validate_bucket(bucket)
-        bucket_clause = ""
-        movers_params: dict[str, Any] = {}
-        if bucket:
-            bucket_clause = (
-                " AND EXISTS ("
-                "   SELECT 1 FROM accounts ab"
-                "   WHERE ab.id = p.account_id AND ab.bucket = :bucket"
-                " )"
-            )
-            movers_params["bucket"] = bucket
+        movers_where, movers_params = positions_where(bucket)
 
         positions_data = execute_sql(
             f"""
             SELECT p.symbol, p.quantity, p.average_buy_price as average_cost,
-                   p.price as snaptrade_price
+                   p.price as snaptrade_price, p.account_id
             FROM positions p
-            WHERE p.quantity > 0
-            AND NOT EXISTS (
-                SELECT 1 FROM accounts a
-                WHERE a.id = p.account_id AND a.connection_status = 'deleted'
-            )
-            {bucket_clause}
+            WHERE {movers_where}
             ORDER BY p.symbol
             """,
-            params=movers_params if movers_params else None,
+            params=movers_params or None,
             fetch_results=True,
         )
 
         if not positions_data:
-            return MoversResponse(topGainers=[], topLosers=[], source="intraday")
+            return redact(MoversResponse(topGainers=[], topLosers=[], source="intraday"), viewer)
 
         # Collect symbols and batch fetch prices
         position_rows = []
@@ -813,20 +826,16 @@ async def get_movers(
             position_rows.append(rd)
             symbols.append(rd["symbol"])
 
-        # Crypto-safe price routing (same pattern as GET /portfolio)
-        crypto_syms = [s for s in symbols if s in _CRYPTO_SYMBOLS]
-        equity_syms = [s for s in symbols if s not in _CRYPTO_SYMBOLS]
+        if not viewer.sees_money:
+            position_rows = _canonical_row_order(position_rows)
 
-        prices_map = get_latest_closes_batch(equity_syms) if equity_syms else {}
-        prev_closes_map = get_previous_closes_batch(equity_syms) if equity_syms else {}
-
-        yf_quotes: dict = {}
-        yf_needed = crypto_syms + [s for s in equity_syms if s not in prices_map]
-        if yf_needed:
-            try:
-                yf_quotes = get_realtime_quotes_batch(yf_needed)
-            except Exception as exc:
-                logger.debug("yfinance batch quotes skipped: %s", exc)
+        # Crypto-safe price routing (same as GET /portfolio)
+        prices_map, prev_closes_map, yf_quotes = fetch_price_inputs(
+            symbols,
+            latest_closes=get_latest_closes_batch,
+            previous_closes=get_previous_closes_batch,
+            realtime_quotes=get_realtime_quotes_batch,
+        )
 
         # Build mover items with crypto-aware day change
         items: list[dict] = []
@@ -842,14 +851,14 @@ async def get_movers(
             databento_price = prices_map.get(symbol) if not is_crypto else None
             yf_quote = yf_quotes.get(symbol)
 
-            if databento_price:
-                current_price = databento_price
-            elif snaptrade_price > 0:
-                current_price = snaptrade_price
-            elif yf_quote:
-                current_price = yf_quote["price"]
-            else:
-                current_price = avg_cost
+            # Same cascade as GET /portfolio, so the first row of a ticker agrees with it.
+            current_price, _ = pick_price(
+                symbol,
+                avg_cost,
+                snaptrade_price,
+                databento_price,
+                yf_quote["price"] if yf_quote else None,
+            )
 
             equity = qty * current_price
 
@@ -876,27 +885,62 @@ async def get_movers(
 
             items.append({
                 "symbol": symbol,
-                "currentPrice": r2(current_price),
-                "previousClose": r2n(prev_closes_map.get(symbol) or (yf_quote.get("previousClose") if yf_quote else None)),
+                "currentPrice": rp(current_price),
+                "previousClose": rpn(prev_closes_map.get(symbol) or (yf_quote.get("previousClose") if yf_quote else None)),
                 "dayChange": r2n(day_change),
                 "dayChangePct": r2n(day_change_pct),
                 "quantity": qty,
                 "equity": r2(equity),
                 "openPnlPct": r2(open_pnl_pct),
+                # raw parts for merging a ticker held in several accounts (non-owners)
+                "_pnl": equity - qty * avg_cost,  # unrounded, like _cost
+                "_cost": qty * avg_cost,  # unrounded, as GET /portfolio merges it
             })
 
-        # Deduplicate by symbol (keep entry with highest absolute change)
-        seen: dict[str, dict] = {}
+        # Weight of each ticker in ALL current positions, merged across accounts: the same
+        # equity and total as GET /portfolio, so it equals portfolioDiversity there.
+        merged_equity = equity_by_symbol(position_rows, prices_map, yf_quotes)
+        all_equity = round(sum(merged_equity.values()), 2)
         for i in items:
-            sym = i["symbol"]
-            if sym not in seen:
-                seen[sym] = i
-            else:
-                existing_abs = abs(seen[sym].get("dayChangePct") or seen[sym]["openPnlPct"])
-                new_abs = abs(i.get("dayChangePct") or i["openPnlPct"])
-                if new_abs > existing_abs:
+            i["weightPct"] = (
+                r2(merged_equity[i["symbol"]] / all_equity * 100) if all_equity > 0 else None
+            )
+
+        if viewer.sees_money:
+            # Deduplicate by symbol (keep entry with highest absolute change)
+            seen: dict[str, dict] = {}
+            for i in items:
+                sym = i["symbol"]
+                if sym not in seen:
                     seen[sym] = i
-        items = list(seen.values())
+                else:
+                    existing_abs = abs(seen[sym].get("dayChangePct") or seen[sym]["openPnlPct"])
+                    new_abs = abs(i.get("dayChangePct") or i["openPnlPct"])
+                    if new_abs > existing_abs:
+                        seen[sym] = i
+            items = list(seen.values())
+        else:
+            # Non-owners: one row per ticker computed from the ticker merged across accounts,
+            # exactly as GET /portfolio merges it, so no figure reveals how many accounts hold it.
+            groups: dict[str, list[dict]] = defaultdict(list)
+            for i in items:
+                groups[i["symbol"]].append(i)
+            items = []
+            for sym, group in groups.items():
+                first = group[0]
+                if len(group) == 1:
+                    items.append(first)
+                    continue
+                total_cost = sum(g["_cost"] for g in group)
+                total_pnl = sum(g["_pnl"] for g in group)
+                changes = [g["dayChange"] for g in group if g["dayChange"] is not None]
+                items.append({
+                    **first,
+                    "dayChange": r2(sum(changes)) if changes else None,
+                    "quantity": sum(g["quantity"] for g in group),
+                    "equity": merged_equity[sym],
+                    "openPnlPct": r2(total_pnl / total_cost * 100) if total_cost > 0 else 0.0,
+                })
 
         # Check if any items have day change data
         has_day_change = any(i["dayChangePct"] is not None for i in items)
@@ -922,6 +966,7 @@ async def get_movers(
                 openPnlPct=i["openPnlPct"],
                 quantity=i["quantity"],
                 equity=i["equity"],
+                weightPct=i["weightPct"],
             )
 
         gainers = [
@@ -932,7 +977,7 @@ async def get_movers(
             _to_mover(i) for i in reversed(sorted_items) if (i[sort_key] or 0) < 0
         ][:limit]
 
-        return MoversResponse(topGainers=gainers, topLosers=losers, source=source)
+        return redact(MoversResponse(topGainers=gainers, topLosers=losers, source=source), viewer)
 
     except Exception as e:
         logger.error(f"Error fetching movers: {e}")
@@ -962,7 +1007,7 @@ class SparklineResponse(BaseModel):
 
 
 @router.get("/sparklines", response_model=SparklineResponse)
-async def get_sparklines(
+def get_sparklines(
     period: str = Query("1M", description="Period: 1W, 1M, or 3M"),
     bucket: str | None = BucketQuery,
 ):
@@ -1031,11 +1076,23 @@ async def get_sparklines(
         grouped: dict[str, list[tuple[str, float]]] = defaultdict(list)
         for row in rows or []:
             rd: dict[str, Any] = dict(row._mapping) if hasattr(row, "_mapping") else dict(row)
+            if rd.get("close") is None:
+                continue
             grouped[rd["symbol"]].append((str(rd["date"]), float(rd["close"])))
+
+        # Raw closes -> today's share basis, so a split in the window is not a cliff.
+        try:
+            splits = load_splits_by_symbol([s for s in equity_symbols if grouped.get(s)])
+        except Exception:
+            logger.warning("Could not load stock splits; sparklines use raw closes", exc_info=True)
+            splits = {}
 
         sparklines = []
         for sym in equity_symbols:
             entries = grouped.get(sym, [])
+            if splits.get(sym):
+                adjusted = adjust_series(dict(entries), splits[sym])
+                entries = [(d, adjusted[d]) for d, _ in entries]
             sparklines.append(
                 SparklineData(
                     symbol=sym,
@@ -1088,7 +1145,7 @@ class ReturnSeriesResponse(BaseModel):
 
 
 @router.get("/return-series", response_model=ReturnSeriesResponse)
-async def get_return_series(
+def get_return_series(
     period: str = Query("1M", description="One of: 1W, 1M, 3M, YTD, 1Y, ALL"),
     bucket: str | None = BucketQuery,
 ):
@@ -1121,15 +1178,22 @@ async def get_return_series(
     ) or []
 
     quantities: dict[str, float] = {}
-    price_series: dict[str, dict[str, float]] = {}
     for r in rows:
         rd = dict(r._mapping) if hasattr(r, "_mapping") else dict(r)  # type: ignore[arg-type]
         sym = str(rd["symbol"]).upper().strip()
         qty = float(rd["quantity"] or 0)
-        if qty <= 0:
-            continue
-        quantities[sym] = qty
+        if qty > 0:
+            quantities[sym] = qty
 
+    # ohlcv_daily stores raw closes; today's quantities need today's share basis.
+    try:
+        splits = load_splits_by_symbol([s for s in quantities if s not in _CRYPTO_SYMBOLS])
+    except Exception:
+        logger.warning("Could not load stock splits; return series uses raw closes", exc_info=True)
+        splits = {}
+
+    price_series: dict[str, dict[str, float]] = {}
+    for sym in quantities:
         if sym in _CRYPTO_SYMBOLS:
             series = get_crypto_price_series(sym, start, today)
         else:
@@ -1138,6 +1202,7 @@ async def get_return_series(
             if not df.empty:
                 for idx, row in df.iterrows():
                     series[idx.date().isoformat()] = float(row["Close"])
+            series = adjust_series(series, splits.get(sym, []))
         if series:
             price_series[sym] = series
 
@@ -1151,7 +1216,7 @@ async def get_return_series(
 
 
 @router.get("/equity-curve", response_model=EquityCurveResponse)
-async def get_equity_curve(
+def get_equity_curve(
     days: int = Query(90, ge=7, le=730, description="Lookback window in days"),
     bucket: str | None = BucketQuery,
 ):

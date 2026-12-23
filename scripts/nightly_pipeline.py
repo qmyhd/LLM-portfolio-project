@@ -21,11 +21,13 @@ This is the CANONICAL pipeline.
 Use: sudo systemctl start nightly-pipeline.service
 """
 
+import json
 import logging
 import os
+import re
 import subprocess
 import sys
-from datetime import datetime
+from datetime import date, datetime, timedelta
 from pathlib import Path
 
 # Project root
@@ -90,6 +92,8 @@ def run_snaptrade_sync(timeout: int = 600) -> bool:
             logger.info(f"   Positions: {results.get('positions', 0)}")
             logger.info(f"   Orders: {results.get('orders', 0)}")
             logger.info(f"   Balances: {results.get('balances', 0)}")
+            if results.get("errors"):
+                logger.warning("⚠️ SnapTrade sync finished with problems: %s", "; ".join(results["errors"]))
             return True
         else:
             logger.error(
@@ -155,13 +159,19 @@ def snapshot_positions() -> bool:
         return False
 
 
-def run_script(script_path: str, args: list[str] = None, timeout: int = 600) -> bool:
+def run_script(
+    script_path: str,
+    args: list[str] = None,
+    timeout: int = 600,
+    output: list[str] | None = None,
+) -> bool:
     """Run a Python script with optional arguments.
 
     Args:
         script_path: Relative path from project root
         args: Optional list of command-line arguments
         timeout: Maximum execution time in seconds
+        output: Optional list; if given, the script's full stdout is appended to it
 
     Returns:
         True if script succeeded, False otherwise
@@ -185,6 +195,9 @@ def run_script(script_path: str, args: list[str] = None, timeout: int = 600) -> 
             timeout=timeout,
         )
 
+        if output is not None:
+            output.append(result.stdout or "")
+
         if result.returncode == 0:
             logger.info(f"✅ {script_path} completed successfully")
             if result.stdout:
@@ -202,6 +215,110 @@ def run_script(script_path: str, args: list[str] = None, timeout: int = 600) -> 
     except Exception as e:
         logger.error(f"💥 Error running {script_path}: {e}")
         return False
+
+
+def _price_health_problems(raw: str) -> bool:
+    """Log price_health's JSON; True (and a WARNING) if it reports any problem."""
+    raw = raw.strip()
+    if not raw:
+        return False
+    logger.info("Price health report: %s", raw)
+    try:
+        report = json.loads(raw)
+    except ValueError:
+        logger.warning("⚠️ Price health output was not valid JSON")
+        return False
+    problems = {k: v for k, v in report.items() if v} if isinstance(report, dict) else {}
+    if problems:
+        logger.warning("⚠️ Price health found problems: %s", json.dumps(problems))
+    return bool(problems)
+
+
+# (table, column holding its newest write, max age in days, label). 5 days for prices covers
+# a long weekend: Wednesday's bar before Thanksgiving is the newest on Monday morning.
+FRESHNESS_CHECKS = (
+    ("stock_profile_current", "updated_at", 2, "stock profiles"),
+    ("ohlcv_daily", "date", 5, "OHLCV prices"),
+    ("positions", "sync_timestamp", 2, "positions"),
+)
+
+
+def check_freshness(today: date) -> list[str]:
+    """One message per expected-populated table that is empty or not written lately.
+
+    Checking for an empty table alone let stock_profile_current sit unchanged from 7/22
+    to 11/13 with no alarm.
+    """
+    from src.db import execute_sql
+
+    problems = []
+    for table, column, max_age, label in FRESHNESS_CHECKS:
+        try:
+            rows = execute_sql(f"SELECT MAX({column}) FROM {table}", fetch_results=True)
+        except Exception as e:
+            problems.append(f"{table} ({label}) could not be checked: {e}")
+            continue
+        latest = rows[0][0] if rows else None
+        if latest is None:
+            problems.append(f"{table} ({label}) is EMPTY")
+            continue
+        if isinstance(latest, datetime):
+            latest = latest.date()
+        if not isinstance(latest, date):
+            continue
+        age = (today - latest).days
+        if age > max_age:
+            problems.append(f"{table} ({label}) last written {latest.isoformat()}, {age} days ago")
+    return problems
+
+
+def log_stale_held_symbols(today: date) -> int | None:
+    """Log how many currently held symbols have no recent OHLCV bar. Log only, never raises.
+
+    The table-wide check passes while one stale ticker sits in an otherwise fresh table.
+    """
+    try:
+        from src.db import execute_sql
+
+        cutoff = today - timedelta(days=5)  # same age limit as the ohlcv_daily check
+        rows = execute_sql(
+            """
+            SELECT COUNT(*), ARRAY_AGG(h.symbol ORDER BY h.symbol)
+            FROM (SELECT DISTINCT symbol FROM positions WHERE quantity > 0) h
+            LEFT JOIN LATERAL (
+                SELECT MAX(o.date) AS d FROM ohlcv_daily o WHERE o.symbol = h.symbol
+            ) m ON TRUE
+            WHERE m.d IS NULL OR m.d < :cutoff
+            """,
+            {"cutoff": cutoff},
+            fetch_results=True,
+        )
+        count = int(rows[0][0]) if rows else 0
+        if count:
+            symbols = list(rows[0][1] or [])
+            logger.warning(
+                "DATA FRESHNESS: %d held symbol(s) have no OHLCV bar since %s: %s",
+                count, cutoff.isoformat(), ", ".join(symbols[:30]),
+            )
+        return count
+    except Exception as e:
+        logger.warning("Stale held-symbol check failed: %s", e)
+        return None
+
+
+def _log_split_check(raw: str) -> bool:
+    """Log the last "SPLIT CHECK:" line of backfill_yahoo_ohlcv.py; True (and a WARNING) if any
+    symbol failed or had no data, or the line is missing."""
+    line = next((s for s in reversed(raw.splitlines()) if s.startswith("SPLIT CHECK:")), None)
+    if line is None:
+        logger.warning("⚠️ Yahoo gap-fill ended without its SPLIT CHECK line")
+        return True
+    counts = [int(n) for n in re.findall(r"(?:no data|failed) (\d+)", line)]
+    if sum(counts):
+        logger.warning("⚠️ %s", line)
+        return True
+    logger.info(line)
+    return False
 
 
 def main():
@@ -245,6 +362,48 @@ def main():
         logger.warning(f"New symbol backfill exception (non-critical): {e}")
         results["new_symbols"] = False
 
+    # Step 1b-2: Yahoo gap-fill (non-critical; Databento stays canonical)
+    logger.info("\n📊 Step 1b-2: Yahoo Gap-Fill")
+    try:
+        yahoo_output: list[str] = []
+        results["yahoo_gapfill"] = run_script(
+            "scripts/backfill_yahoo_ohlcv.py",
+            args=["--all-traded", "--recent-days", "10", "--apply"],
+            timeout=600,  # one Yahoo split check per traded, held or sharply moved symbol
+            output=yahoo_output,
+        )
+        _log_split_check("".join(yahoo_output))
+    except Exception as e:
+        logger.warning(f"Yahoo gap-fill exception (non-critical): {e}")
+        results["yahoo_gapfill"] = False
+
+    # Step 1b-3: Price health report (non-critical; logs findings)
+    logger.info("\n🩺 Step 1b-3: Price Health")
+    try:
+        health_output: list[str] = []
+        results["price_health"] = run_script(
+            "scripts/check_price_health.py",
+            args=["--days", "10"],
+            timeout=120,
+            output=health_output,
+        )
+        _price_health_problems("".join(health_output))
+    except Exception as e:
+        logger.warning(f"Price health exception (non-critical): {e}")
+        results["price_health"] = False
+
+    # Step 1b-4: Recover prices for NaN-priced orders (non-critical)
+    logger.info("\n🧾 Step 1b-4: Order Price Recovery")
+    try:
+        results["recover_prices"] = run_script(
+            "scripts/recover_order_prices.py",
+            args=["--apply"],
+            timeout=120,
+        )
+    except Exception as e:
+        logger.warning(f"Order price recovery exception (non-critical): {e}")
+        results["recover_prices"] = False
+
     # Step 1c: Discord Incremental Ingestion (catch up on missed messages)
     logger.info("\n💬 Step 1c: Discord Incremental Ingestion")
     try:
@@ -264,6 +423,18 @@ def main():
         args=["--limit", "500"],
         timeout=1200,  # 20 min
     )
+
+    # Step 2b: Trade stories (after NLP so new ideas are included; non-critical)
+    logger.info("\n📖 Step 2b: Trade Story Refresh")
+    try:
+        results["trade_stories"] = run_script(
+            "scripts/refresh_trade_stories.py",
+            args=["--apply"],
+            timeout=300,
+        )
+    except Exception as e:
+        logger.warning(f"Trade story refresh exception (non-critical): {e}")
+        results["trade_stories"] = False
 
     # Step 3: Stock Profile Refresh (if script exists)
     logger.info("\n📈 Step 3: Stock Profile Refresh")
@@ -321,28 +492,14 @@ def main():
     if results.get("stock_refresh") is False:
         logger.warning("⚠️ Stock refresh failed (non-critical)")
 
-    # Data-freshness guard — make silent decay LOUD. Several pipeline steps are
-    # "non-critical" and only log a swallowed warning on failure, which let the
-    # stock-profile refresh fail every night for months while the table sat
-    # empty. Surface any expected-populated table that is empty after the run.
-    for _table, _label in [
-        ("stock_profile_current", "stock profiles"),
-        ("ohlcv_daily", "OHLCV prices"),
-        ("positions", "positions"),
-    ]:
-        try:
-            from src.db import execute_sql
-
-            _rows = execute_sql(f"SELECT count(*) FROM {_table}", fetch_results=True)
-            if _rows and int(_rows[0][0]) == 0:
-                logger.error(
-                    "🚨 DATA FRESHNESS: %s is EMPTY after the nightly run — %s "
-                    "pipeline step is silently failing; investigate.",
-                    _table,
-                    _label,
-                )
-        except Exception as _e:  # never let the guard itself break the pipeline
-            logger.warning("Freshness check for %s failed: %s", _table, _e)
+    # Data-freshness guard: make silent decay LOUD. Several steps are "non-critical" and
+    # only log a swallowed warning on failure.
+    try:
+        for problem in check_freshness(datetime.now().date()):
+            logger.error("🚨 DATA FRESHNESS: %s; investigate that pipeline step.", problem)
+        log_stale_held_symbols(datetime.now().date())
+    except Exception as _e:  # never let the guard itself break the pipeline
+        logger.warning("Freshness check failed: %s", _e)
 
     # Discord ingestion failure is non-critical by default
     if REQUIRE_DISCORD_INGEST and results.get("discord_ingest") is False:
@@ -354,6 +511,11 @@ def main():
     # New symbol backfill failure is non-critical
     if results.get("new_symbols") is False:
         logger.warning("⚠️ New symbol OHLCV backfill failed (non-critical)")
+
+    # Price repair and trade-story steps are non-critical
+    for _step in ("yahoo_gapfill", "price_health", "recover_prices", "trade_stories"):
+        if results.get(_step) is False:
+            logger.warning("⚠️ %s failed (non-critical)", _step)
 
     # Position snapshot failure is non-critical
     if results.get("position_snapshots") is False:

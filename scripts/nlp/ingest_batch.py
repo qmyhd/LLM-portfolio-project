@@ -146,7 +146,7 @@ def save_parsed_ideas(ideas: List[Dict[str, Any]], conn=None) -> int:
     """
     Save parsed ideas to discord_parsed_ideas table.
 
-    Uses plain INSERT since delete_existing_ideas_for_messages() is called first.
+    Plain INSERT: the caller deletes the message's old ideas in the same transaction.
     This prevents stale rows from reparsing (reparse safety).
 
     Args:
@@ -311,51 +311,6 @@ def delete_and_insert_ideas_atomic(
         # Transaction commits and locks release on context exit
 
     return deleted, inserted
-
-
-def delete_existing_ideas_for_messages(message_ids: List[int]) -> int:
-    """
-    Delete existing ideas for a batch of messages (reparse safety).
-
-    DEPRECATED: Use delete_and_insert_ideas_atomic() instead to ensure
-    advisory locks persist across the delete+insert sequence.
-
-    Uses advisory locks to prevent concurrent workers from clobbering each other.
-
-    Args:
-        message_ids: List of message IDs to clean up
-
-    Returns:
-        Number of rows deleted
-    """
-    if not message_ids:
-        return 0
-
-    # Acquire advisory locks for all message IDs
-    for mid in message_ids:
-        try:
-            lock_key = int(mid)
-        except (ValueError, TypeError):
-            lock_key = hash(str(mid)) & 0x7FFFFFFFFFFFFFFF
-
-        # Try to acquire lock (non-blocking check first, then block)
-        execute_sql(
-            "SELECT pg_advisory_xact_lock(:lock_key)", params={"lock_key": lock_key}
-        )
-
-    logger.debug(f"Acquired advisory locks for {len(message_ids)} messages")
-
-    # Build query with IN clause (reviewed rows are frozen — never deleted)
-    placeholders = ", ".join(f"'{mid}'" for mid in message_ids)
-    query = f"""
-        DELETE FROM discord_parsed_ideas
-        WHERE message_id IN ({placeholders})
-          AND review_status = 'unreviewed'
-    """
-
-    execute_sql(query)
-    logger.info(f"Deleted existing ideas for {len(message_ids)} messages")
-    return len(message_ids)
 
 
 def update_message_statuses(

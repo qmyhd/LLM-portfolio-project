@@ -10,13 +10,13 @@ building, in review, live.
 
 | Section | Status | Last update | Notes |
 |---|---|---|---|
-| A. Roles, privacy, options, cost | building | 11/13 | **Plan 1 of 4** (roles, sign-in approval, password accounts, Users page, Discord alerts) is built and reviewed in both repos on `feat/roles-approval` (backend `8bf2ce9`, 976 tests; frontend `e958701`, 152 tests). Rollout with Qais is next (plan Task 12). **Plans 2 to 4** (%-only view, AI cap, options) not started. No guest or family approvals until Plans 2 and 3 are live |
+| A. Roles, privacy, options, cost | in review | 11/17 | **Plan 1** live 11/16. **Plan 2** (%-only guest view) built, swept for leaks (46 guest routes), final-reviewed and fixed on `feat/guest-view` in both repos; awaiting Qais's push, merge and guest test (plan Task 13). People/credibility owner-only (Qais 11/17). Ledger: `.superpowers/sdd/2026-11-16-guest-view-plan/progress.md`. **Plans 3–4** not started. No guest or family approvals until Plans 2 and 3 are live |
 | B. Prices and numbers | not started | 11/13 | Bug list captured. Two root causes found: the stock profile refresh has written nothing since 7/22 (confirmed again after the 11/13 nightly run), and `ohlcv_daily` dates are one day early |
 | C. Ideas, tags, sentiment, analysis | not started | 11/12 | Sentiment gauge and parsing ideas added 11/12 |
 | D. Layout and performance | not started | 11/12 | |
 | E. Housekeeping | not started | 11/12 | |
 | F. Research attribution | not started | 11/12 | The parse is done, so this is unblocked |
-| G. Trade story charts | not started | 11/12 | New on 11/12; needs its own design |
+| G. Trade story charts | built, awaiting rollout | 11/25 | Built and final-reviewed on `feat/trade-stories` in both repos (spec `docs/superpowers/specs/2026-11-19-trade-stories-design.md`, plan `docs/superpowers/plans/2026-11-20-trade-stories.md`); awaiting Qais's push, merge and the plan's Rollout steps. Ledger: `.superpowers/sdd/2026-11-20-trade-stories/progress.md` |
 
 Order agreed 11/12: A → B → C → D → G, with E and F slotted in between.
 
@@ -189,6 +189,19 @@ Open points for the design:
 - What the %-only roles see: price levels yes; share counts and $ no.
 - Depends on C1 (ideas linked to tickers correctly) and B1 (correct prices).
 
+**Built 11/20–11/25, awaiting rollout.** Data bugs found and fixed on `feat/trade-stories` along the way:
+- **Databento date shift:** `ohlcv_daily` dates were one day early (migration 081 shifts the stored bars; the
+  collector is fixed).
+- **The 3/27–5/12 price gap:** Databento missed those sessions; Yahoo now gap-fills missing dates (Databento stays
+  canonical, `ON CONFLICT DO NOTHING`), nightly over the last 10 days, plus a price-health check. Crypto symbols are
+  kept out of the Yahoo fill.
+- **Post time vs import time (Task 7):** feed, sentiment and analysis timed messages by `discord_messages.created_at`
+  (the import time); they now read `"timestamp"::timestamptz` (the Discord post time).
+- **PARTIALLY_FILLED orders:** the status filter missed them; stories count `PARTIALLY_FILLED` with
+  `EXECUTED`/`FILLED`/`PARTIAL`, case-insensitively.
+- **Cost-weighted lot return:** a sell's return across several buy lots is weighted by each lot's cost, not a plain
+  average of the lots' returns.
+
 ## Standing rules
 
 - Commit only when Qais says go. Never push or merge for him unless he asks.
@@ -200,7 +213,9 @@ Open points for the design:
 
 ## Inbox (new requests land here first)
 
--
+- **Parked 12/16: AI model findings.** AI stock summaries always use the backup text, and OpenAI calls crash in the
+  local `.venv`. Also worth trying: GPT-6 Luna directly through OpenAI. The Experiential Labs gateway was tested and
+  skipped. Details and next steps: `docs/plans/2026-12-16-model-gateway-evaluation.md`.
 
 ## Checked 11/13 (after the first nightly run since the restart)
 

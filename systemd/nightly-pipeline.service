@@ -30,8 +30,8 @@ ExecStartPre=/usr/bin/test -f /etc/llm-portfolio/llm.env
 # This orchestrates: OHLCV backfill, NLP batch processing, stock profile refresh
 ExecStart=/home/ubuntu/llm-portfolio/.venv/bin/python scripts/nightly_pipeline.py
 
-# Timeout for long-running job (30 minutes max)
-TimeoutStartSec=1800
+# Timeout for the whole run: the step limits add up to about 95 minutes
+TimeoutStartSec=7200
 
 # Logging via journald (view with: journalctl -u nightly-pipeline.service -f)
 StandardOutput=journal

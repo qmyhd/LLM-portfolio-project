@@ -11,9 +11,11 @@ import re
 from datetime import datetime
 from typing import Any, Optional
 
-from fastapi import APIRouter, Query
+from fastapi import APIRouter, Query, Request
 from pydantic import BaseModel
 
+from app.portfolio_total import needs_total, positions_total_value
+from app.privacy import guest_order_filter, opaque_ids, redact, trade_pct, viewer_of
 from src.bucket import BucketQuery, validate_bucket
 from src.db import execute_sql
 
@@ -57,13 +59,14 @@ class Order(BaseModel):
     action: str  # "BUY" or "SELL"
     orderType: str  # "market", "limit", "stop_limit"
     status: str  # "executed", "pending", "cancelled", "rejected"
-    totalQuantity: float
+    totalQuantity: float | None
     executionPrice: float | None = None
     limitPrice: float | None = None
     stopPrice: float | None = None
     timeExecuted: str | None = None  # ISO timestamp
     timePlaced: str | None = None  # ISO timestamp
     notifiedAt: str | None = None  # ISO timestamp
+    tradePct: float | None = None  # filled quantity x execution price, % of the positions total
 
 
 class OrdersResponse(BaseModel):
@@ -75,7 +78,8 @@ class OrdersResponse(BaseModel):
 
 
 @router.get("", response_model=OrdersResponse)
-async def get_orders(
+def get_orders(
+    request: Request,
     limit: int = Query(50, ge=1, le=200, description="Number of orders to return"),
     offset: int = Query(0, ge=0, description="Offset for pagination"),
     status: str | None = Query(
@@ -99,6 +103,7 @@ async def get_orders(
     Returns:
         List of orders with metadata
     """
+    viewer = viewer_of(request)
     try:
         bucket = validate_bucket(bucket)
 
@@ -119,6 +124,12 @@ async def get_orders(
         if ticker:
             conditions.append("UPPER(o.symbol) = UPPER(:ticker)")
             params["ticker"] = ticker
+
+        if not viewer.sees_money:
+            # Non-owners: BUY/SELL stock orders only (never DRIP or option orders), in SQL so
+            # total/hasMore stay consistent. include_drip is ignored for them.
+            conditions.append(guest_order_filter("o"))
+            include_drip = False
 
         if not include_drip:
             conditions.append("UPPER(o.action) IN (:act_0, :act_1, :act_2, :act_3, :act_4, :act_5)")
@@ -159,12 +170,26 @@ async def get_orders(
         has_more = len(orders_data or []) > limit
         orders_list = (orders_data or [])[:limit]
 
+        def _order_size(rd: Any) -> float | None:
+            d = dict(rd._mapping) if hasattr(rd, "_mapping") else dict(rd)
+            px = safe_float_optional(d.get("execution_price"))
+            return safe_float(d.get("filled_quantity")) * px if px else None
+
+        total_value = 0.0
+        if needs_total([(_order_size(r), dict(r._mapping if hasattr(r, "_mapping") else r).get("side")) for r in orders_list]):
+            try:
+                total_value = positions_total_value(bucket)
+            except Exception:
+                logger.warning("Could not compute the positions total for tradePct", exc_info=True)
+
         orders = []
         for row in orders_list:
             row_dict: dict[str, Any] = dict(row._mapping) if hasattr(row, "_mapping") else dict(row)  # type: ignore[arg-type]
             # Guard: replace UUID-like symbols with "Unknown"
             raw_symbol = row_dict["symbol"] or "UNKNOWN"
             symbol = "Unknown" if _UUID_SYMBOL_RE.match(raw_symbol) else raw_symbol
+            filled = safe_float(row_dict.get("filled_quantity"))
+            exec_price = safe_float_optional(row_dict["execution_price"])
             orders.append(
                 Order(
                     brokerageOrderId=str(row_dict["id"]),
@@ -191,6 +216,9 @@ async def get_orders(
                         if row_dict.get("notified")
                         else None
                     ),
+                    tradePct=trade_pct(
+                        filled * exec_price if exec_price else None, total_value, row_dict["side"]
+                    ),
                 )
             )
 
@@ -211,19 +239,22 @@ async def get_orders(
         else:
             total = 0
 
-        return OrdersResponse(
-            orders=orders,
-            total=total,
-            hasMore=has_more,
+        return redact(
+            OrdersResponse(
+                orders=opaque_ids(orders, "brokerageOrderId", viewer),
+                total=total,
+                hasMore=has_more,
+            ),
+            viewer,
         )
 
     except Exception as e:
         logger.error(f"Error fetching orders: {e}")
-        return OrdersResponse(orders=[], total=0, hasMore=False)
+        return redact(OrdersResponse(orders=[], total=0, hasMore=False), viewer)
 
 
 @router.post("/{order_id}/notify")
-async def mark_order_notified(order_id: str):
+def mark_order_notified(order_id: str):
     """
     Mark an order as notified (Discord notification sent).
 

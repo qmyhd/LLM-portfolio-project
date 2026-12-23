@@ -576,3 +576,13 @@ def discord_guard(request, monkeypatch):
     monkeypatch.setattr(approval_alert, "httpx", guard)
     approval_alert._reset_counter()
     yield guard
+
+
+@pytest.fixture(autouse=True)
+def _fresh_positions_total_cache():
+    """The 30 s positions-total cache is process-wide; every test starts and ends without it."""
+    from app.portfolio_total import clear_total_cache
+
+    clear_total_cache()
+    yield
+    clear_total_cache()

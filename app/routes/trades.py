@@ -16,9 +16,20 @@ from collections import defaultdict
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
-from fastapi import APIRouter, Path, Query
+from fastapi import APIRouter, Path, Query, Request
 from pydantic import BaseModel, Field
 
+from app.portfolio_total import needs_total, positions_total_value
+from app.privacy import (
+    guest_activity_clause,
+    guest_order_filter,
+    OPTION_DESC_MARKERS,
+    opaque_ids,
+    redact,
+    trade_pct,
+    viewer_of,
+)
+from app.price_round import round_price
 from src.bucket import BucketQuery, bucket_filter_sql, validate_bucket
 from src.db import execute_sql
 
@@ -62,8 +73,8 @@ class EnrichedTrade(BaseModel):
     type: str  # BUY, SELL, DIVIDEND, etc. (maps from DB side/action)
     price: float | None = None
     units: float | None = None
-    amount: float = 0.0
-    fee: float = 0.0
+    amount: float | None = 0.0
+    fee: float | None = 0.0
     tradeDate: str | None = None  # ISO timestamp
     source: str  # "activity" or "order"
     description: str | None = None
@@ -80,6 +91,9 @@ class EnrichedTrade(BaseModel):
     realizedPnlPct: float | None = None  # For SELL: percentage gain/loss
     unrealizedPnl: float | None = None  # For BUY: (currentPrice - avgCost) * units
     unrealizedPnlPct: float | None = None  # For BUY: percentage gain/loss
+
+    # Trade size as a percentage of the positions total (sent to every role)
+    tradePct: float | None = None
 
 
 class TradesResponse(BaseModel):
@@ -184,8 +198,8 @@ def _build_position_map(rows: list) -> dict[str, dict]:
         cp = data["current_price"]
         result[sym] = {
             "quantity": qty,
-            "avg_cost": round(avg_cost, 4),
-            "current_price": round(cp, 4),
+            "avg_cost": avg_cost,  # unrounded: P/L is derived from it; rounded when sent
+            "current_price": cp,
             "market_value": round(qty * cp, 2),
         }
 
@@ -211,14 +225,7 @@ def _trade_sort_key(t: dict) -> str:
 # Without this filter, every option contract gets credited to the
 # underlying's running stock basis as 1 share at the contract premium,
 # tanking qty_held and producing nonsensical realized P/L.
-_OPTION_DESC_MARKERS = (
-    "LONG CALL",
-    "SHORT CALL",
-    "LONG PUT",
-    "SHORT PUT",
-    "(OPEN)",
-    "(CLOSE)",
-)
+_OPTION_DESC_MARKERS = OPTION_DESC_MARKERS
 
 
 def _is_option_row(trade: dict) -> bool:
@@ -230,6 +237,29 @@ def _is_option_row(trade: dict) -> bool:
     if not desc:
         return False
     return any(marker in desc for marker in _OPTION_DESC_MARKERS)
+
+
+def _drop_option_rows(rows: list[dict], viewer: Any) -> list[dict]:
+    """Second layer for non-owners: drop rows whose description text marks an option contract."""
+    if viewer.sees_money:
+        return rows
+    return [r for r in rows if not _is_option_row(r)]
+
+
+def _safe_positions_total(bucket: str | None) -> float:
+    """The positions total for `tradePct`; 0.0 (so `tradePct` is None) when it can't be computed."""
+    try:
+        return positions_total_value(bucket)
+    except Exception:
+        logger.warning("Could not compute the positions total for tradePct", exc_info=True)
+        return 0.0
+
+
+def _page_total(bucket: str | None, page: list[dict]) -> float:
+    """The positions total, fetched only when a row on the page needs it."""
+    if not needs_total([(_safe_float_optional(t.get("amount")), t.get("side")) for t in page]):
+        return 0.0
+    return _safe_positions_total(bucket)
 
 
 def _compute_historical_basis(trades: list[dict]) -> None:
@@ -309,6 +339,7 @@ def _enrich_trade(
     trade: dict,
     position_map: dict[str, dict],
     total_portfolio_value: float,
+    trade_total: float | None = None,
 ) -> EnrichedTrade:
     """Enrich a raw trade dict with position + P/L data.
 
@@ -380,15 +411,15 @@ def _enrich_trade(
         tradeDate=str(trade["executed_at"]) if trade.get("executed_at") else None,
         source=trade.get("source", "unknown"),
         description=trade.get("description"),
-        currentPrice=round(current_price, 2) if current_price and not is_option else None,
+        currentPrice=round_price(current_price) if current_price and not is_option else None,
         # On option rows, the underlying's avg_cost is misleading — omit.
         avgCost=(
             None
             if is_option
             else (
-                round(historical_basis, 2)
+                round_price(historical_basis)
                 if historical_basis is not None
-                else (round(avg_cost, 2) if avg_cost else None)
+                else (round_price(avg_cost) if avg_cost else None)
             )
         ),
         totalShares=round(total_shares, 4) if total_shares and not is_option else None,
@@ -398,6 +429,7 @@ def _enrich_trade(
         realizedPnlPct=realized_pnl_pct,
         unrealizedPnl=unrealized_pnl,
         unrealizedPnlPct=unrealized_pnl_pct,
+        tradePct=trade_pct(_safe_float_optional(trade.get("amount")), trade_total, side),
     )
 
 
@@ -449,7 +481,8 @@ def _merge_and_dedup(
 # ---------------------------------------------------------------------------
 
 @router.get("/stocks/{ticker}/trades", response_model=TradesResponse)
-async def get_stock_trades(
+def get_stock_trades(
+    request: Request,
     ticker: str = Path(..., description="Stock ticker symbol"),
     limit: int = Query(50, ge=1, le=200, description="Number of trades to return"),
     offset: int = Query(0, ge=0, description="Offset for pagination"),
@@ -467,6 +500,10 @@ async def get_stock_trades(
     symbol = ticker.strip().upper()
     bucket = validate_bucket(bucket)
     bucket_clause, bucket_params = bucket_filter_sql(bucket, alias="acc")
+    viewer = viewer_of(request)
+    # Non-owners: allowed types and no options, in SQL so total/offset stay consistent.
+    guest_act, guest_params = ("", {}) if viewer.sees_money else guest_activity_clause("a")
+    guest_ord = "" if viewer.sees_money else f"AND {guest_order_filter('o')}"
     # Historical-basis computation needs the *full* per-symbol trade history,
     # not just the paginated window. 5000 is a generous ceiling for any
     # realistic retail trader; if anyone has more than that on a single
@@ -491,11 +528,17 @@ async def get_stock_trades(
             JOIN accounts acc ON acc.id = a.account_id
             WHERE UPPER(a.symbol) = :symbol
               AND COALESCE(acc.connection_status, 'connected') != 'deleted'
+              {guest_act}
               {bucket_clause}
             ORDER BY a.trade_date DESC
             LIMIT :fetch_limit
             """,
-            params={"symbol": symbol, "fetch_limit": HISTORICAL_FETCH_LIMIT, **bucket_params},
+            params={
+                "symbol": symbol,
+                "fetch_limit": HISTORICAL_FETCH_LIMIT,
+                **bucket_params,
+                **guest_params,
+            },
             fetch_results=True,
         ) or []
 
@@ -524,6 +567,7 @@ async def get_stock_trades(
               AND o.status IN ('EXECUTED', 'FILLED')
               AND o.time_executed IS NOT NULL
               AND COALESCE(acc.connection_status, 'connected') != 'deleted'
+              {guest_ord}
               {bucket_clause}
             ORDER BY o.time_executed DESC
             LIMIT :fetch_limit
@@ -538,8 +582,10 @@ async def get_stock_trades(
             rd["source"] = "order"
             orders.append(rd)
 
-        # 3. Merge and deduplicate
-        merged = _merge_and_dedup(activities, orders)
+        # 3. Merge and deduplicate (non-owners: description-text option check as a second layer)
+        merged = _merge_and_dedup(
+            _drop_option_rows(activities, viewer), _drop_option_rows(orders, viewer)
+        )
         total = len(merged)
 
         # 3b. Compute historical (weighted-avg-at-time) cost basis for each
@@ -590,20 +636,27 @@ async def get_stock_trades(
         total_portfolio_value = _compute_total_portfolio_value(all_position_map)
 
         # 6. Enrich trades
+        trade_total = _page_total(bucket, page)
         enriched = [
-            _enrich_trade(t, position_map, total_portfolio_value)
+            _enrich_trade(t, position_map, total_portfolio_value, trade_total)
             for t in page
         ]
 
-        return TradesResponse(ticker=symbol, trades=enriched, total=total)
+        return redact(
+            TradesResponse(
+                ticker=symbol, trades=opaque_ids(enriched, "id", viewer), total=total
+            ),
+            viewer,
+        )
 
     except Exception as e:
         logger.error(f"Error fetching trades for {symbol}: {e}", exc_info=True)
-        return TradesResponse(ticker=symbol, trades=[], total=0)
+        return redact(TradesResponse(ticker=symbol, trades=[], total=0), viewer)
 
 
 @router.get("/trades/recent", response_model=RecentTradesResponse)
-async def get_recent_trades(
+def get_recent_trades(
+    request: Request,
     limit: int = Query(20, ge=1, le=100, description="Number of recent trades"),
     days: int = Query(30, ge=1, le=365, description="Lookback window in days"),
     types: str | None = Query(
@@ -625,10 +678,15 @@ async def get_recent_trades(
     the feed to a single strategy bucket. Pass ``?types=all`` to include
     dividends, fees, splits etc. — useful for the dedicated Activity page.
     """
+    viewer = viewer_of(request)
     try:
         cutoff = (datetime.now(UTC) - timedelta(days=days)).strftime("%Y-%m-%d")
         bucket = validate_bucket(bucket)
         bucket_clause, bucket_params = bucket_filter_sql(bucket, alias="acc")
+        # Non-owners: allowed types and no options, in SQL so total stays consistent. A
+        # request for a hidden type (or types=all) just returns the allowed rows that match.
+        guest_act, guest_params = ("", {}) if viewer.sees_money else guest_activity_clause("a")
+        guest_ord = "" if viewer.sees_money else f"AND {guest_order_filter('o')}"
 
         # Parse the types filter. 'all' or empty list (after splitting) means
         # no activity_type restriction. Default to BUY,SELL for back-compat
@@ -688,11 +746,18 @@ async def get_recent_trades(
               AND a.symbol IS NOT NULL
               {type_filter_sql}
               AND COALESCE(acc.connection_status, 'connected') != 'deleted'
+              {guest_act}
               {bucket_clause}
             ORDER BY a.trade_date DESC
             LIMIT :fetch_limit
             """,
-            params={"cutoff": cutoff, "fetch_limit": limit + 100, **bucket_params, **type_params},
+            params={
+                "cutoff": cutoff,
+                "fetch_limit": limit + 100,
+                **bucket_params,
+                **type_params,
+                **guest_params,
+            },
             fetch_results=True,
         ) or []
 
@@ -724,6 +789,7 @@ async def get_recent_trades(
               AND o.time_executed IS NOT NULL
               {order_type_filter_sql}
               AND COALESCE(acc.connection_status, 'connected') != 'deleted'
+              {guest_ord}
               {bucket_clause}
             ORDER BY o.time_executed DESC
             LIMIT :fetch_limit
@@ -744,7 +810,9 @@ async def get_recent_trades(
             orders.append(rd)
 
         # 3. Merge and deduplicate
-        merged = _merge_and_dedup(activities, orders)
+        merged = _merge_and_dedup(
+            _drop_option_rows(activities, viewer), _drop_option_rows(orders, viewer)
+        )
 
         # 3b. Annotate each trade with its weighted-avg basis at the moment
         #     it occurred. Without this, `_enrich_trade` falls back to the
@@ -777,11 +845,12 @@ async def get_recent_trades(
                   AND UPPER(a.symbol) IN ({placeholders})
                   AND UPPER(a.activity_type) IN ('BUY', 'SELL')
                   AND COALESCE(acc.connection_status, 'connected') != 'deleted'
+                  {guest_act}
                   {bucket_clause}
                 ORDER BY a.trade_date ASC
                 LIMIT 5000
                 """,
-                params={"cutoff": cutoff, **sym_params, **bucket_params},
+                params={"cutoff": cutoff, **sym_params, **bucket_params, **guest_params},
                 fetch_results=True,
             ) or []
             history_for_basis: list[dict] = []
@@ -789,6 +858,7 @@ async def get_recent_trades(
                 rd = _row_to_dict(row)
                 rd["source"] = "activity"
                 history_for_basis.append(rd)
+            history_for_basis = _drop_option_rows(history_for_basis, viewer)
             # Walk the full history (older + current window). The function
             # annotates `basis_at_trade` in-place on the merged dicts that
             # belong to `merged`.
@@ -818,13 +888,17 @@ async def get_recent_trades(
         total_portfolio_value = _compute_total_portfolio_value(position_map)
 
         # 6. Enrich trades
+        trade_total = _page_total(bucket, page)
         enriched = [
-            _enrich_trade(t, position_map, total_portfolio_value)
+            _enrich_trade(t, position_map, total_portfolio_value, trade_total)
             for t in page
         ]
 
-        return RecentTradesResponse(trades=enriched, total=total)
+        return redact(
+            RecentTradesResponse(trades=opaque_ids(enriched, "id", viewer), total=total),
+            viewer,
+        )
 
     except Exception as e:
         logger.error(f"Error fetching recent trades: {e}", exc_info=True)
-        return RecentTradesResponse(trades=[], total=0)
+        return redact(RecentTradesResponse(trades=[], total=0), viewer)

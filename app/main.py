@@ -26,6 +26,7 @@ from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timezone
 
 from fastapi import Depends, FastAPI, Request
+from fastapi.concurrency import run_in_threadpool
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
@@ -47,9 +48,12 @@ from app.routes import (
     search,
     sentiment,
     stocks,
+    trade_review,
+    trade_story,
     trades,
     users,
     videos,
+    vitals,
     watchlist,
     webhook,
 )
@@ -181,6 +185,24 @@ app.include_router(
     tags=["Orders"],
     dependencies=[Depends(require_api_key), Depends(enforce_access)],
 )
+app.include_router(
+    trade_story.router,
+    prefix="/stocks",
+    tags=["Trade Story"],
+    dependencies=[Depends(require_api_key), Depends(enforce_access)],
+)
+app.include_router(
+    vitals.router,
+    prefix="/stocks",
+    tags=["Vitals"],
+    dependencies=[Depends(require_api_key), Depends(enforce_access)],
+)
+app.include_router(
+    trade_review.router,
+    tags=["Trade Review"],
+    dependencies=[Depends(require_api_key), Depends(enforce_access)],
+)
+# trade_story is mounted before stocks so /stocks/{ticker}/story is matched first
 app.include_router(
     stocks.router,
     prefix="/stocks",
@@ -319,7 +341,7 @@ async def health_check():
     try:
         from src.db import healthcheck
 
-        db_healthy = healthcheck()
+        db_healthy = await run_in_threadpool(healthcheck)
     except Exception as e:
         logger.warning(f"Health check database error: {e}")
 

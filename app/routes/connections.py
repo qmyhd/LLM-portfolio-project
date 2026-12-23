@@ -53,7 +53,7 @@ class BucketUpdateResponse(BaseModel):
 
 
 @router.get("", response_model=ConnectionsResponse)
-async def list_connections():
+def list_connections():
     """List all brokerage connections with their status and strategy bucket."""
     rows = execute_sql(
         """
@@ -84,7 +84,7 @@ async def list_connections():
 
 
 @router.patch("/{account_id}/bucket", response_model=BucketUpdateResponse)
-async def update_account_bucket(
+def update_account_bucket(
     account_id: str = Path(..., description="Account ID to update"),
     payload: BucketUpdateRequest = Body(...),
 ):

@@ -17,11 +17,12 @@ from datetime import datetime
 from typing import Any, Optional
 from uuid import UUID
 
-from fastapi import APIRouter, HTTPException, Path, Query
+from fastapi import APIRouter, HTTPException, Path, Query, Request
 from openai import OpenAI
 from pydantic import BaseModel, Field
 from sqlalchemy import text
 
+from app.privacy import guest_human_message_clause, redact, viewer_of
 from src.db import execute_sql, transaction
 from src.discord_ingest import compute_content_hash
 from src.retry_utils import hardened_retry
@@ -52,7 +53,7 @@ class IdeaOut(BaseModel):
     authorId: str | None = None
     platformMessageId: str | None = None
     threadKey: str | None = None
-    sourceMetadata: dict[str, Any] = Field(default_factory=dict)
+    sourceMetadata: dict[str, Any] | None = Field(default_factory=dict)
     reviewStatus: str = "unreviewed"
     reviewNotes: str | None = None
     attributedPersonId: int | None = None
@@ -286,6 +287,12 @@ def _row_to_idea(row) -> IdeaOut:
     )
 
 
+# Sources a non-owner may list: the owner's own notes and Discord notes. Imports of other
+# people's messages (iMessage, X, Twitter) and transcripts stay owner-only, filtered in SQL
+# so `total` matches the rows.
+GUEST_IDEA_SOURCES = ("manual", "discord")
+GUEST_IDEA_SQL = "source IN ('manual', 'discord')"
+
 _VALID_SOURCES = {"discord", "manual", "transcribe", "imessage", "twitter", "x"}
 _VALID_STATUSES = {"draft", "refined", "archived"}
 _VALID_REVIEW_STATUSES = {"unreviewed", "reviewed", "needs_review"}
@@ -307,7 +314,8 @@ def _idea_select_columns() -> str:
 # ---------------------------------------------------------------------------
 
 @router.get("", response_model=IdeasListResponse)
-async def list_ideas(
+def list_ideas(
+    request: Request,
     symbol: str | None = Query(None, description="Filter by primary symbol"),
     tag: str | None = Query(None, description="Filter by tag"),
     source: str | None = Query(None, description="Filter by source"),
@@ -320,6 +328,7 @@ async def list_ideas(
     offset: int = Query(0, ge=0),
 ):
     """Get paginated ideas with optional filters."""
+    viewer = viewer_of(request)
     try:
         # Build dynamic WHERE clauses
         conditions = []
@@ -346,9 +355,11 @@ async def list_ideas(
                 raise HTTPException(status_code=400, detail=f"Invalid review status: {review_status}")
             conditions.append("review_status = :review_status")
             params["review_status"] = review_status
-        if thread_key:
+        if thread_key and viewer.sees_money:  # a thread key identifies an imported conversation
             conditions.append("thread_key = :thread_key")
             params["thread_key"] = thread_key
+        if not viewer.sees_money:
+            conditions.append(GUEST_IDEA_SQL)
         if attribution_kind:
             if attribution_kind not in _VALID_ATTRIBUTION_KINDS:
                 raise HTTPException(status_code=400, detail=f"Invalid attribution kind: {attribution_kind}")
@@ -381,7 +392,9 @@ async def list_ideas(
         ideas_list = [_row_to_idea(row) for row in (rows or [])[:limit]]
         has_more = len(rows or []) > limit
 
-        return IdeasListResponse(ideas=ideas_list, total=total, hasMore=has_more)
+        return redact(
+            IdeasListResponse(ideas=ideas_list, total=total, hasMore=has_more), viewer
+        )
 
     except HTTPException:
         raise
@@ -391,7 +404,8 @@ async def list_ideas(
 
 
 @router.get("/timeline", response_model=TimelineResponse)
-async def ideas_timeline(
+def ideas_timeline(
+    request: Request,
     source: str | None = Query(None),
     thread_key: str | None = Query(None),
     author: str | None = Query(None),
@@ -406,9 +420,12 @@ async def ideas_timeline(
             raise HTTPException(status_code=400, detail=f"Invalid source: {source}")
         conditions.append("source = :source")
         params["source"] = source
-    if thread_key:
+    viewer = viewer_of(request)
+    if thread_key and viewer.sees_money:
         conditions.append("thread_key = :thread_key")
         params["thread_key"] = thread_key
+    if not viewer.sees_money:
+        conditions.append(GUEST_IDEA_SQL)
     if author:
         conditions.append("author ILIKE :author")
         params["author"] = author
@@ -427,11 +444,14 @@ async def ideas_timeline(
         params=params,
         fetch_results=True,
     ) or []
-    return TimelineResponse(ideas=[_row_to_idea(row) for row in rows], total=len(rows))
+    return redact(
+        TimelineResponse(ideas=[_row_to_idea(row) for row in rows], total=len(rows)),
+        viewer_of(request),
+    )
 
 
 @router.post("/import/messages", response_model=ImportMessagesResponse, status_code=201)
-async def import_messages(body: ImportMessagesRequest):
+def import_messages(body: ImportMessagesRequest):
     """Import iMessage/X-style timeline messages into the unified ideas store."""
     if body.source not in {"imessage", "twitter", "x"}:
         raise HTTPException(status_code=400, detail="Import source must be imessage, twitter, or x")
@@ -497,7 +517,8 @@ async def import_messages(body: ImportMessagesRequest):
 
 
 @router.get("/discord-parsed", response_model=ParsedIdeasListResponse)
-async def list_discord_parsed_ideas(
+def list_discord_parsed_ideas(
+    request: Request,
     review_status: str | None = Query(None, description="Filter by review status"),
     symbol: str | None = Query(None, description="Filter by primary or secondary symbol"),
     label: str | None = Query(None, description="Filter by NLP label"),
@@ -508,7 +529,11 @@ async def list_discord_parsed_ideas(
     """List parsed Discord ideas with their source message, for the review queue."""
     conditions: list[str] = []
     params: dict = {"limit": limit, "offset": offset}
+    guest = not viewer_of(request).sees_money
 
+    if guest:
+        # Non-owners see only ideas parsed from human-written messages (no bot fills).
+        conditions.append(guest_human_message_clause("dm"))
     if review_status:
         if review_status not in _VALID_REVIEW_STATUSES:
             raise HTTPException(status_code=400, detail=f"Invalid review status: {review_status}")
@@ -524,10 +549,11 @@ async def list_discord_parsed_ideas(
         conditions.append("COALESCE(dpi.is_noise, false) = false")
 
     where_clause = (" WHERE " + " AND ".join(conditions)) if conditions else ""
+    count_join = " LEFT JOIN discord_messages dm ON dm.message_id = dpi.message_id" if guest else ""
 
     try:
         count_rows = execute_sql(
-            f"SELECT COUNT(*) FROM discord_parsed_ideas dpi{where_clause}",
+            f"SELECT COUNT(*) FROM discord_parsed_ideas dpi{count_join}{where_clause}",
             params={k: v for k, v in params.items() if k not in ("limit", "offset")},
             fetch_results=True,
         )
@@ -542,7 +568,7 @@ async def list_discord_parsed_ideas(
                    dpi.attributed_person_id, dpi.thesis_bucket, dpi.filing_type,
                    dpi.filing_period, dpi.institution_name,
                    dm.content AS message_content, dm.author AS message_author,
-                   dm.channel AS message_channel, dm.created_at AS message_created_at
+                   dm.channel AS message_channel, dm."timestamp"::timestamptz AS message_created_at
             FROM discord_parsed_ideas dpi
             LEFT JOIN discord_messages dm ON dm.message_id = dpi.message_id
             {where_clause}
@@ -584,7 +610,7 @@ async def list_discord_parsed_ideas(
                     messageCreatedAt=str(rd["message_created_at"]) if rd.get("message_created_at") else None,
                 )
             )
-        return ParsedIdeasListResponse(items=items, total=total)
+        return redact(ParsedIdeasListResponse(items=items, total=total), viewer_of(request))
     except HTTPException:
         raise
     except Exception:
@@ -593,7 +619,7 @@ async def list_discord_parsed_ideas(
 
 
 @router.put("/discord-parsed/{parsed_id}/curation", response_model=ParsedIdeaCurationResponse)
-async def curate_discord_parsed_idea(
+def curate_discord_parsed_idea(
     parsed_id: UUID = Path(...),
     body: ParsedIdeaCurationRequest = ...,
 ):
@@ -653,7 +679,7 @@ async def curate_discord_parsed_idea(
 
 
 @router.post("", response_model=IdeaOut, status_code=201)
-async def create_idea(request: CreateIdeaRequest):
+def create_idea(request: CreateIdeaRequest):
     """Create a new idea."""
     if not request.content.strip():
         raise HTTPException(status_code=400, detail="Content cannot be empty")
@@ -726,7 +752,7 @@ async def create_idea(request: CreateIdeaRequest):
 
 
 @router.put("/{idea_id}", response_model=IdeaOut)
-async def update_idea(
+def update_idea(
     idea_id: UUID = Path(...),
     request: UpdateIdeaRequest = ...,
 ):
@@ -815,7 +841,7 @@ async def update_idea(
 
 
 @router.delete("/{idea_id}", status_code=204)
-async def delete_idea(idea_id: UUID = Path(...)):
+def delete_idea(idea_id: UUID = Path(...)):
     """Delete an idea."""
     try:
         # Check existence first
@@ -1088,20 +1114,28 @@ def refine_idea(
 
 
 @router.get("/{idea_id}/context", response_model=IdeaContextResponse)
-async def get_idea_context(
+def get_idea_context(
+    request: Request,
     idea_id: str = Path(..., description="Idea UUID"),
     context_window: int = Query(5, ge=1, le=20, description="Messages before/after parent"),
 ):
     """Get idea with parent Discord message and surrounding context."""
     # 1. Fetch the idea
+    guest_src = "" if viewer_of(request).sees_money else f" AND {GUEST_IDEA_SQL}"
     idea_rows = execute_sql(
-        "SELECT * FROM user_ideas WHERE id = :id",
+        f"SELECT * FROM user_ideas WHERE id = :id{guest_src}",
         params={"id": idea_id}, fetch_results=True,
     )
     if not idea_rows:
         raise HTTPException(status_code=404, detail="Idea not found")
 
     idea = _row_to_idea(idea_rows[0])
+    guest = not viewer_of(request).sees_money
+    if guest:
+        human = guest_human_message_clause("dm")
+        dm_alias, parent_guest, ctx_guest = " dm", f" AND {human}", f"\n                   AND {human}"
+    else:
+        dm_alias, parent_guest, ctx_guest = "", "", ""
 
     # 2. Fetch parent message
     parent_msg = None
@@ -1110,9 +1144,12 @@ async def get_idea_context(
     if idea.originMessageId:
         msg_rows = execute_sql(
             "SELECT message_id, content, author, timestamp, channel "
-            "FROM discord_messages WHERE message_id = :msg_id",
+            f"FROM discord_messages{dm_alias} WHERE message_id = :msg_id{parent_guest}",
             params={"msg_id": idea.originMessageId}, fetch_results=True,
         )
+        if not msg_rows and guest:
+            # Bot-written or missing source message: same answer as an unknown idea.
+            raise HTTPException(status_code=404, detail="Idea not found")
         if msg_rows:
             mr = dict(msg_rows[0]._mapping)
             parent_msg = ContextMessage(
@@ -1126,16 +1163,16 @@ async def get_idea_context(
 
             # 3. Fetch surrounding messages from same channel
             ctx_rows = execute_sql(
-                """
+                f"""
                 (SELECT message_id, content, author, timestamp, channel
-                 FROM discord_messages
-                 WHERE channel = :channel AND timestamp <= :ts
+                 FROM discord_messages{dm_alias}
+                 WHERE channel = :channel AND timestamp <= :ts{ctx_guest}
                  ORDER BY timestamp DESC
                  LIMIT :before)
                 UNION ALL
                 (SELECT message_id, content, author, timestamp, channel
-                 FROM discord_messages
-                 WHERE channel = :channel AND timestamp > :ts
+                 FROM discord_messages{dm_alias}
+                 WHERE channel = :channel AND timestamp > :ts{ctx_guest}
                  ORDER BY timestamp ASC
                  LIMIT :after)
                 ORDER BY timestamp ASC
@@ -1159,8 +1196,11 @@ async def get_idea_context(
                     isParent=cd["message_id"] == idea.originMessageId,
                 ))
 
-    return IdeaContextResponse(
-        idea=idea,
-        parentMessage=parent_msg,
-        contextMessages=context_msgs,
+    return redact(
+        IdeaContextResponse(
+            idea=idea,
+            parentMessage=parent_msg,
+            contextMessages=context_msgs,
+        ),
+        viewer_of(request),
     )

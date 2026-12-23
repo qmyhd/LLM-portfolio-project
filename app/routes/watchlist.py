@@ -12,7 +12,8 @@ from typing import Optional
 from fastapi import APIRouter, Query
 from pydantic import BaseModel
 
-from src.db import execute_sql
+from app.price_round import round_price
+from src.db import execute_sql, row_to_dict
 from src.market_data_service import _CRYPTO_SYMBOLS
 from src.price_service import (
     get_latest_close,
@@ -58,7 +59,7 @@ class ValidationResponse(BaseModel):
 
 
 @router.get("", response_model=WatchlistResponse)
-async def get_watchlist_prices(
+def get_watchlist_prices(
     tickers: str = Query("", description="Comma-separated list of ticker symbols"),
 ):
     """
@@ -119,8 +120,8 @@ async def get_watchlist_prices(
         items.append(
             WatchlistItem(
                 symbol=symbol,
-                price=round(price, 2),
-                change=round(change, 2),
+                price=round_price(price),
+                change=round_price(change),
                 changePercent=round(change_pct, 2),
                 volume=int(vd.get("volume") or 0),
                 updatedAt=vd.get("latest_date"),
@@ -167,7 +168,7 @@ def _batch_fetch_volume_and_date(symbols: list[str]) -> dict[str, dict]:
 
 
 @router.post("/validate", response_model=ValidationResponse)
-async def validate_ticker(request: ValidationRequest):
+def validate_ticker(request: ValidationRequest):
     """
     Validate a ticker symbol exists in the database.
 
@@ -196,13 +197,13 @@ async def validate_ticker(request: ValidationRequest):
             return ValidationResponse(
                 ticker=ticker,
                 valid=True,
-                message=f"Valid symbol: {result[0].get('description', ticker)}",
+                message=f"Valid symbol: {row_to_dict(result[0]).get('description') or ticker}",
             )
 
         # Also check symbol_aliases table
         alias_result = execute_sql(
             """
-            SELECT canonical_symbol
+            SELECT ticker AS canonical_symbol
             FROM symbol_aliases
             WHERE UPPER(alias) = :ticker
             LIMIT 1
@@ -212,7 +213,7 @@ async def validate_ticker(request: ValidationRequest):
         )
 
         if alias_result and len(alias_result) > 0:
-            canonical = alias_result[0]["canonical_symbol"]
+            canonical = row_to_dict(alias_result[0])["canonical_symbol"]
             return ValidationResponse(
                 ticker=canonical,
                 valid=True,

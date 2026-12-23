@@ -15,6 +15,7 @@ import uuid
 from dataclasses import dataclass
 
 from fastapi import Request
+from fastapi.concurrency import run_in_threadpool
 
 from app.auth import is_auth_disabled
 from src.db import execute_sql
@@ -73,6 +74,15 @@ def invalidate_viewer(user_id: str | None = None) -> None:
             _cache.pop(user_id, None)
 
 
+def _cached_role(user_id: str) -> str | None:
+    """The cached role for `user_id` when fresh, else None. Never touches the database."""
+    with _cache_lock:
+        hit = _cache.get(user_id)
+        if hit and _now() - hit[0] < VIEWER_CACHE_SECONDS:
+            return hit[1]
+    return None
+
+
 def _lookup_role(user_id: str) -> str | None:
     """Return the user's role (pending when unknown/invalid), or None on DB error."""
     now = _now()
@@ -120,7 +130,11 @@ async def resolve_viewer(request: Request) -> Viewer:
     except ValueError:
         return PENDING_VIEWER
 
-    role = _lookup_role(user_id)
+    # A cache hit is a dict lookup, so it stays on the event loop. A miss does a blocking
+    # SQL read: run it in the threadpool so a slow database can't stall every request.
+    role = _cached_role(user_id)
+    if role is None:
+        role = await run_in_threadpool(_lookup_role, user_id)
     if role is None:
         return PENDING_VIEWER
     return Viewer(user_id, role)

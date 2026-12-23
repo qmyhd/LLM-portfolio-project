@@ -15,14 +15,37 @@ import re
 from datetime import date, datetime, timedelta
 from typing import Any, Optional
 
-from fastapi import APIRouter, HTTPException, Path, Query
+from fastapi import APIRouter, HTTPException, Path, Query, Request
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 
+from app.portfolio_total import (
+    equity_by_symbol,
+    fetch_price_inputs,
+    needs_total,
+    positions_total_value,
+    positions_where,
+)
+from app.privacy import (
+    guest_activity_clause,
+    guest_human_message_clause,
+    guest_order_filter,
+    opaque_ids,
+    redact,
+    trade_pct,
+    viewer_of,
+)
 from src.bucket import BucketQuery, bucket_filter_sql, validate_bucket
-from src.db import execute_sql
-from src.market_data_service import _CRYPTO_SYMBOLS
-from src.price_service import get_latest_close, get_ohlcv, get_previous_close
+from app.price_round import round_price
+from src.db import execute_sql, row_to_dict
+from src.sql_clauses import sentiment_source_clause
+from src.market_data_service import _CRYPTO_SYMBOLS, get_realtime_quotes_batch
+from src.price_service import (
+    get_latest_close,
+    get_latest_closes_batch,
+    get_ohlcv,
+    get_previous_close,
+)
 
 logger = logging.getLogger(__name__)
 router = APIRouter()
@@ -54,7 +77,7 @@ def _safe_float_optional(value: Any) -> float | None:
 # ---------------------------------------------------------------------------
 # Ticker validation helper
 # ---------------------------------------------------------------------------
-_TICKER_RE = re.compile(r"^[A-Z]{1,6}(\.[A-Z]+)?$")
+_TICKER_RE = re.compile(r"^[A-Z0-9]{1,10}([.\-][A-Z0-9]{1,5})?$")
 
 
 def _validate_ticker(raw: str) -> str:
@@ -102,6 +125,10 @@ class StockProfileCurrent(BaseModel):
     buyOrdersCount: int = 0
     sellOrdersCount: int = 0
     avgOrderSize: float | None = None
+    # Whole-portfolio view, sent to every role: held across all accounts (no bucket filter)
+    # and that ticker's share of the positions total, in percent.
+    held: bool = False
+    positionWeightPct: float | None = None
     firstTradeDate: str | None = None
     lastTradeDate: str | None = None
 
@@ -115,6 +142,7 @@ class StockProfileCurrent(BaseModel):
     bullishMentionPct: float | None = None
     bearishMentionPct: float | None = None
     neutralMentionPct: float | None = None
+    mixedMentionPct: float | None = None  # new in addition to the three above; all four sum to 100
     firstMentionedAt: str | None = None
     lastMentionedAt: str | None = None
 
@@ -146,7 +174,7 @@ class PriceLevel(BaseModel):
 class StockIdea(BaseModel):
     """Trading idea from Discord messages (matches api.ts StockIdea)."""
 
-    id: int
+    id: str  # discord_parsed_ideas.id is a uuid
     messageId: str
     primarySymbol: str
     symbols: list[str] = Field(default_factory=list)
@@ -209,7 +237,7 @@ class ChartOrder(BaseModel):
     date: str
     action: str  # BUY or SELL
     price: float
-    quantity: float
+    quantity: float | None
 
 
 class OHLCVSeries(BaseModel):
@@ -232,9 +260,10 @@ class StockActivity(BaseModel):
     tradeDate: str | None = None
     price: float | None = None
     units: float | None = None
-    amount: float = 0.0
-    fee: float = 0.0
+    amount: float | None = 0.0
+    fee: float | None = 0.0
     description: str | None = None
+    tradePct: float | None = None
 
 
 class StockActivitiesResponse(BaseModel):
@@ -245,8 +274,45 @@ class StockActivitiesResponse(BaseModel):
     total: int
 
 
+def _position_weight(symbol: str) -> tuple[bool, float | None]:
+    """(held, weight in percent) for a ticker across all accounts, no bucket filter.
+
+    Same position rows, price cascade and total as `GET /portfolio`, so the weight equals
+    that route's `portfolioDiversity` for the ticker. Weight is None when not held or when
+    the total is 0 (or cannot be computed).
+    """
+    where, params = positions_where(None)
+    rows = execute_sql(
+        f"""
+        SELECT p.symbol, p.quantity, p.average_buy_price as average_cost,
+               p.price as snaptrade_price
+        FROM positions p
+        WHERE {where} AND UPPER(p.symbol) = :sym
+        """,
+        params={**params, "sym": symbol},
+        fetch_results=True,
+    )
+    position_rows = [dict(r._mapping) if hasattr(r, "_mapping") else dict(r) for r in rows or []]
+    if not position_rows:
+        return False, None
+    try:
+        prices_map, _, yf_quotes = fetch_price_inputs(
+            [r["symbol"] for r in position_rows],
+            latest_closes=get_latest_closes_batch,
+            previous_closes=None,
+            realtime_quotes=get_realtime_quotes_batch,
+        )
+        equity = round(sum(equity_by_symbol(position_rows, prices_map, yf_quotes).values()), 2)
+        total = positions_total_value(None)
+    except Exception:
+        logger.warning("Could not compute the position weight for %s", symbol, exc_info=True)
+        return True, None
+    return True, (round(equity / total * 100, 2) if total else None)
+
+
 @router.get("/{ticker}", response_model=StockProfileCurrent)
-async def get_stock_profile(
+def get_stock_profile(
+    request: Request,
     ticker: str = Path(..., description="Stock ticker symbol"),
     bucket: str | None = BucketQuery,
 ):
@@ -263,6 +329,9 @@ async def get_stock_profile(
     symbol = _validate_ticker(ticker)
     bucket = validate_bucket(bucket)
     bucket_clause, bucket_params = bucket_filter_sql(bucket, alias="acc")
+    viewer = viewer_of(request)
+    # Non-owners count only what they may see as orders: stock BUY and SELL, no options.
+    order_guest_clause = "" if viewer.sees_money else f"AND {guest_order_filter('o')}"
 
     try:
         # ---- 1. Current / previous close -----------------------------------
@@ -343,10 +412,11 @@ async def get_stock_profile(
             pos_qty = float(pd_["quantity"] or 0)
             avg_buy = float(pd_["average_buy_price"] or 0) if pd_.get("average_buy_price") is not None else 0
             if pos_qty > 0:
-                pos_val = round(pos_qty * latest, 2)
+                raw_val = pos_qty * latest
+                pos_val = round(raw_val, 2)
                 cost = pos_qty * avg_buy
-                unr_pnl = round(pos_val - cost, 2)
-                unr_pnl_pct = round((unr_pnl / cost) * 100, 2) if cost else None
+                unr_pnl = round(raw_val - cost, 2)
+                unr_pnl_pct = round(((raw_val - cost) / cost) * 100, 2) if cost else None
             else:
                 pos_qty = None  # No actual position; null out so the UI shows "not held"
 
@@ -365,6 +435,7 @@ async def get_stock_profile(
             WHERE UPPER(o.symbol) = :s
               AND UPPER(o.status) IN ('EXECUTED', 'FILLED')
               AND COALESCE(acc.connection_status, 'connected') != 'deleted'
+              {order_guest_clause}
               {bucket_clause}
             """,
             params={"s": symbol, **bucket_params},
@@ -377,23 +448,36 @@ async def get_stock_profile(
         )
 
         # ---- 5. Sentiment / mention metrics --------------------------------
+        # Same ideas as /sentiment/summary: no bots, slash commands, parser noise or
+        # market-sims, and only ideas whose message has a post time, for every viewer.
+        # Buckets are bullish / bearish / mixed / neutral (any other direction reads as
+        # neutral) and sum to 100. Non-owners also get human-written messages only. The
+        # all-time counts here are not windowed; the summary's are (30d by default).
+        sent_guest = (
+            "" if viewer.sees_money else f"\n              AND {guest_human_message_clause('dm')}"
+        )
         sent = execute_sql(
-            """
+            f"""
             SELECT
                 COUNT(*)                                                  AS total_mentions,
-                COUNT(*) FILTER (WHERE dm.created_at >= NOW() - INTERVAL '30 days') AS m30d,
-                COUNT(*) FILTER (WHERE dm.created_at >= NOW() - INTERVAL '7 days')  AS m7d,
+                COUNT(*) FILTER (WHERE dm."timestamp"::timestamptz >= NOW() - INTERVAL '30 days') AS m30d,
+                COUNT(*) FILTER (WHERE dm."timestamp"::timestamptz >= NOW() - INTERVAL '7 days')  AS m7d,
                 COUNT(*) FILTER (WHERE dpi.direction = 'bullish')         AS bull,
                 COUNT(*) FILTER (WHERE dpi.direction = 'bearish')         AS bear,
-                COUNT(*) FILTER (WHERE dpi.direction = 'neutral')         AS neut,
+                COUNT(*) FILTER (WHERE dpi.direction = 'mixed')           AS mixed,
+                COUNT(*) FILTER (
+                    WHERE COALESCE(dpi.direction, 'neutral') NOT IN ('bullish', 'bearish', 'mixed')
+                )                                                         AS neut,
                 AVG(dm.sentiment_score)                                   AS sent_all,
-                AVG(dm.sentiment_score) FILTER (WHERE dm.created_at >= NOW() - INTERVAL '30 days') AS sent_30d,
-                AVG(dm.sentiment_score) FILTER (WHERE dm.created_at >= NOW() - INTERVAL '7 days')  AS sent_7d,
-                MIN(dm.created_at) AS first_at,
-                MAX(dm.created_at) AS last_at
+                AVG(dm.sentiment_score) FILTER (WHERE dm."timestamp"::timestamptz >= NOW() - INTERVAL '30 days') AS sent_30d,
+                AVG(dm.sentiment_score) FILTER (WHERE dm."timestamp"::timestamptz >= NOW() - INTERVAL '7 days')  AS sent_7d,
+                MIN(dm."timestamp"::timestamptz) AS first_at,
+                MAX(dm."timestamp"::timestamptz) AS last_at
             FROM discord_parsed_ideas dpi
             LEFT JOIN discord_messages dm ON dpi.message_id::text = dm.message_id
             WHERE UPPER(dpi.primary_symbol) = :s
+              AND {sentiment_source_clause("dm", "dpi")}
+              AND dm."timestamp"::timestamptz IS NOT NULL{sent_guest}
             """,
             params={"s": symbol},
             fetch_results=True,
@@ -409,16 +493,24 @@ async def get_stock_profile(
             return round(n / total_ment * 100, 1) if total_ment else None
 
         # ---- 6. Label counts -----------------------------------------------
+        if viewer.sees_money:
+            label_from = "discord_parsed_ideas\n            WHERE UPPER(primary_symbol) = :s"
+        else:
+            label_from = (
+                "discord_parsed_ideas dpi\n"
+                "            LEFT JOIN discord_messages dm ON dpi.message_id::text = dm.message_id\n"
+                "            WHERE UPPER(dpi.primary_symbol) = :s\n"
+                f"              AND {guest_human_message_clause('dm')}"
+            )
         label_counts = execute_sql(
-            """
+            f"""
             SELECT
                 COUNT(*) FILTER (WHERE 'TRADE_EXECUTION'     = ANY(labels)) AS exec,
                 COUNT(*) FILTER (WHERE 'TRADE_PLAN'           = ANY(labels)) AS plan,
                 COUNT(*) FILTER (WHERE 'TECHNICAL_ANALYSIS'   = ANY(labels)) AS ta,
                 COUNT(*) FILTER (WHERE 'OPTIONS'              = ANY(labels)) AS opt,
                 COUNT(*) FILTER (WHERE 'CATALYST_NEWS'        = ANY(labels)) AS cat
-            FROM discord_parsed_ideas
-            WHERE UPPER(primary_symbol) = :s
+            FROM {label_from}
             """,
             params={"s": symbol},
             fetch_results=True,
@@ -442,11 +534,13 @@ async def get_stock_profile(
         except Exception as exc:
             logger.debug("yfinance enrichment skipped for %s: %s", symbol, exc)
 
-        return StockProfileCurrent(
+        held, position_weight_pct = _position_weight(symbol)
+
+        profile = StockProfileCurrent(
             ticker=symbol,
             lastUpdated=now_str,
-            latestClosePrice=round(latest, 2) if latest else None,
-            previousClosePrice=round(prev, 2) if prev else None,
+            latestClosePrice=round_price(latest) if latest else None,
+            previousClosePrice=round_price(prev) if prev else None,
             dailyChangePct=daily_chg_pct,
             # Return metrics from yfinance
             return1wPct=(yf_returns or {}).get("return1w"),
@@ -469,7 +563,7 @@ async def get_stock_profile(
             # Position
             currentPositionQty=pos_qty,
             currentPositionValue=pos_val,
-            avgBuyPrice=round(avg_buy, 2) if avg_buy else None,
+            avgBuyPrice=round_price(avg_buy) if avg_buy else None,
             unrealizedPnl=unr_pnl,
             unrealizedPnlPct=unr_pnl_pct,
             # Orders
@@ -479,6 +573,8 @@ async def get_stock_profile(
             avgOrderSize=(
                 round(float(od["avg_size"]), 2) if od.get("avg_size") else None
             ),
+            held=held,
+            positionWeightPct=position_weight_pct,
             firstTradeDate=str(od["first_trade"]) if od.get("first_trade") else None,
             lastTradeDate=str(od["last_trade"]) if od.get("last_trade") else None,
             # Sentiment
@@ -497,6 +593,7 @@ async def get_stock_profile(
             bullishMentionPct=_pct(int(sd.get("bull") or 0)),
             bearishMentionPct=_pct(int(sd.get("bear") or 0)),
             neutralMentionPct=_pct(int(sd.get("neut") or 0)),
+            mixedMentionPct=_pct(int(sd.get("mixed") or 0)),
             firstMentionedAt=str(sd["first_at"]) if sd.get("first_at") else None,
             lastMentionedAt=str(sd["last_at"]) if sd.get("last_at") else None,
             # Labels
@@ -511,6 +608,7 @@ async def get_stock_profile(
             industry=(yf_company or {}).get("industry") or None,
             marketCap=(yf_company or {}).get("marketCap") or None,
         )
+        return redact(profile, viewer)
 
     except HTTPException:
         raise
@@ -520,7 +618,8 @@ async def get_stock_profile(
 
 
 @router.get("/{ticker}/ideas", response_model=IdeasResponse)
-async def get_stock_ideas(
+def get_stock_ideas(
+    request: Request,
     ticker: str = Path(..., description="Stock ticker symbol"),
     direction: str | None = Query(
         None, description="Filter by direction (bullish, bearish, neutral)"
@@ -533,10 +632,14 @@ async def get_stock_ideas(
     Returns the ``IdeasResponse`` shape matching frontend ``types/api.ts``.
     """
     symbol = _validate_ticker(ticker)
+    viewer = viewer_of(request)
 
     try:
         # Build query — search both primary_symbol and symbols[] array
         conditions = ["(UPPER(dpi.primary_symbol) = :symbol OR :symbol = ANY(dpi.symbols))"]
+        if not viewer.sees_money:
+            # Non-owners see only ideas parsed from human-written messages (no bot fills).
+            conditions.append(guest_human_message_clause("dm"))
         params: dict = {"symbol": symbol, "limit": limit}
 
         if direction:
@@ -550,6 +653,7 @@ async def get_stock_ideas(
                 dpi.id,
                 dpi.message_id,
                 dpi.primary_symbol,
+                dpi.symbols,
                 dpi.direction,
                 dpi.labels,
                 dpi.confidence,
@@ -558,76 +662,94 @@ async def get_stock_ideas(
                 dpi.idea_summary,
                 dpi.parsed_at,
                 dm.author,
-                dm.created_at,
+                dm."timestamp"::timestamptz AS created_at,
                 dm.channel
             FROM discord_parsed_ideas dpi
             LEFT JOIN discord_messages dm ON dpi.message_id::text = dm.message_id
             WHERE {where_clause}
-            ORDER BY dm.created_at DESC NULLS LAST
+            ORDER BY dm."timestamp"::timestamptz DESC NULLS LAST
             LIMIT :limit
         """
 
         ideas_data = execute_sql(query, params=params, fetch_results=True)
 
         ideas = []
+        skipped = 0
         for row in ideas_data or []:
-            row_dict = dict(row._mapping) if hasattr(row, "_mapping") else dict(row)
+            try:
+                row_dict = row_to_dict(row)
 
-            # Build levels list (matches api.ts PriceLevel[])
-            levels: list[PriceLevel] = []
-            for lvl in row_dict.get("levels") or []:
-                if isinstance(lvl, dict):
-                    levels.append(
-                        PriceLevel(
-                            kind=lvl.get("kind") or "entry",
-                            value=(
-                                float(v)
-                                if (
-                                    v := lvl.get("value")
-                                    or lvl.get("price")
-                                    or lvl.get("high")
-                                )
-                                else None
-                            ),
-                            qualifier=lvl.get("qualifier") or lvl.get("label"),
+                # Build levels list (matches api.ts PriceLevel[])
+                levels: list[PriceLevel] = []
+                for lvl in row_dict.get("levels") or []:
+                    if isinstance(lvl, dict):
+                        levels.append(
+                            PriceLevel(
+                                kind=lvl.get("kind") or "entry",
+                                value=(
+                                    float(v)
+                                    if (
+                                        v := lvl.get("value")
+                                        or lvl.get("price")
+                                        or lvl.get("high")
+                                    )
+                                    else None
+                                ),
+                                qualifier=lvl.get("qualifier") or lvl.get("label"),
+                            )
                         )
-                    )
 
-            ideas.append(
-                StockIdea(
-                    id=int(row_dict["id"]),
-                    messageId=str(row_dict["message_id"]),
-                    primarySymbol=row_dict["primary_symbol"],
-                    symbols=[row_dict["primary_symbol"]],
-                    direction=row_dict.get("direction") or "neutral",
-                    action=None,
-                    confidence=float(row_dict.get("confidence") or 0.5),
-                    labels=row_dict.get("labels") or [],
-                    levels=levels,
-                    ideaText=row_dict.get("idea_text") or "",
-                    ideaSummary=row_dict.get("idea_summary"),
-                    author=row_dict.get("author") or "",
-                    sourceChannel=row_dict.get("channel") or "",
-                    sourceCreatedAt=(
-                        str(row_dict["created_at"])
-                        if row_dict.get("created_at")
-                        else ""
-                    ),
-                    parsedAt=(
-                        str(row_dict["parsed_at"]) if row_dict.get("parsed_at") else ""
-                    ),
+                # primary_symbol is nullable: the row can match through symbols[] alone.
+                primary = row_dict.get("primary_symbol") or symbol
+                symbols = list(row_dict.get("symbols") or []) or [primary]
+
+                ideas.append(
+                    StockIdea(
+                        id=str(row_dict["id"]),
+                        messageId=str(row_dict["message_id"]),
+                        primarySymbol=primary,
+                        symbols=symbols,
+                        direction=row_dict.get("direction") or "neutral",
+                        action=None,
+                        confidence=float(row_dict.get("confidence") or 0.5),
+                        labels=row_dict.get("labels") or [],
+                        levels=levels,
+                        ideaText=row_dict.get("idea_text") or "",
+                        ideaSummary=row_dict.get("idea_summary"),
+                        author=row_dict.get("author") or "",
+                        sourceChannel=row_dict.get("channel") or "",
+                        sourceCreatedAt=(
+                            str(row_dict["created_at"])
+                            if row_dict.get("created_at")
+                            else ""
+                        ),
+                        parsedAt=(
+                            str(row_dict["parsed_at"]) if row_dict.get("parsed_at") else ""
+                        ),
+                    )
                 )
-            )
+            except Exception:
+                skipped += 1
+        if skipped:
+            logger.warning(f"Skipped {skipped} unparseable idea row(s) for {symbol}", exc_info=True)
 
         # Get total count (may be more than returned due to limit)
-        count_q = """
-            SELECT COUNT(*) as cnt FROM discord_parsed_ideas dpi
-            WHERE (UPPER(dpi.primary_symbol) = :symbol OR :symbol = ANY(dpi.symbols))
+        count_join = (
+            ""
+            if viewer.sees_money
+            else "\n            LEFT JOIN discord_messages dm ON dpi.message_id::text = dm.message_id"
+        )
+        count_guest = (
+            "" if viewer.sees_money else f"\n            AND {guest_human_message_clause('dm')}"
+        )
+        count_q = f"""
+            SELECT COUNT(*) as cnt FROM discord_parsed_ideas dpi{count_join}
+            WHERE (UPPER(dpi.primary_symbol) = :symbol OR :symbol = ANY(dpi.symbols)){count_guest}
         """
         if direction:
             count_q += " AND dpi.direction = :direction"
         count_rows = execute_sql(count_q, params=params, fetch_results=True)
-        total = int(count_rows[0]["cnt"]) if count_rows else len(ideas)
+        total = int(row_to_dict(count_rows[0])["cnt"]) if count_rows else len(ideas)
 
         return IdeasResponse(
             ticker=symbol,
@@ -635,13 +757,17 @@ async def get_stock_ideas(
             total=total,
         )
 
+    except HTTPException:
+        raise
     except Exception as e:
-        logger.error(f"Error fetching ideas for {symbol}: {e}")
-        return IdeasResponse(ticker=symbol, ideas=[], total=0)
+        # A real failure must not look like "no ideas".
+        logger.error(f"Error fetching ideas for {symbol}: {e}", exc_info=True)
+        raise HTTPException(status_code=500, detail="Failed to fetch ideas") from e
 
 
 @router.get("/{ticker}/ideas/{message_id}/context", response_model=StockIdeaContextResponse)
-async def get_stock_idea_context(
+def get_stock_idea_context(
+    request: Request,
     ticker: str = Path(..., description="Stock ticker symbol"),
     message_id: str = Path(..., description="Discord message snowflake ID"),
     context_window: int = Query(5, ge=1, le=20, description="Messages before/after parent"),
@@ -654,13 +780,24 @@ async def get_stock_idea_context(
     """
     _validate_ticker(ticker)  # validate + normalize ticker (consistent with all sibling endpoints)
 
+    viewer = viewer_of(request)
+    # Non-owners get a bot-written message exactly as if it did not exist, and never see
+    # bot messages among the surrounding ones.
+    if viewer.sees_money:
+        dm_alias, parent_guest, ctx_guest = "", "", ""
+    else:
+        human = guest_human_message_clause("dm")
+        dm_alias, parent_guest, ctx_guest = " dm", f" AND {human}", f"\n           AND {human}"
+
     # 1. Fetch the parent message
     msg_rows = execute_sql(
         "SELECT message_id, content, author, timestamp, channel "
-        "FROM discord_messages WHERE message_id = :msg_id",
+        f"FROM discord_messages{dm_alias} WHERE message_id = :msg_id{parent_guest}",
         params={"msg_id": message_id},
         fetch_results=True,
     )
+    if not msg_rows and not viewer.sees_money:
+        raise HTTPException(status_code=404, detail="Message not found")
     if not msg_rows:
         # Message not found — return empty context rather than 404
         return StockIdeaContextResponse(messageId=message_id, contextMessages=[])
@@ -679,16 +816,16 @@ async def get_stock_idea_context(
     ctx_rows = execute_sql(
         f"""
         (SELECT message_id, content, author, timestamp, channel
-         FROM discord_messages
+         FROM discord_messages{dm_alias}
          WHERE channel = :channel AND timestamp <= :ts
-           {bot_filter}
+           {bot_filter}{ctx_guest}
          ORDER BY timestamp DESC
          LIMIT :before)
         UNION ALL
         (SELECT message_id, content, author, timestamp, channel
-         FROM discord_messages
+         FROM discord_messages{dm_alias}
          WHERE channel = :channel AND timestamp > :ts
-           {bot_filter}
+           {bot_filter}{ctx_guest}
          ORDER BY timestamp ASC
          LIMIT :after)
         ORDER BY timestamp ASC
@@ -731,7 +868,8 @@ async def get_stock_idea_context(
 
 
 @router.get("/{ticker}/ohlcv", response_model=OHLCVSeries)
-async def get_stock_ohlcv(
+def get_stock_ohlcv(
+    request: Request,
     ticker: str = Path(..., description="Stock ticker symbol"),
     period: str = Query(
         "1M",
@@ -753,6 +891,9 @@ async def get_stock_ohlcv(
     symbol = _validate_ticker(ticker)
     bucket = validate_bucket(bucket)
     bucket_clause, bucket_params = bucket_filter_sql(bucket, alias="acc")
+    viewer = viewer_of(request)
+    # Non-owners see stock BUY/SELL markers only, in SQL so option orders never leave the database.
+    order_guest_clause = "" if viewer.sees_money else f"AND {guest_order_filter('o')}"
 
     # Validate period
     today = date.today()
@@ -791,10 +932,10 @@ async def get_stock_ohlcv(
                 bars.append(
                     OHLCVBar(
                         date=bar_date[:10],  # Ensure YYYY-MM-DD
-                        open=round(float(row.get("Open", row.get("open", 0))), 2),
-                        high=round(float(row.get("High", row.get("high", 0))), 2),
-                        low=round(float(row.get("Low", row.get("low", 0))), 2),
-                        close=round(float(row.get("Close", row.get("close", 0))), 2),
+                        open=round_price(row.get("Open", row.get("open", 0))),
+                        high=round_price(row.get("High", row.get("high", 0))),
+                        low=round_price(row.get("Low", row.get("low", 0))),
+                        close=round_price(row.get("Close", row.get("close", 0))),
                         volume=int(row.get("Volume", row.get("volume", 0))),
                     )
                 )
@@ -816,6 +957,7 @@ async def get_stock_ohlcv(
               AND o.time_executed >= :start_date
               AND UPPER(o.status) IN ('EXECUTED', 'FILLED')
               AND COALESCE(acc.connection_status, 'connected') != 'deleted'
+              {order_guest_clause}
               {bucket_clause}
             ORDER BY o.time_executed
             """,
@@ -831,7 +973,7 @@ async def get_stock_ohlcv(
                     date=str(row_dict["date"]),
                     action=(row_dict["side"] or "BUY").upper(),
                     price=(
-                        round(float(row_dict["price"]), 2) if row_dict["price"] else 0
+                        round_price(row_dict["price"]) if row_dict["price"] else 0
                     ),
                     quantity=(
                         round(float(row_dict["quantity"]), 4)
@@ -848,10 +990,12 @@ async def get_stock_ohlcv(
             orders=orders,
         )
 
-        # Return with Cache-Control header for frontend revalidation
+        # JSONResponse bypasses response_model, so redact here: marker sizes are private.
+        # The body depends on who asks: the owner's copy may sit in the browser cache for
+        # five minutes, a non-owner's is never stored.
         return JSONResponse(
-            content=payload.model_dump(),
-            headers={"Cache-Control": "public, max-age=300, stale-while-revalidate=60"},
+            content=redact(payload, viewer).model_dump(),
+            headers={"Cache-Control": "private, max-age=300" if viewer.sees_money else "no-store"},
         )
 
     except HTTPException:
@@ -864,7 +1008,8 @@ async def get_stock_ohlcv(
 
 
 @router.get("/{ticker}/activities", response_model=StockActivitiesResponse)
-async def get_stock_activities(
+def get_stock_activities(
+    request: Request,
     ticker: str = Path(..., description="Stock ticker symbol"),
     limit: int = Query(50, ge=1, le=200, description="Number of activities"),
     offset: int = Query(0, ge=0, description="Offset for pagination"),
@@ -877,6 +1022,9 @@ async def get_stock_activities(
     clean = _validate_ticker(ticker)
     bucket = validate_bucket(bucket)
     bucket_clause, bucket_params = bucket_filter_sql(bucket, alias="acc")
+    viewer = viewer_of(request)
+    # Non-owners: allowed types and no options, in SQL so total/offset stay consistent.
+    guest_clause, guest_params = ("", {}) if viewer.sees_money else guest_activity_clause("a")
 
     try:
         count_q = f"""
@@ -885,12 +1033,13 @@ async def get_stock_activities(
             LEFT JOIN accounts acc ON acc.id = a.account_id
             WHERE UPPER(a.symbol) = UPPER(:ticker)
               AND COALESCE(acc.connection_status, 'connected') != 'deleted'
+              {guest_clause}
               {bucket_clause}
         """
         count_rows = execute_sql(
-            count_q, params={"ticker": clean, **bucket_params}, fetch_results=True
+            count_q, params={"ticker": clean, **bucket_params, **guest_params}, fetch_results=True
         )
-        total = int(count_rows[0]["cnt"]) if count_rows else 0
+        total = int(row_to_dict(count_rows[0])["cnt"]) if count_rows else 0
 
         query = f"""
             SELECT a.id, a.activity_type, a.trade_date, a.price, a.units, a.amount, a.fee, a.description
@@ -898,15 +1047,34 @@ async def get_stock_activities(
             LEFT JOIN accounts acc ON acc.id = a.account_id
             WHERE UPPER(a.symbol) = UPPER(:ticker)
               AND COALESCE(acc.connection_status, 'connected') != 'deleted'
+              {guest_clause}
               {bucket_clause}
             ORDER BY a.trade_date DESC, a.created_at DESC
             LIMIT :limit OFFSET :offset
         """
         rows = execute_sql(
             query,
-            params={"ticker": clean, "limit": limit, "offset": offset, **bucket_params},
+            params={
+                "ticker": clean,
+                "limit": limit,
+                "offset": offset,
+                **bucket_params,
+                **guest_params,
+            },
             fetch_results=True,
         ) or []
+
+        total_value = 0.0
+        if needs_total(
+            [
+                (_safe_float_optional((d := dict(r._mapping) if hasattr(r, "_mapping") else dict(r)).get("amount")), d.get("activity_type"))
+                for r in rows
+            ]
+        ):
+            try:
+                total_value = positions_total_value(bucket)
+            except Exception:
+                logger.warning("Could not compute the positions total for tradePct", exc_info=True)
 
         activities = []
         for r in rows:
@@ -921,11 +1089,19 @@ async def get_stock_activities(
                     amount=_safe_float(row.get("amount")),
                     fee=_safe_float(row.get("fee")),
                     description=row.get("description"),
+                    tradePct=trade_pct(
+                        _safe_float_optional(row.get("amount")), total_value, row.get("activity_type")
+                    ),
                 )
             )
 
-        return StockActivitiesResponse(ticker=clean, activities=activities, total=total)
+        return redact(
+            StockActivitiesResponse(
+                ticker=clean, activities=opaque_ids(activities, "id", viewer), total=total
+            ),
+            viewer,
+        )
 
     except Exception as e:
         logger.error(f"Error fetching activities for {clean}: {e}", exc_info=True)
-        return StockActivitiesResponse(ticker=clean, activities=[], total=0)
+        return redact(StockActivitiesResponse(ticker=clean, activities=[], total=0), viewer)

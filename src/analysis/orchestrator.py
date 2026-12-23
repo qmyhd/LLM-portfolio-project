@@ -30,6 +30,8 @@ from src.analysis.models import (
     PositionData,
 )
 from src.analysis.risk import compute_portfolio_risk
+from src.analysis.sentiment_score import parse_confidence
+from src.sql_clauses import guest_human_message_clause, sentiment_source_clause
 from src.db import execute_sql
 
 logger = logging.getLogger(__name__)
@@ -48,12 +50,13 @@ def _assemble_ideas(idea_rows) -> list[IdeaData]:
         ideas.append(
             IdeaData(
                 direction=m.get("direction", "neutral") or "neutral",
-                confidence=float(m.get("confidence", 0.5) or 0.5),
+                confidence=parse_confidence(m.get("confidence")),
                 labels=m.get("labels", []) or [],
                 idea_text=m.get("idea_text", "") or "",
                 created_at=str(m.get("created_at", "")),
                 author=m.get("author", "") or "",
                 author_id=str(m.get("author_id") or ""),
+                message_id=str(m.get("message_id") or ""),
             )
         )
     return ideas
@@ -208,15 +211,19 @@ def _assemble_input(
     #    no ticker/created_at/author columns; author/created_at live on
     #    discord_messages, matching the working chat.py query).
     try:
+        # Same filters as the gauge (/sentiment/summary): no bots, commands, noise or
+        # market-sims. Bot posts are never trading ideas, for any role.
         idea_rows = execute_sql(
-            """
-            SELECT dpi.direction, dpi.confidence, dpi.labels, dpi.idea_text,
-                   dm.created_at, dm.author, dm.author_id
+            f"""
+            SELECT dpi.message_id AS message_id, dpi.direction, dpi.confidence, dpi.labels, dpi.idea_text,
+                   dm."timestamp"::timestamptz AS created_at, dm.author, dm.author_id
             FROM discord_parsed_ideas dpi
             LEFT JOIN discord_messages dm ON dpi.message_id::text = dm.message_id
             WHERE UPPER(dpi.primary_symbol) = :ticker
-              AND dm.created_at > NOW() - INTERVAL '30 days'
-            ORDER BY dm.created_at DESC
+              AND dm."timestamp"::timestamptz > NOW() - INTERVAL '30 days'
+              AND {sentiment_source_clause("dm", "dpi")}
+              AND {guest_human_message_clause("dm")}
+            ORDER BY dm."timestamp"::timestamptz DESC
             LIMIT 50
             """,
             params={"ticker": ticker_upper},
@@ -277,8 +284,7 @@ def _assemble_input(
                     unrealized_pnl=unrealized_pnl,
                     unrealized_pnl_pct=unrealized_pnl_pct,
                 )
-                scope = f"bucket={bucket}" if bucket else "all buckets"
-                data_sources.append(f"Portfolio positions ({qty:g} shares, {scope})")
+                data_sources.append("Portfolio positions")
     except Exception:
         logger.warning("Failed to fetch position for %s", ticker_upper, exc_info=True)
 
@@ -424,7 +430,8 @@ async def get_stock_analysis(
     refresh: bool = False,
     agents: list[str] | None = None,
     bucket: str | None = None,
-) -> dict:
+    allow_compute: bool = True,
+) -> dict | None:
     """Main entry point for stock analysis.
 
     1. Check cache (unless refresh=True)
@@ -439,11 +446,20 @@ async def get_stock_analysis(
         bucket: Strategy bucket filter (long_term/swing/day/retirement/other).
             Scopes the position context and portfolio value fed to the
             risk agent. None = portfolio-wide (cached under 'all').
+        allow_compute: False for non-owners. Only the saved row for exactly
+            this (ticker, agents, bucket) is read: a missing row returns None,
+            a stale row is returned as is, and nothing is computed, scheduled
+            or refreshed (``refresh`` is ignored).
     """
     analysis_type = "full" if not agents else ",".join(sorted(agents))
 
+    # _check_cache is a blocking SQL read: keep it off the event loop.
+    if not allow_compute:
+        cached = await asyncio.to_thread(_check_cache, ticker, analysis_type, bucket=bucket)
+        return cached["result"] if cached else None
+
     if not refresh:
-        cached = _check_cache(ticker, analysis_type, bucket=bucket)
+        cached = await asyncio.to_thread(_check_cache, ticker, analysis_type, bucket=bucket)
         if cached:
             if cached["is_fresh"]:
                 return cached["result"]
@@ -477,7 +493,7 @@ async def _compute_analysis(
 ) -> dict:
     """Run the full analysis pipeline."""
     # Assemble input (position/portfolio_value scoped to bucket if provided)
-    input_data, data_sources = _assemble_input(ticker, bucket=bucket)
+    input_data, data_sources = await asyncio.to_thread(_assemble_input, ticker, bucket=bucket)
 
     # Run agents
     signals = await _run_agents(input_data, agents)
@@ -487,7 +503,8 @@ async def _compute_analysis(
 
     # Cache (keyed by ticker + analysis_type + bucket)
     agent_signal_dicts = [s.model_dump(mode="json") for s in signals]
-    _cache_result(
+    await asyncio.to_thread(
+        _cache_result,
         ticker=ticker,
         analysis_type=analysis_type,
         result=result,
@@ -503,7 +520,17 @@ async def _compute_analysis(
 async def get_portfolio_risk(
     refresh: bool = False,
     bucket: str | None = None,
-) -> dict:
+    allow_compute: bool = True,
+) -> dict | None:
+    """Async entry point: runs the blocking `_get_portfolio_risk_sync` off the event loop."""
+    return await asyncio.to_thread(_get_portfolio_risk_sync, refresh, bucket, allow_compute)
+
+
+def _get_portfolio_risk_sync(
+    refresh: bool = False,
+    bucket: str | None = None,
+    allow_compute: bool = True,
+) -> dict | None:
     """Compute portfolio-wide risk metrics.
 
     Fetches positions, gets OHLCV for top 15 holdings by market value,
@@ -511,12 +538,16 @@ async def get_portfolio_risk(
     computation is scoped to accounts in that bucket (long_term, swing,
     day, retirement, other). Result is cached per bucket — passing None
     or 'all' caches under bucket='all' for the portfolio-wide view.
+
+    With ``allow_compute=False`` (non-owners) only the saved row is read: fresh
+    or stale it is returned as is, a missing row returns None, and nothing is
+    computed (``refresh`` is ignored).
     """
     # Cache key uses 'all' to represent the unfiltered (portfolio-wide) entry.
     cache_bucket = bucket if bucket else "all"
 
     # Check cache
-    if not refresh:
+    if not refresh or not allow_compute:
         rows = execute_sql(
             """
             SELECT result, expires_at
@@ -533,11 +564,13 @@ async def get_portfolio_risk(
             now = datetime.now(tz=timezone.utc)
             if hasattr(expires_at, "tzinfo") and expires_at.tzinfo is None:
                 expires_at = expires_at.replace(tzinfo=timezone.utc)
-            if now < expires_at:
+            if now < expires_at or not allow_compute:
                 result = m["result"]
                 if isinstance(result, str):
                     result = json.loads(result)
                 return result
+        if not allow_compute:
+            return None
 
     # Fetch top 15 positions by market value. Filter to:
     # - non-zero quantity

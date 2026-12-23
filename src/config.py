@@ -1,6 +1,7 @@
 """Centralised settings object – importable from anywhere."""
 
 import logging
+import os
 from functools import lru_cache
 from pathlib import Path
 
@@ -13,6 +14,10 @@ logger = logging.getLogger(__name__)
 
 # Auto-load .env from repo root
 load_dotenv(Path(__file__).resolve().parents[1] / ".env")
+
+# Qais's own Discord identity (trade stories treat his human messages as "notes").
+OWNER_DISCORD_AUTHOR_ID = os.getenv("OWNER_DISCORD_AUTHOR_ID", "419660638881579028")
+OWNER_DISCORD_AUTHOR = os.getenv("OWNER_DISCORD_AUTHOR", "qmy.y")
 
 
 class _Settings(BaseSettings):

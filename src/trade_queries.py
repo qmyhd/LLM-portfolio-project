@@ -36,13 +36,14 @@ def query_trade_data(
             action,
             time_executed as execution_date,
             execution_price,
-            total_quantity,
-            (execution_price * total_quantity) as trade_value
+            COALESCE(filled_quantity, total_quantity) AS total_quantity,
+            (execution_price * COALESCE(filled_quantity, total_quantity)) as trade_value
         FROM orders
         WHERE symbol = :symbol
         AND time_executed BETWEEN :start_date AND :end_date
-        AND status = 'executed'
-        AND (execution_price * total_quantity) >= :min_trade
+        AND UPPER(status) IN ('EXECUTED', 'FILLED', 'PARTIAL')
+        AND execution_price <> 'NaN'
+        AND (execution_price * COALESCE(filled_quantity, total_quantity)) >= :min_trade
         ORDER BY time_executed ASC
         """
 

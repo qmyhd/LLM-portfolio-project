@@ -415,7 +415,7 @@ def _row_to_app_user(row) -> AppUserOut:
 
 
 @router.post("/google", response_model=AppUserOut)
-async def google_auth(request: Request, body: GoogleAuthRequest):
+def google_auth(request: Request, body: GoogleAuthRequest):
     """
     Track a Google-authenticated app user.
 
@@ -630,7 +630,9 @@ async def password_login(request: Request, body: PasswordLoginRequest):
     if username is None:
         raise await _unknown_login(body.username, body.password)
 
-    rows = execute_sql(_LOGIN_LOOKUP_SQL, params={"username": username}, fetch_results=True)
+    rows = await anyio.to_thread.run_sync(
+        lambda: execute_sql(_LOGIN_LOOKUP_SQL, params={"username": username}, fetch_results=True)
+    )
     account = _row_dict(rows[0]) if rows else None
     stored_hash = account["password_hash"] if account else None
 
@@ -650,7 +652,9 @@ async def password_login(request: Request, body: PasswordLoginRequest):
 
     user_id = str(account["id"])
     if not password_ok:
-        failed = execute_sql(_FAIL_SQL, params={"id": user_id}, fetch_results=True)
+        failed = await anyio.to_thread.run_sync(
+            lambda: execute_sql(_FAIL_SQL, params={"id": user_id}, fetch_results=True)
+        )
         # No row means a concurrent failure locked it since the lookup. The
         # attempt that trips the lock gets 423 too: the account is locked now.
         if not failed:
@@ -660,7 +664,9 @@ async def password_login(request: Request, body: PasswordLoginRequest):
             raise locked
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail=_WRONG_LOGIN)
 
-    updated = execute_sql(_SUCCESS_SQL, params={"id": user_id}, fetch_results=True)
+    updated = await anyio.to_thread.run_sync(
+        lambda: execute_sql(_SUCCESS_SQL, params={"id": user_id}, fetch_results=True)
+    )
     if not updated:  # locked by a concurrent failure since the lookup
         raise locked
     return _row_to_app_user(updated[0])
@@ -676,7 +682,7 @@ async def auth_validation_error_handler(request: Request, exc: RequestValidation
 
 
 @router.get("/me", response_model=MeOut)
-async def auth_me(request: Request):
+def auth_me(request: Request):
     """
     The role of the user named in X-App-User, read fresh (never cached) so the
     waiting page notices approval. Reveals nothing beyond that one user: a
@@ -713,7 +719,7 @@ class AuthConfigStatus(BaseModel):
 
 
 @router.get("/config", response_model=AuthConfigStatus)
-async def auth_config_status():
+def auth_config_status():
     """
     Secrets-free health check for the Google sign-in flow, so config can be
     verified without SSH. Returns booleans/counts only \u2014 never any secret

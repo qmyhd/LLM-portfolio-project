@@ -1,0 +1,164 @@
+[
+ {
+  "note_id": "n1",
+  "posted_at": "2025-05-16T21:28:39Z",
+  "idea": {
+   "type": "dir",
+   "dir": 1,
+   "label": "Bullish, watching to buy"
+  },
+  "ok": true,
+  "line": "Right at 3 of 4 checkpoints"
+ },
+ {
+  "note_id": "n2",
+  "posted_at": "2025-05-27T20:14:59Z",
+  "idea": {
+   "type": "dir",
+   "dir": -1,
+   "label": "Short term: take some profits"
+  },
+  "ok": false,
+  "line": "Right at 1 of 4 checkpoints"
+ },
+ {
+  "note_id": "n2",
+  "posted_at": "2025-05-27T20:14:59Z",
+  "idea": {
+   "type": "target",
+   "v": 35,
+   "label": "$35+ if $28 holds"
+  },
+  "ok": true,
+  "line": "Reached $35.00 on Jun 26, 2025, 30 days later (+21.7%)"
+ },
+ {
+  "note_id": "n3",
+  "posted_at": "2025-06-11T01:41:19Z",
+  "idea": {
+   "type": "zone",
+   "lo": 21,
+   "hi": 23,
+   "label": "Buy zone $21 to $23"
+  },
+  "ok": false,
+  "line": "Never traded down to $23.00 within 3 months (low $25.24 on Jun 13, 2025)"
+ },
+ {
+  "note_id": "n3",
+  "posted_at": "2025-06-11T01:41:19Z",
+  "idea": {
+   "type": "target",
+   "v": 26,
+   "label": "Above $26"
+  },
+  "ok": null,
+  "line": "Already above $26.00 when posted ($27.17)"
+ },
+ {
+  "note_id": "n5",
+  "posted_at": "2025-06-24T20:54:50Z",
+  "idea": {
+   "type": "zone",
+   "lo": 30,
+   "hi": 33,
+   "label": "Buy zone $30 to $33 on a pullback"
+  },
+  "ok": true,
+  "line": "Traded into the zone on Jun 25, 2025, 1 day later. From $33.00: +43.7% a month later, +47.5% after 3 months"
+ },
+ {
+  "note_id": "n6",
+  "posted_at": "2025-07-08T20:22:48Z",
+  "idea": {
+   "type": "target",
+   "v": 40,
+   "label": "Next upside $40 to $42"
+  },
+  "ok": true,
+  "line": "Reached $40.00 on Jul 11, 2025, 3 days later (+3.3%)"
+ },
+ {
+  "note_id": "n7",
+  "posted_at": "2025-08-18T07:23:38Z",
+  "idea": {
+   "type": "support",
+   "lo": 40,
+   "hi": 42,
+   "label": "Won't break below $40 to $42"
+  },
+  "ok": true,
+  "line": "Held $40.00 on every close for 3 months (dipped to $38.26 intraday)"
+ },
+ {
+  "note_id": "n7",
+  "posted_at": "2025-08-18T07:23:38Z",
+  "idea": {
+   "type": "support",
+   "lo": 35,
+   "hi": 38,
+   "label": "Safe support $35 to $38"
+  },
+  "ok": true,
+  "line": "Held $35.00 on every close for 3 months"
+ },
+ {
+  "note_id": "n7",
+  "posted_at": "2025-08-18T07:23:38Z",
+  "idea": {
+   "type": "target",
+   "v": 60,
+   "label": "Breakout to $60"
+  },
+  "ok": true,
+  "line": "Reached $60.00 on Oct 7, 2025, 50 days later (+35.5%)"
+ },
+ {
+  "note_id": "n8",
+  "posted_at": "2025-08-19T20:25:57Z",
+  "idea": {
+   "type": "zone",
+   "lo": 37,
+   "hi": 37,
+   "label": "Buy at $37 on a dip"
+  },
+  "ok": false,
+  "line": "Never traded down to $37.00 within 3 months (low $38.26 on Aug 20, 2025)"
+ },
+ {
+  "note_id": "n9",
+  "posted_at": "2025-09-01T20:55:07Z",
+  "idea": {
+   "type": "support",
+   "lo": 42,
+   "hi": 42,
+   "label": "Support around $42"
+  },
+  "ok": false,
+  "line": "Closed below $42.00 on Nov 20, 2025 ($39.48)"
+ },
+ {
+  "note_id": "n9",
+  "posted_at": "2025-09-01T20:55:07Z",
+  "idea": {
+   "type": "support",
+   "lo": 38,
+   "hi": 38,
+   "label": "Deeper support around $38"
+  },
+  "ok": true,
+  "line": "Held $38.00 on every close for 3 months (dipped to $37.57 intraday)"
+ },
+ {
+  "note_id": "n10",
+  "posted_at": "2026-02-02T18:27:54Z",
+  "idea": {
+   "type": "zone",
+   "lo": 64,
+   "hi": 66,
+   "label": "Buy in the mid $60s before earnings"
+  },
+  "ok": true,
+  "line": "Traded into the zone on Feb 5, 2026, 3 days later. From $66.00: +4.4% a month later"
+ }
+]

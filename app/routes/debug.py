@@ -56,7 +56,7 @@ def _serialize_row(d: dict) -> dict:
 
 
 @router.get("/symbol-trace", response_model=SymbolTraceResponse)
-async def symbol_trace(
+def symbol_trace(
     symbol: str = Query(..., description="Ticker symbol to trace"),
     account_id: str | None = Query(None, description="Filter to specific account"),
 ):

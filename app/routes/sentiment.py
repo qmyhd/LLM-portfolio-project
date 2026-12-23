@@ -2,27 +2,65 @@
 Sentiment API routes.
 
 Endpoints:
-- GET /sentiment/summary?ticker=NVDA&window=30d - Sentiment summary for a ticker
+- GET /sentiment/summary?ticker=NVDA&window=30d - Score, trend, distribution and movers for a ticker (empty = all ideas)
 - GET /sentiment/messages?ticker=NVDA&limit=20&cursor=0 - Paginated messages mentioning a ticker
+- GET /sentiment/feed - Recent parsed ideas and raw messages across tickers
+- GET /sentiment/status - NLP pipeline backlog and last-activity times
+- POST /sentiment/reparse - Reset messages so the next batch re-parses them
+
+Every Discord-derived read here drops the ``market-sims`` channel (paper-trade bot
+commands; Qais, 11/20). The summary also drops bot posts, slash commands and ideas the
+parser marked as noise, for every viewer.
 """
 
 import logging
-from datetime import UTC
-from typing import Any, Optional
+from datetime import UTC, datetime
+from typing import Any
 
-from fastapi import APIRouter, HTTPException, Query
+from fastapi import APIRouter, HTTPException, Query, Request
 from pydantic import BaseModel
 
+from app.privacy import guest_human_message_clause, viewer_of
+from src.analysis.sentiment_score import HALF_LIFE_DAYS, LOOKBACK_DAYS, ideas_from_rows, summarize
+from src.config import OWNER_DISCORD_AUTHOR, OWNER_DISCORD_AUTHOR_ID
 from src.db import execute_sql
+from src.sql_clauses import not_market_sims, sentiment_source_clause
 
 logger = logging.getLogger(__name__)
 router = APIRouter()
 
 _WINDOW_DAYS = {"7d": 7, "30d": 30, "90d": 90, "1y": 365}
+_ALL_TICKERS = {"", "ALL", "*"}
+
+
+class SentimentSide(BaseModel):
+    """One author group's score (Qais's own notes, or everyone else's)."""
+
+    score: float | None = None
+    label: str = "No data"
+    evidenceWeight: float = 0.0
+    ideaCount: int = 0
+
+
+class SentimentMover(BaseModel):
+    """A ticker (all-ideas scope) or one idea (ticker scope) that moved the score."""
+
+    key: str
+    label: str
+    direction: str
+    points: float  # contribution to the score, in score points
+    ideaCount: int
+    lastAt: str | None = None
+    mine: bool = False
 
 
 class SentimentSummary(BaseModel):
-    """Sentiment summary for a ticker over a time window."""
+    """Sentiment for a ticker (or every idea when ticker is empty) over a time window.
+
+    The counts and percentages cover the window. ``score`` is the recency-weighted
+    -100..+100 score from ``src.analysis.sentiment_score`` (14-day half-life), so it
+    does not depend on the window.
+    """
 
     ticker: str
     window: str
@@ -30,8 +68,25 @@ class SentimentSummary(BaseModel):
     bullishPct: float | None = None
     bearishPct: float | None = None
     neutralPct: float | None = None
+    mixedPct: float | None = None
     firstMentionedAt: str | None = None
     lastMentionedAt: str | None = None
+    messageCount: int = 0
+    bullishCount: int = 0
+    bearishCount: int = 0
+    neutralCount: int = 0
+    mixedCount: int = 0
+    score: float | None = None
+    scoreLabel: str = "No data"
+    evidenceWeight: float = 0.0
+    halfLifeDays: float = HALF_LIFE_DAYS
+    change7d: float | None = None
+    change30d: float | None = None
+    mine: SentimentSide = SentimentSide()
+    others: SentimentSide = SentimentSide()
+    movers: list[SentimentMover] = []
+    asOf: str | None = None
+    stale: bool = True
 
 
 class MessageItem(BaseModel):
@@ -54,6 +109,7 @@ class MessagesResponse(BaseModel):
     ticker: str
     messages: list[MessageItem]
     total: int
+    nextCursor: int | None = None
 
 
 class FeedLevel(BaseModel):
@@ -106,17 +162,21 @@ class FeedResponse(BaseModel):
 
 
 @router.get("/summary", response_model=SentimentSummary)
-async def get_sentiment_summary(
-    ticker: str = Query(..., description="Stock ticker symbol"),
+def get_sentiment_summary(
+    request: Request,
+    ticker: str = Query("", description="Stock ticker symbol; empty or ALL for every idea"),
     window: str = Query("30d", description="Time window: 7d, 30d, 90d, 1y"),
 ):
     """
-    Get sentiment summary for a ticker within a time window.
+    Sentiment for a ticker, or across every idea when ``ticker`` is empty.
 
-    Returns aggregated bullish/bearish/neutral mention counts and percentages.
-    Window applies to the message creation date.
+    Counts and percentages (bullish / neutral / mixed / bearish, summing to 100) cover
+    ``window`` by the time each message was posted. ``score`` is the recency-weighted
+    -100..+100 score, with its 7- and 30-day change, Qais's own view vs everyone else's,
+    and the tickers or ideas that moved it most in the last 14 days.
     """
-    symbol = ticker.strip().upper()
+    raw = ticker.strip().upper()
+    symbol = "" if raw in _ALL_TICKERS else raw
     days = _WINDOW_DAYS.get(window.lower())
     if days is None:
         raise HTTPException(
@@ -124,58 +184,47 @@ async def get_sentiment_summary(
             detail=f"Invalid window '{window}'. Use: {', '.join(_WINDOW_DAYS.keys())}",
         )
 
+    # Non-owners' counts cover human-written messages only, matching the ideas they can see.
+    guest = (
+        ""
+        if viewer_of(request).sees_money
+        else f"\n              AND {guest_human_message_clause('dm')}"
+    )
+    sym_clause = "\n              AND UPPER(dpi.primary_symbol) = :symbol" if symbol else ""
+    params: dict[str, Any] = {"days": str(max(days, LOOKBACK_DAYS))}
+    if symbol:
+        params["symbol"] = symbol
+
     try:
         rows = execute_sql(
-            """
-            SELECT
-                COUNT(*)                                               AS total,
-                COUNT(*) FILTER (WHERE dpi.direction = 'bullish')     AS bull,
-                COUNT(*) FILTER (WHERE dpi.direction = 'bearish')     AS bear,
-                COUNT(*) FILTER (WHERE dpi.direction = 'neutral')     AS neut,
-                MIN(dm.created_at)                                    AS first_at,
-                MAX(dm.created_at)                                    AS last_at
+            f"""
+            SELECT dpi.id, dpi.message_id, UPPER(dpi.primary_symbol) AS symbol,
+                   dpi.direction, dpi.confidence, dpi.attribution_kind,
+                   COALESCE(NULLIF(dpi.idea_summary, ''), dpi.idea_text) AS idea_text,
+                   dm.author, dm.author_id, dm."timestamp"::timestamptz AS posted_at
             FROM discord_parsed_ideas dpi
             LEFT JOIN discord_messages dm ON dpi.message_id::text = dm.message_id
-            WHERE UPPER(dpi.primary_symbol) = :symbol
-              AND (
-                  dm.created_at IS NULL
-                  OR dm.created_at >= NOW() - (:days || ' days')::interval
-              )
+            WHERE {sentiment_source_clause()}
+              AND dm."timestamp"::timestamptz >= NOW() - (:days || ' days')::interval{sym_clause}{guest}
+            ORDER BY dm."timestamp"::timestamptz
             """,
-            params={"symbol": symbol, "days": days},
+            params=params,
             fetch_results=True,
-        )
-
-        row = (
-            dict(rows[0]._mapping)
-            if rows and hasattr(rows[0], "_mapping")
-            else (dict(rows[0]) if rows else {})
-        )
-        total = int(row.get("total") or 0)
-
-        def pct(n: int) -> float | None:
-            return round(n / total * 100, 1) if total else None
-
-        return SentimentSummary(
-            ticker=symbol,
-            window=window.lower(),
-            totalMentions=total,
-            bullishPct=pct(int(row.get("bull") or 0)),
-            bearishPct=pct(int(row.get("bear") or 0)),
-            neutralPct=pct(int(row.get("neut") or 0)),
-            firstMentionedAt=str(row["first_at"]) if row.get("first_at") else None,
-            lastMentionedAt=str(row["last_at"]) if row.get("last_at") else None,
-        )
+        ) or []
+        ideas = ideas_from_rows(rows, OWNER_DISCORD_AUTHOR_ID, OWNER_DISCORD_AUTHOR)
+        body = summarize(ideas, datetime.now(UTC), days, by_symbol=not symbol)
+        return SentimentSummary(ticker=symbol or "ALL", window=window.lower(), **body)
 
     except HTTPException:
         raise
     except Exception as e:
-        logger.error(f"Error fetching sentiment summary for {symbol}: {e}", exc_info=True)
+        logger.error(f"Error fetching sentiment summary for {symbol or 'ALL'}: {e}", exc_info=True)
         raise HTTPException(status_code=500, detail="Failed to fetch sentiment summary") from e
 
 
 @router.get("/messages", response_model=MessagesResponse)
-async def get_sentiment_messages(
+def get_sentiment_messages(
+    request: Request,
     ticker: str = Query(..., description="Stock ticker symbol"),
     limit: int = Query(20, ge=1, le=100, description="Max messages to return"),
     cursor: int = Query(0, ge=0, description="Pagination offset"),
@@ -187,10 +236,12 @@ async def get_sentiment_messages(
     response to get the next page.
     """
     symbol = ticker.strip().upper()
+    sees_money = viewer_of(request).sees_money
+    guest = "" if sees_money else f"\n              AND {guest_human_message_clause('dm')}"
 
     try:
         rows = execute_sql(
-            """
+            f"""
             SELECT
                 dpi.id,
                 dpi.message_id,
@@ -200,19 +251,26 @@ async def get_sentiment_messages(
                 dpi.labels,
                 dm.author,
                 dm.channel,
-                dm.created_at
+                dm."timestamp"::timestamptz AS created_at
             FROM discord_parsed_ideas dpi
             LEFT JOIN discord_messages dm ON dpi.message_id::text = dm.message_id
             WHERE UPPER(dpi.primary_symbol) = :symbol
-            ORDER BY dm.created_at DESC NULLS LAST
+              AND {not_market_sims('dm')}{guest}
+            ORDER BY dm."timestamp"::timestamptz DESC NULLS LAST
             LIMIT :limit OFFSET :offset
             """,
             params={"symbol": symbol, "limit": limit, "offset": cursor},
             fetch_results=True,
         )
 
+        count_sql = (
+            "SELECT COUNT(*) AS total FROM discord_parsed_ideas dpi "
+            "LEFT JOIN discord_messages dm ON dpi.message_id::text = dm.message_id "
+            f"WHERE UPPER(dpi.primary_symbol) = :symbol AND {not_market_sims('dm')}"
+            + ("" if sees_money else f" AND {guest_human_message_clause('dm')}")
+        )
         count_rows = execute_sql(
-            "SELECT COUNT(*) AS total FROM discord_parsed_ideas WHERE UPPER(primary_symbol) = :symbol",
+            count_sql,
             params={"symbol": symbol},
             fetch_results=True,
         )
@@ -287,13 +345,16 @@ def _sentiment_to_direction(score: Any) -> str:
 
 def _parse_tickers_field(raw: Any) -> list[str]:
     """`discord_messages.tickers_detected` is a comma-separated text column.
-    Split, uppercase, dedupe while preserving order."""
+    Split, strip the cashtag `$`, uppercase, dedupe while preserving order.
+
+    The column stores cashtags as written (``"$CRWV, $MU"``). Passing the
+    `$` through made the research feed link to ``/stock/%24CRWV``, a page
+    for a symbol that doesn't exist."""
     if not raw:
         return []
-    if isinstance(raw, list):
-        items = [str(t).strip().upper() for t in raw if str(t).strip()]
-    else:
-        items = [t.strip().upper() for t in str(raw).split(",") if t.strip()]
+    parts = raw if isinstance(raw, list) else str(raw).split(",")
+    items = [str(t).strip().lstrip("$").strip().upper() for t in parts]
+    items = [t for t in items if t]
     # Dedupe preserving order
     seen: set[str] = set()
     out: list[str] = []
@@ -305,7 +366,8 @@ def _parse_tickers_field(raw: Any) -> list[str]:
 
 
 @router.get("/feed", response_model=FeedResponse)
-async def get_sentiment_feed(
+def get_sentiment_feed(
+    request: Request,
     limit: int = Query(40, ge=1, le=200, description="Max items to return"),
     days: int = Query(30, ge=1, le=365, description="Lookback window in days"),
     channel_type: str | None = Query(
@@ -344,7 +406,7 @@ async def get_sentiment_feed(
         src = None
 
     where_clauses = [
-        "dm.created_at > NOW() - (:days || ' days')::INTERVAL",
+        "dm.\"timestamp\"::timestamptz > NOW() - (:days || ' days')::INTERVAL",
         "dm.content IS NOT NULL",
         "dm.content != ''",
         # Drop bot announcements and slash commands — they're never useful here
@@ -352,8 +414,14 @@ async def get_sentiment_feed(
         "COALESCE(dm.is_command, false) = false",
         # Drop messages the prefilter explicitly marked as noise
         "COALESCE(dm.parse_status, 'pending') NOT IN ('noise', 'skipped')",
+        # Paper-trade bot commands, never research (Qais, 11/20)
+        not_market_sims("dm"),
     ]
     params: dict[str, Any] = {"days": str(days), "limit": limit}
+
+    if not viewer_of(request).sees_money:
+        # Non-owners: human-written messages only, whatever the parse state.
+        where_clauses.append(guest_human_message_clause("dm"))
 
     if ct:
         where_clauses.append("LOWER(COALESCE(dm.channel_type, '')) = :ct")
@@ -377,7 +445,7 @@ async def get_sentiment_feed(
                 dm.content,
                 dm.tickers_detected,
                 dm.sentiment_score,
-                dm.created_at,
+                dm."timestamp"::timestamptz AS created_at,
                 dpi.id              AS parsed_id,
                 dpi.primary_symbol  AS parsed_primary_symbol,
                 dpi.symbols         AS parsed_symbols,
@@ -393,7 +461,7 @@ async def get_sentiment_feed(
               ON dpi.message_id::text = dm.message_id
              AND dpi.is_noise IS NOT TRUE
             WHERE {where_sql}
-            ORDER BY dm.created_at DESC NULLS LAST
+            ORDER BY dm."timestamp"::timestamptz DESC NULLS LAST
             LIMIT :limit
             """,
             params=params,
@@ -565,11 +633,13 @@ class ReparseResponse(BaseModel):
 
 
 @router.get("/status", response_model=PipelineStatus)
-async def get_sentiment_status():
+def get_sentiment_status():
     """Pipeline status snapshot — backlog counts and last-activity times.
 
     Useful for the admin UI / health checks: confirms the NLP batch is
-    running and surfaces unparsed backlog before it gets bad.
+    running and surfaces unparsed backlog before it gets bad. Message times are
+    the time each message was POSTED (``timestamp``), not when it was imported;
+    ``lastParsedAt`` is when the parser last wrote an idea.
     """
     try:
         rows = execute_sql(
@@ -580,8 +650,8 @@ async def get_sentiment_status():
                 COUNT(*) FILTER (WHERE parse_status = 'error')                   AS errored,
                 COUNT(*) FILTER (WHERE parse_status = 'skipped')                 AS skipped,
                 COUNT(*) FILTER (WHERE parse_status = 'noise')                   AS noise,
-                MAX(created_at)                                                  AS last_msg_at,
-                MIN(created_at) FILTER (WHERE parse_status = 'pending')          AS oldest_pending_at
+                MAX("timestamp"::timestamptz)                                    AS last_msg_at,
+                MIN("timestamp"::timestamptz) FILTER (WHERE parse_status = 'pending') AS oldest_pending_at
             FROM discord_messages
             """,
             fetch_results=True,
@@ -630,7 +700,7 @@ _RESETTABLE_STATUSES = frozenset({"ok", "error", "skipped", "noise", "pending"})
 
 
 @router.post("/reparse", response_model=ReparseResponse)
-async def reparse_messages(req: ReparseRequest):
+def reparse_messages(req: ReparseRequest):
     """Flag messages back to ``parse_status='pending'`` so the next NLP
     batch re-processes them. This endpoint does NOT run the parser
     in-band — it just resets state. The nightly batch (or
@@ -715,7 +785,7 @@ async def reparse_messages(req: ReparseRequest):
     params: dict[str, Any] = {"statuses": statuses}
     where_extra = ""
     if req.sinceDays is not None and req.sinceDays > 0:
-        where_extra = " AND created_at > NOW() - (:days || ' days')::INTERVAL"
+        where_extra = " AND \"timestamp\"::timestamptz > NOW() - (:days || ' days')::INTERVAL"
         params["days"] = str(req.sinceDays)
 
     # Human curation wins: exclude messages that have any reviewed idea row.

@@ -30,8 +30,12 @@ _company_lock = threading.Lock()
 _quote_cache = TTLCache(maxsize=500, ttl=300)  # 5 min
 _quote_lock = threading.Lock()
 
-_returns_cache = TTLCache(maxsize=500, ttl=3_600)  # 1 h
+_returns_cache = TTLCache(maxsize=500, ttl=3_600)  # 1 h (misses too, as _MISS)
 _returns_lock = threading.Lock()
+# A failed fetch (yfinance down, rate limited) is retried soon; only a real "no history"
+# answer is worth the hour above.
+_returns_fail_cache = TTLCache(maxsize=500, ttl=300)  # 5 min
+_MISS = object()  # cached "no metrics for this symbol"
 
 _search_cache = TTLCache(maxsize=200, ttl=3_600)  # 1 h
 _search_lock = threading.Lock()
@@ -42,7 +46,7 @@ _crypto_series_lock = threading.Lock()
 # Known crypto tickers that need -USD suffix for yfinance
 _CRYPTO_SYMBOLS = frozenset(
     {"XRP", "BTC", "ETH", "SOL", "ADA", "DOGE", "AVAX", "LINK", "DOT", "MATIC", "SHIB",
-     "PEPE", "TRUMP"}
+     "PEPE", "TRUMP", "HYPE", "LTC", "UNI"}
 )
 
 # Canonical identity for each crypto asset — single source of truth
@@ -62,6 +66,10 @@ CRYPTO_IDENTITY: dict[str, dict[str, str]] = {
     "SHIB":  {"quote_symbol": "SHIB-USD",  "tv_symbol": "COINBASE:SHIBUSD"},
     "PEPE":  {"quote_symbol": "PEPE-USD",  "tv_symbol": "CRYPTO:PEPEUSD"},
     "TRUMP": {"quote_symbol": "TRUMP-USD", "tv_symbol": "CRYPTO:TRUMPUSD"},
+    # Yahoo adds a number when several coins share a ticker. All three checked against Yahoo 12/15/2026.
+    "HYPE":  {"quote_symbol": "HYPE32196-USD", "tv_symbol": "KUCOIN:HYPEUSDT"},  # Hyperliquid
+    "LTC":   {"quote_symbol": "LTC-USD",   "tv_symbol": "COINBASE:LTCUSD"},  # Litecoin
+    "UNI":   {"quote_symbol": "UNI7083-USD", "tv_symbol": "COINBASE:UNIUSD"},  # Uniswap
 }
 
 
@@ -169,17 +177,23 @@ def get_return_metrics(symbol: str) -> Optional[dict]:
     with _returns_lock:
         cached = _returns_cache.get(symbol)
         if cached is not None:
-            return cached
+            return None if cached is _MISS else cached
+        if symbol in _returns_fail_cache:
+            return None
 
+    # A miss (no history, or a failure after the retries) is cached too: GET /portfolio asks
+    # for every holding in turn, and an uncached miss cost a network call (plus retry sleeps)
+    # per such ticker on every page load.
     try:
         result = _fetch_return_metrics(symbol)
-        if result:
-            with _returns_lock:
-                _returns_cache[symbol] = result
-        return result
     except Exception as e:
         logger.warning("yfinance return metrics failed for %s: %s", symbol, e)
+        with _returns_lock:
+            _returns_fail_cache[symbol] = _MISS
         return None
+    with _returns_lock:
+        _returns_cache[symbol] = result or _MISS
+    return result or None
 
 
 @hardened_retry(max_retries=2, delay=1)

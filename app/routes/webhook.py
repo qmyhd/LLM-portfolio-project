@@ -31,6 +31,7 @@ from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from fastapi import APIRouter, BackgroundTasks, HTTPException, Request
+from fastapi.concurrency import run_in_threadpool
 from pydantic import BaseModel
 
 from src.config import settings
@@ -256,7 +257,7 @@ async def handle_snaptrade_webhook(
             )
 
         # --- Deduplication ---
-        if is_duplicate_webhook(webhook_id):
+        if await run_in_threadpool(is_duplicate_webhook, webhook_id):
             logger.info("Ignoring duplicate webhook: %s for %s", webhook_id, event_type)
             return WebhookResponse(
                 status="duplicate",
@@ -271,7 +272,9 @@ async def handle_snaptrade_webhook(
         )
 
         # --- Log receipt + schedule background processing ---
-        _write_processing_status(f"webhook_{event_type.lower()}", "received")
+        await run_in_threadpool(
+            _write_processing_status, f"webhook_{event_type.lower()}", "received"
+        )
         background_tasks.add_task(
             _process_event_background, event_type, account_id, payload
         )
@@ -302,17 +305,20 @@ def _handle_event(event_type: str, account_id: str | None, payload: dict) -> str
         # Holdings changed — refresh positions, balances, and orders
         logger.info("Account %s holdings updated — syncing positions/balances/orders", account_id)
         collector = SnapTradeCollector()
+        synced_positions = None
 
         try:
             positions_df = collector.get_positions(account_id)
+            if positions_df.attrs.get("empty_list"):
+                synced_positions = positions_df
             if not positions_df.empty:
                 positions_for_db = positions_df.drop(
                     columns=["raw_symbol", "type_code"], errors="ignore"
                 )
-                collector.write_to_database(
+                if collector.write_to_database(
                     positions_for_db, "positions", conflict_columns=["symbol", "account_id"]
-                )
-                collector._reconcile_stale_positions(positions_df, account_id)
+                ):
+                    synced_positions = positions_df
             logger.info("Positions synced from SnapTrade")
         except Exception as e:
             logger.error("Failed to sync positions: %s", e)
@@ -338,6 +344,10 @@ def _handle_event(event_type: str, account_id: str | None, payload: dict) -> str
             logger.info("Orders synced from SnapTrade")
         except Exception as e:
             logger.error("Failed to sync orders: %s", e)
+
+        # After the orders, because a sold stock is recognised by its sell
+        if synced_positions is not None:
+            collector._reconcile_stale_positions(synced_positions, account_id)
 
         # Reset notified flag for newly filled orders
         execute_sql(

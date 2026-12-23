@@ -136,6 +136,25 @@ class TestDatabentoCollector:
         assert abs(result["open"].iloc[0] - 185.0) < 0.01
         assert abs(result["close"].iloc[0] - 186.0) < 0.01
 
+    def test_process_ohlcv_df_uses_utc_trading_date(self, collector):
+        """ohlcv-1d ts_event is the session date at 00:00 UTC; do not shift to NY."""
+        ts = int(pd.Timestamp("2026-11-16T00:00:00Z").value)  # a Monday
+        df = pd.DataFrame(
+            {
+                "ts_event": [ts],
+                "raw_symbol": ["AAPL"],
+                "open": [1.0],
+                "high": [2.0],
+                "low": [0.5],
+                "close": [1.5],
+                "volume": [100],
+            }
+        )
+
+        result = collector._process_ohlcv_df(df)
+
+        assert result["date"].iloc[0] == date(2026, 11, 16)
+
     def test_process_ohlcv_df_empty(self, collector):
         """Test processing empty DataFrame."""
         result = collector._process_ohlcv_df(pd.DataFrame())

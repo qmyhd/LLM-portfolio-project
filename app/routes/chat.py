@@ -7,18 +7,39 @@ Endpoints:
 
 import logging
 import os
-from typing import Optional
+from typing import NamedTuple, Optional
 
-from fastapi import APIRouter, HTTPException, Path
+from fastapi import APIRouter, HTTPException, Path, Request
 from openai import OpenAI
 from pydantic import BaseModel, Field
 
+from app.privacy import guest_human_message_clause, viewer_of
+from app.routes.stocks import _position_weight
 from src.bucket import BucketQuery, bucket_filter_sql, validate_bucket
 from src.db import execute_sql
 from src.price_service import get_latest_close
 
 logger = logging.getLogger(__name__)
 router = APIRouter()
+
+
+class _AvgCostPhrase(NamedTuple):
+    owner: str  # appended after "You own N shares of SYM"
+    guest: str  # completes the "about X% of the portfolio, " sentence
+
+
+def _avg_cost_phrase(raw) -> _AvgCostPhrase:
+    """Average-cost wording for the prompt. A missing, null, zero or invalid cost is
+    left out entirely: the bot must never state a number that is not real."""
+    try:
+        cost = float(raw) if raw is not None else 0.0
+    except (TypeError, ValueError):
+        cost = 0.0
+    if not cost > 0:  # also rejects NaN and negatives
+        return _AvgCostPhrase(owner="", guest="average cost unknown.")
+    return _AvgCostPhrase(
+        owner=f" at avg cost ${cost:.2f}", guest=f"average cost ${cost:.2f} per share."
+    )
 
 
 # Caps keep a single request from sending a huge prompt to OpenAI. `context`
@@ -43,6 +64,7 @@ class ChatResponse(BaseModel):
 
 @router.post("/{ticker}/chat", response_model=ChatResponse)
 def chat_about_stock(
+    http_request: Request,
     ticker: str = Path(..., description="Stock ticker symbol"),
     request: ChatRequest | None = None,
     bucket: str | None = BucketQuery,
@@ -71,6 +93,7 @@ def chat_about_stock(
         AI response with sources used
     """
     symbol = ticker.upper()
+    sees_money = viewer_of(http_request).sees_money
     bucket = validate_bucket(bucket)
     bucket_clause, bucket_params = bucket_filter_sql(bucket, alias="acc")
 
@@ -89,18 +112,21 @@ def chat_about_stock(
             sources.append("OHLCV data")
 
         # Get recent ideas
+        # Non-owners never see ideas parsed from bot-written messages (fills, order notices).
+        bot_clause = "" if sees_money else f"AND {guest_human_message_clause('dm')}"
         ideas_data = execute_sql(
-            """
+            f"""
             SELECT
                 dpi.direction,
                 dpi.labels,
                 dpi.idea_text,
-                dm.created_at,
+                dm."timestamp"::timestamptz AS created_at,
                 dm.author
             FROM discord_parsed_ideas dpi
             LEFT JOIN discord_messages dm ON dpi.message_id::text = dm.message_id
             WHERE UPPER(dpi.primary_symbol) = :symbol
-            ORDER BY dm.created_at DESC
+              {bot_clause}
+            ORDER BY dm."timestamp"::timestamptz DESC
             LIMIT 5
             """,
             params={"symbol": symbol},
@@ -148,11 +174,20 @@ def chat_about_stock(
                 else dict(position_data[0])
             )
             qty = pos.get("quantity") or 0
-            avg_cost = pos.get("average_buy_price") or 0
-            context_parts.append(
-                f"\nYou own {qty} shares of {symbol} at avg cost ${avg_cost:.2f}"
-            )
-            sources.append("Portfolio positions")
+            avg_cost_text = _avg_cost_phrase(pos.get("average_buy_price"))
+            if sees_money:
+                context_parts.append(
+                    f"\nYou own {qty} shares of {symbol}{avg_cost_text.owner}"
+                )
+                sources.append("Portfolio positions")
+            elif qty > 0:
+                _, weight = _position_weight(symbol)
+                if weight is not None:
+                    context_parts.append(
+                        f"\nThe portfolio holds {symbol}: about {weight:.1f}% of the portfolio, "
+                        f"{avg_cost_text.guest}"
+                    )
+                    sources.append("Portfolio positions")
 
         # Build system prompt
         system_prompt = f"""You are an expert stock analyst assistant for the LLM Portfolio Journal.
@@ -169,8 +204,14 @@ Guidelines:
 - Focus on analysis and education
 """
 
-        # Additional context from user
-        if request.context:
+        if not sees_money:
+            system_prompt += (
+                "- Never state or estimate share counts, dollar position sizes "
+                "or the portfolio's total value.\n"
+            )
+
+        # Additional context from user (the client's text is ignored for non-owners)
+        if sees_money and request.context:
             system_prompt += f"\n\nAdditional context from user: {request.context}"
 
         # Call OpenAI
