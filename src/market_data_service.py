@@ -367,10 +367,14 @@ def _fetch_return_metrics(symbol: str) -> Optional[dict]:
     ticker = yf.Ticker(_yf_symbol(symbol))
     hist = ticker.history(period="1y", interval="1d")
 
-    if hist is None or hist.empty or len(hist) < 5:
+    if hist is None or hist.empty:
         return None
 
-    closes = hist["Close"]
+    # Yahoo can list an unfinished day with an empty close. One NaN there makes every return
+    # NaN, which is not valid JSON, so the whole response would fail.
+    closes = hist["Close"].dropna()
+    if len(closes) < 5:
+        return None
     current = float(closes.iloc[-1])
 
     def _return_pct(days_back: int) -> Optional[float]:

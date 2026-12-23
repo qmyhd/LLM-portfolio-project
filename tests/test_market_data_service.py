@@ -225,6 +225,31 @@ class TestGetReturnMetrics:
             assert get_return_metrics("FLAKY") is None
         assert bad.call_count == 1
 
+    @staticmethod
+    def _metrics_for(closes):
+        import pandas as pd
+
+        from src.market_data_service import _fetch_return_metrics
+
+        ticker = MagicMock()
+        ticker.history.return_value = pd.DataFrame({"Close": closes})
+        with patch("yfinance.Ticker", return_value=ticker):
+            return _fetch_return_metrics("RKLB")
+
+    def test_an_unfinished_day_without_a_close_is_ignored(self):
+        """After the close Yahoo can list today with an empty close. Every return was then NaN,
+        which is not valid JSON, so GET /stocks/{ticker} answered 500 for every stock."""
+        import json
+
+        closes = [100.0 + i for i in range(100)]
+        got = self._metrics_for([*closes, float("nan")])
+        assert got == self._metrics_for(closes)
+        assert got["return1w"] == round((199 - 194) / 194 * 100, 2)
+        json.dumps(got, allow_nan=False)
+
+    def test_too_few_real_closes_is_no_metrics(self):
+        assert self._metrics_for([10.0, 11.0, 12.0, 13.0, float("nan")]) is None
+
 
 # ---------------------------------------------------------------------------
 # search_symbols
