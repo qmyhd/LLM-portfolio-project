@@ -127,3 +127,17 @@ def test_previous_close_omitted_when_the_two_bars_are_far_apart():
     with patch.object(price_service, "execute_sql", side_effect=_fake_sql(rows)):
         prev = price_service.get_previous_closes_batch(["OLD", "NEAR", "OK"])
     assert prev == {"OK": 48.0}
+
+def test_a_stock_held_in_two_accounts_still_has_its_previous_close():
+    """GET /portfolio passes one symbol per position row, so a stock in two accounts comes
+    twice. The query then returned its two bars twice, the latest close was taken as its own
+    previous close, and the day change read 0."""
+    bars = {"NVDA": [(date(2026, 12, 21), 141.44), (date(2026, 12, 18), 141.22)]}
+
+    def _run(query, params=None, fetch_results=False):
+        # unnest() yields one row per array element, repeats included
+        return [_Row({"symbol": s, "date": d, "close": c}) for s in params["symbols"] for d, c in bars[s]]
+
+    with patch.object(price_service, "execute_sql", side_effect=_run):
+        assert price_service.get_previous_closes_batch(["NVDA", "NVDA"]) == {"NVDA": 141.22}
+        assert price_service.get_previous_closes_batch(["NVDA", " nvda"]) == {"NVDA": 141.22}

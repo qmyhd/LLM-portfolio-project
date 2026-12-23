@@ -217,6 +217,9 @@ def _prior_session_closes(symbols: list[str]) -> dict[str, float]:
     """
     from src.trade_story.prices import MAX_REF_GAP_DAYS
 
+    # One symbol per position row comes in, so a stock held in two accounts is listed twice.
+    # Unnested twice, its latest bar would come back twice and count as its own previous close.
+    symbols = list(dict.fromkeys(symbols))
     rows = execute_sql(_PRIOR_SESSION_SQL, params={"symbols": symbols}, fetch_results=True)
     bars: dict[str, list[tuple]] = {}
     for row in rows or []:
